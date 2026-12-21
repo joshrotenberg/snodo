@@ -1,0 +1,171 @@
+defmodule Snodo.OAuth.AuthorizationServerIntegrationTest do
+  use ExUnit.Case, async: true
+
+  alias Plug.Conn
+  alias Snodo.Client
+  alias Snodo.OAuth.AuthorizationServer
+  alias Snodo.OAuth.AuthorizationServer.Plug, as: AuthorizationPlug
+  alias Snodo.OAuth.AuthorizationServer.Store.Memory
+  alias Snodo.OAuth.AuthorizationServer.Verifier
+  alias Snodo.OAuth.Client, as: OAuthClient
+  alias Snodo.Server.Executor
+  alias SnodoTest.FakeOAuth
+  alias SnodoTest.OAuthFixtures.Endpoint, as: ResourceEndpoint
+
+  defmodule IdentityTool do
+    @moduledoc false
+    use Snodo.Tool, name: "read_identity"
+
+    @impl true
+    def call(_arguments, %{auth: auth}) do
+      {:ok,
+       Snodo.Result.structured(%{
+         "principal" => auth.principal,
+         "scopes" => auth.scopes,
+         "role" => auth.claims["role"],
+         "client_id" => auth.claims["client_id"]
+       })}
+    end
+  end
+
+  defmodule Endpoint do
+    @moduledoc false
+    @behaviour Plug
+
+    @impl true
+    def init(config), do: config
+
+    @impl true
+    def call(%Conn{method: "POST", request_path: "/consent"} = conn, config) do
+      {server, _resource} = Agent.get(config, & &1)
+      {:ok, body, conn} = Conn.read_body(conn)
+      %{"request_id" => request_id} = URI.decode_query(body)
+
+      {:ok, conn} =
+        AuthorizationServer.approve(conn, server, request_id,
+          subject: "ada",
+          claims: %{"role" => "reader"}
+        )
+
+      conn
+    end
+
+    def call(conn, config) do
+      {server, resource} = Agent.get(config, & &1)
+
+      conn
+      |> AuthorizationPlug.call(server)
+      |> ResourceEndpoint.call(resource)
+    end
+  end
+
+  test "a dynamically registered client calls a protected tool with the approved identity" do
+    store = start_supervised!({Memory, []})
+    {issuer, resource} = listen(store)
+
+    oauth =
+      start_supervised!(
+        {OAuthClient,
+         resource: resource,
+         authorize: &approve_in_browser(&1, issuer),
+         authorization_timeout: 5_000}
+      )
+
+    assert {:ok, client} =
+             Client.connect({:http, resource},
+               protocol: "2026-07-28",
+               token_provider: {OAuthClient, oauth},
+               timeout: 5_000
+             )
+
+    on_exit(fn -> Client.close(client) end)
+
+    assert {:ok,
+            %{
+              "structuredContent" => %{
+                "principal" => "ada",
+                "scopes" => ["mcp:read"],
+                "role" => "reader",
+                "client_id" => client_id
+              }
+            }} = Client.call_tool(client, "read_identity", %{})
+
+    redirect_uri = OAuthClient.redirect_uri(oauth)
+
+    assert {:ok,
+            %AuthorizationServer.Client{
+              source: :registration,
+              token_endpoint_auth_method: "none",
+              redirect_uris: [^redirect_uri]
+            }} = Memory.get_client(store, client_id)
+  end
+
+  defp listen(store) do
+    executor = start_supervised!({Executor, []})
+
+    runtime =
+      Snodo.Server.Runtime.new(
+        router: Snodo.Router.register_tool(Snodo.Router.new(), IdentityTool),
+        protocols: [Snodo.Protocol.V2026_07_28],
+        server_info: %{"name" => "oauth-flow", "version" => "0.1.0"},
+        capabilities: %{"tools" => %{}}
+      )
+
+    # Building issuer and resource metadata requires the port Bandit assigns.
+    config = start_supervised!({Agent, fn -> nil end})
+
+    listener =
+      start_supervised!(
+        {Bandit, plug: {Endpoint, config}, ip: {127, 0, 0, 1}, port: 0, startup_log: false}
+      )
+
+    {:ok, {_ip, port}} = ThousandIsland.listener_info(listener)
+    issuer = "http://127.0.0.1:#{port}"
+    resource = issuer <> "/mcp"
+    scopes = ["mcp:read"]
+
+    server =
+      AuthorizationServer.new(
+        issuer: issuer,
+        resources: [resource],
+        scopes_supported: scopes,
+        store: {Memory, store},
+        consent: fn conn, request -> Conn.send_resp(conn, 200, request.id) end
+      )
+
+    endpoint =
+      ResourceEndpoint.init(
+        metadata: [resource: resource, authorization_servers: [issuer], scopes_supported: scopes],
+        bearer: [resource: resource, verifier: {Verifier, server}, required_scopes: scopes],
+        runtime: runtime,
+        executor: executor
+      )
+
+    :ok = Agent.update(config, fn _ -> {AuthorizationPlug.init(server), endpoint} end)
+    {issuer, resource}
+  end
+
+  defp approve_in_browser(url, issuer) do
+    options = [autoredirect: false, timeout: 5_000]
+
+    assert {:ok, {{_version, 200, _reason}, headers, request_id}} =
+             :httpc.request(:get, {String.to_charlist(url), []}, options, body_format: :binary)
+
+    {~c"set-cookie", set_cookie} = List.keyfind(headers, ~c"set-cookie", 0)
+    [cookie | attributes] = set_cookie |> List.to_string() |> String.split("; ")
+    assert "path=/" in attributes
+
+    approval = {
+      String.to_charlist(issuer <> "/consent"),
+      [{~c"cookie", String.to_charlist(cookie)}],
+      ~c"application/x-www-form-urlencoded",
+      URI.encode_query(%{"request_id" => request_id})
+    }
+
+    assert {:ok, {{_version, 302, _reason}, redirect_headers, _body}} =
+             :httpc.request(:post, approval, options, body_format: :binary)
+
+    {~c"location", location} = List.keyfind(redirect_headers, ~c"location", 0)
+    FakeOAuth.follow(List.to_string(location))
+  end
+end
