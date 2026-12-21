@@ -59,6 +59,33 @@ defmodule Snodo.OAuth.AuthorizationServerIntegrationTest do
     end
   end
 
+  defmodule MetadataEndpoint do
+    @moduledoc false
+    @behaviour Plug
+
+    @impl true
+    def init(opts), do: opts
+
+    @impl true
+    def call(%Conn{method: "GET", request_path: "/client.json"} = conn, {owner, max_age}) do
+      send(owner, :client_metadata_fetched)
+
+      document = %{
+        "client_id" => Conn.request_url(conn),
+        "client_name" => "metadata-reader",
+        "redirect_uris" => ["http://127.0.0.1/callback"],
+        "token_endpoint_auth_method" => "none"
+      }
+
+      conn
+      |> Conn.put_resp_content_type("application/json")
+      |> Conn.put_resp_header("cache-control", "max-age=#{max_age}")
+      |> Conn.send_resp(200, JSON.encode!(document))
+    end
+
+    def call(conn, _opts), do: Conn.send_resp(conn, 404, "")
+  end
+
   test "a dynamically registered client calls a protected tool with the approved identity" do
     store = start_supervised!({Memory, []})
     {issuer, resource} = listen(store)
@@ -96,6 +123,48 @@ defmodule Snodo.OAuth.AuthorizationServerIntegrationTest do
 
     {_oauth, client} = connect(issuer, resource, client_id: client_id, client_secret: secret)
     assert read_identity(client) == client_id
+  end
+
+  test "a client ID metadata document is fetched once for authorization and token exchange" do
+    store = start_supervised!({Memory, []})
+    max_age = 120
+
+    listener =
+      start_supervised!(
+        {Bandit,
+         plug: {MetadataEndpoint, {self(), max_age}},
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false},
+        id: MetadataEndpoint
+      )
+
+    {:ok, {_ip, port}} = ThousandIsland.listener_info(listener)
+    client_id = "http://127.0.0.1:#{port}/client.json"
+
+    {issuer, resource} =
+      listen(store,
+        registration: false,
+        client_metadata_documents: [allow_private_addresses: true]
+      )
+
+    # The server accepts a loopback document in tests. Pass its URL as the
+    # explicit client ID so this test exercises server-side resolution.
+    {_oauth, client} = connect(issuer, resource, client_id: client_id)
+    assert read_identity(client) == client_id
+
+    assert_received :client_metadata_fetched
+    refute_received :client_metadata_fetched
+
+    assert {:ok,
+            %AuthorizationServer.Client{
+              source: :metadata_document,
+              client_name: "metadata-reader",
+              issued_at: issued_at,
+              expires_at: expires_at
+            }} = Memory.get_client(store, client_id)
+
+    assert expires_at - issued_at == max_age
   end
 
   defp connect(issuer, resource, opts \\ []) do
