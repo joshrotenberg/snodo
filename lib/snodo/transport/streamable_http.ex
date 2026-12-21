@@ -55,6 +55,7 @@ defmodule Snodo.Transport.StreamableHTTP do
   alias Snodo.Error
   alias Snodo.Extension.Registry, as: ExtensionRegistry
   alias Snodo.Protocol.Registry
+  alias Snodo.Protocol.V2026_07_28
   alias Snodo.Server
   alias Snodo.Server.Runtime
   alias Snodo.Session
@@ -71,6 +72,8 @@ defmodule Snodo.Transport.StreamableHTTP do
 
   @json_content_type "application/json"
   @protocol_header "mcp-protocol-version"
+  @version_key "io.modelcontextprotocol/protocolVersion"
+  @legacy_default_version "2025-03-26"
   @session_header "mcp-session-id"
   @default_local_origin_hosts ["127.0.0.1", "localhost", "::1"]
   @error_statuses %{
@@ -148,8 +151,8 @@ defmodule Snodo.Transport.StreamableHTTP do
   # The body is decoded once; errors after this point answer with its id.
   defp prepare_decoded(runtime, request, raw, opts) do
     with :ok <- route_response_object(runtime, raw, request, opts),
-         transport = transport_context(request),
-         {:ok, envelope} <- decode_envelope(raw, transport),
+         {:ok, envelope} <- decode_envelope(raw, transport_context(request)),
+         {:ok, envelope} <- infer_legacy_version(runtime, request, envelope, opts),
          {:ok, protocol} <- select_protocol(runtime, envelope),
          base_policy = protocol.transport_policy(envelope),
          {:ok, policy} <-
@@ -169,7 +172,7 @@ defmodule Snodo.Transport.StreamableHTTP do
       {:ok,
        %Prepared{
          raw: raw,
-         transport: put_session(transport, session),
+         transport: put_session(envelope.transport, session),
          protocol: protocol,
          kind: envelope.kind,
          policy: %{policy | mirrored_headers: Map.merge(policy.mirrored_headers, tool_mirrors)},
@@ -288,6 +291,15 @@ defmodule Snodo.Transport.StreamableHTTP do
 
   defp put_session(transport, session),
     do: %{transport | metadata: Map.put(transport.metadata, :session, session)}
+
+  defp session_for(
+         _runtime,
+         _request,
+         %Envelope{transport: %{metadata: %{session: %Session{} = session}}},
+         _protocol,
+         _opts
+       ),
+       do: {:ok, session, false}
 
   defp session_for(runtime, request, envelope, protocol, opts) do
     sessions = Keyword.get(opts, :sessions)
@@ -567,6 +579,63 @@ defmodule Snodo.Transport.StreamableHTTP do
     end
   end
 
+  # Resolve omitted versions only after checking the wire signals that
+  # distinguish modern and custom dialects from initialize-era traffic.
+  defp infer_legacy_version(runtime, request, envelope, opts) do
+    registry = runtime.protocol_registry
+
+    if envelope.method != "initialize" and not has_version_metadata?(envelope) and
+         not Enum.any?(request.headers, &protocol_signal?/1) and
+         not prefer_protocol_detection?(registry, envelope) do
+      registry
+      |> Registry.versions(era: :session)
+      |> apply_legacy_fallback(request, envelope, opts)
+    else
+      {:ok, envelope}
+    end
+  end
+
+  defp has_version_metadata?(%Envelope{params: %{"_meta" => %{@version_key => _}}}), do: true
+  defp has_version_metadata?(%Envelope{}), do: false
+
+  defp protocol_signal?({name, _value}) do
+    case String.downcase(name, :ascii) do
+      @protocol_header -> true
+      "mcp-method" -> true
+      "mcp-name" -> true
+      "mcp-param-" <> _ -> true
+      _other -> false
+    end
+  end
+
+  defp prefer_protocol_detection?(registry, envelope) do
+    Enum.any?(registry.protocols, fn
+      V2026_07_28 -> envelope.method in ["server/discover", "subscriptions/listen"]
+      protocol -> protocol.detect(envelope) in [:exact, :fallback]
+    end)
+  end
+
+  defp apply_legacy_fallback([], _request, envelope, _opts), do: {:ok, envelope}
+
+  defp apply_legacy_fallback([first | _] = versions, request, envelope, opts) do
+    case Keyword.get(opts, :sessions) do
+      nil ->
+        version = if @legacy_default_version in versions, do: @legacy_default_version, else: first
+        {:ok, put_legacy_version(envelope, version, nil)}
+
+      sessions ->
+        with {:ok, session} <- admit_session(request, sessions, opts, envelope.id) do
+          {:ok, put_legacy_version(envelope, session.protocol_version, session)}
+        end
+    end
+  end
+
+  defp put_legacy_version(envelope, version, session) do
+    transport = put_session(envelope.transport, session)
+    metadata = Map.put(transport.metadata, :legacy_http_version, version)
+    %{envelope | transport: %{transport | metadata: metadata}}
+  end
+
   # The version header is checked before any dialect's header rules apply. A
   # header that disagrees with the body's version is -32020. One that names a
   # version the runtime does not enable is -32022, so a client can tell it
@@ -603,7 +672,7 @@ defmodule Snodo.Transport.StreamableHTTP do
   end
 
   defp body_version(%Envelope{
-         params: %{"_meta" => %{"io.modelcontextprotocol/protocolVersion" => version}}
+         params: %{"_meta" => %{@version_key => version}}
        }),
        do: version
 

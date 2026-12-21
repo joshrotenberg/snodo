@@ -100,6 +100,17 @@ defmodule Snodo.Protocol.Registry do
     end
   end
 
+  # HTTP resolves a missing legacy version at admission. Use that same
+  # choice during dispatch without adding a header to the received request.
+  def select(
+        %__MODULE__{} = registry,
+        %Envelope{
+          transport: %{transport: :streamable_http, metadata: %{legacy_http_version: version}}
+        }
+      )
+      when is_binary(version),
+      do: fetch(registry, version)
+
   def select(%__MODULE__{} = registry, %Envelope{} = envelope) do
     detect(registry, envelope)
   end

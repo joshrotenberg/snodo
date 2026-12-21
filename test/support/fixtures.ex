@@ -310,9 +310,11 @@ defmodule SnodoTest.FutureDialect do
 
   @impl true
   def detect(%Envelope{kind: :request} = envelope) do
-    if Map.get(Protocol.request_meta(envelope), @version_key) == @version,
-      do: :exact,
-      else: false
+    case Protocol.request_meta(envelope) do
+      %{@version_key => @version} -> :exact
+      %{"com.acme/fallback" => true} -> :fallback
+      _other -> false
+    end
   end
 
   def detect(%Envelope{}), do: false

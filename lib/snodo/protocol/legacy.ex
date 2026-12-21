@@ -191,7 +191,6 @@ defmodule Snodo.Protocol.Legacy do
         server_requests: :opt_in,
         subscriptions: :opt_in,
         tasks: :unsupported,
-        missing_http_version: :unsupported,
         lifecycle_enforcement: :client_owned
       },
       specification: "https://modelcontextprotocol.io/specification/" <> version
@@ -384,8 +383,11 @@ defmodule Snodo.Protocol.Legacy do
         (is_nil(tool.output_schema) or object_schema?(tool.output_schema))
 
   defp validate_version(envelope, version) do
-    header =
-      TransportContext.get_header(envelope.transport.request_headers, "mcp-protocol-version")
+    transport = envelope.transport
+
+    requested =
+      TransportContext.get_header(transport.request_headers, "mcp-protocol-version") ||
+        transport.metadata[:legacy_http_version]
 
     metadata = Map.get(envelope.params, "_meta", %{})
 
@@ -396,10 +398,10 @@ defmodule Snodo.Protocol.Legacy do
       metadata[@version_key] not in [nil, version] ->
         {:error, Error.invalid_params("Conflicting protocol metadata")}
 
-      header == version ->
+      requested == version ->
         :ok
 
-      envelope.method == "initialize" and is_nil(header) ->
+      envelope.method == "initialize" and is_nil(requested) ->
         :ok
 
       true ->
@@ -763,6 +765,10 @@ defmodule Snodo.Protocol.Legacy do
   end
 
   def transport_policy(%Envelope{method: "initialize"}), do: %Policy{allowed_methods: ["POST"]}
+
+  def transport_policy(%Envelope{transport: %{metadata: %{legacy_http_version: version}}})
+      when is_binary(version),
+      do: %Policy{allowed_methods: ["POST"]}
 
   def transport_policy(_envelope),
     do: %Policy{allowed_methods: ["POST"], required_headers: ["mcp-protocol-version"]}
