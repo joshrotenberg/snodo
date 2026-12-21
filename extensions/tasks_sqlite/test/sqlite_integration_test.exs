@@ -439,7 +439,9 @@ defmodule Snodo.Extensions.Tasks.SQLite.IntegrationTest do
           |> Task.await_many(40_000)
         end)
 
-      assert Enum.all?(sequential ++ burst, &match?({:ok, %Snapshot{}}, &1))
+      created? = &match?({:ok, %Snapshot{}}, &1)
+      assert [] = Enum.reject(sequential, created?)
+      assert [] = Enum.reject(burst, created?)
 
       assert burst_ms <= 3 * sequential_ms + 250,
              "200 concurrent creations took #{burst_ms}ms, one at a time #{sequential_ms}ms"
