@@ -231,7 +231,12 @@ defmodule Snodo.SubscriptionBridgeTest do
       old_worker = worker(bridge)
       monitor = Process.monitor(old_worker)
       Process.exit(target, :kill)
-      assert_receive {:DOWN, ^monitor, :process, ^old_worker, :shutdown}, 1_000
+
+      # The supervisor can stop the worker before the monitor signal reaches it.
+      assert_receive {:DOWN, ^monitor, :process, ^old_worker, reason}
+                     when reason in [:shutdown, :noproc],
+                     1_000
+
       assert is_pid(hub(bridge))
       assert [_new_worker] = Helpers.await_members(config.scope, config.group, 1, [old_worker])
       assert source == Bridge.source(bridge)
