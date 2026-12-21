@@ -209,14 +209,20 @@ defmodule Snodo.WireDecoderPropertyTest do
     leaf = one_of([constant(nil), boolean(), json_integer(), float(), string(:utf8)])
 
     tree(leaf, fn child ->
-      one_of([
-        list_of(child, max_length: 4),
-        map_of(string(:utf8, max_length: 8), child, max_length: 4)
-      ])
+      one_of([list_of(child, max_length: 4), json_object(child)])
     end)
   end
 
-  defp json_object, do: map_of(string(:utf8, max_length: 8), json_value(), max_length: 4)
+  defp json_object, do: json_object(json_value())
+
+  defp json_object(value) do
+    # At small generation sizes the key generator can produce only the empty string.
+    # Build a map from pairs so duplicate keys do not exhaust uniqueness retries.
+    {string(:utf8, max_length: 8), value}
+    |> tuple()
+    |> list_of(max_length: 4)
+    |> map(&Map.new/1)
+  end
 
   defp json_integer do
     one_of([integer(), map(integer_literal(1..64), &String.to_integer/1)])
