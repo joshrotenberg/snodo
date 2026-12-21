@@ -213,8 +213,8 @@ defmodule Snodo.OAuth.AuthorizationServer.Client do
 
   defp redirect_match?(same, same), do: true
 
-  defp redirect_match?(registered, candidate) do
-    with {:ok, %URI{scheme: "http", host: host} = r} when host in @loopback <- URI.new(registered),
+  defp redirect_match?(allowed, candidate) do
+    with {:ok, %URI{scheme: "http", host: host} = r} when host in @loopback <- URI.new(allowed),
          {:ok, %URI{scheme: "http", host: ^host, fragment: nil} = c} <- URI.new(candidate) do
       r.path == c.path and r.query == c.query and r.userinfo == c.userinfo
     else
