@@ -63,32 +63,8 @@ defmodule Snodo.OAuth.AuthorizationServerIntegrationTest do
     store = start_supervised!({Memory, []})
     {issuer, resource} = listen(store)
 
-    oauth =
-      start_supervised!(
-        {OAuthClient,
-         resource: resource,
-         authorize: &approve_in_browser(&1, issuer),
-         authorization_timeout: 5_000}
-      )
-
-    assert {:ok, client} =
-             Client.connect({:http, resource},
-               protocol: "2026-07-28",
-               token_provider: {OAuthClient, oauth},
-               timeout: 5_000
-             )
-
-    on_exit(fn -> Client.close(client) end)
-
-    assert {:ok,
-            %{
-              "structuredContent" => %{
-                "principal" => "ada",
-                "scopes" => ["mcp:read"],
-                "role" => "reader",
-                "client_id" => client_id
-              }
-            }} = Client.call_tool(client, "read_identity", %{})
+    {oauth, client} = connect(issuer, resource)
+    client_id = read_identity(client)
 
     redirect_uri = OAuthClient.redirect_uri(oauth)
 
@@ -100,7 +76,63 @@ defmodule Snodo.OAuth.AuthorizationServerIntegrationTest do
             }} = Memory.get_client(store, client_id)
   end
 
-  defp listen(store) do
+  test "a pre-registered confidential client calls a protected tool with the approved identity" do
+    store = start_supervised!({Memory, []})
+    client_id = "configured-reader"
+    secret = "test-client-secret"
+
+    {issuer, resource} =
+      listen(store,
+        registration: false,
+        clients: [
+          %{
+            "client_id" => client_id,
+            "client_secret" => secret,
+            "redirect_uris" => ["http://127.0.0.1/callback"],
+            "token_endpoint_auth_method" => "client_secret_basic"
+          }
+        ]
+      )
+
+    {_oauth, client} = connect(issuer, resource, client_id: client_id, client_secret: secret)
+    assert read_identity(client) == client_id
+  end
+
+  defp connect(issuer, resource, opts \\ []) do
+    oauth_opts = [
+      resource: resource,
+      authorize: &approve_in_browser(&1, issuer),
+      authorization_timeout: 5_000
+    ]
+
+    oauth = start_supervised!({OAuthClient, Keyword.merge(oauth_opts, opts)})
+
+    assert {:ok, client} =
+             Client.connect({:http, resource},
+               protocol: "2026-07-28",
+               token_provider: {OAuthClient, oauth},
+               timeout: 5_000
+             )
+
+    on_exit(fn -> Client.close(client) end)
+    {oauth, client}
+  end
+
+  defp read_identity(client) do
+    assert {:ok,
+            %{
+              "structuredContent" => %{
+                "principal" => "ada",
+                "scopes" => ["mcp:read"],
+                "role" => "reader",
+                "client_id" => client_id
+              }
+            }} = Client.call_tool(client, "read_identity", %{})
+
+    client_id
+  end
+
+  defp listen(store, opts \\ []) do
     executor = start_supervised!({Executor, []})
 
     runtime =
@@ -124,14 +156,15 @@ defmodule Snodo.OAuth.AuthorizationServerIntegrationTest do
     resource = issuer <> "/mcp"
     scopes = ["mcp:read"]
 
-    server =
-      AuthorizationServer.new(
-        issuer: issuer,
-        resources: [resource],
-        scopes_supported: scopes,
-        store: {Memory, store},
-        consent: fn conn, request -> Conn.send_resp(conn, 200, request.id) end
-      )
+    server_opts = [
+      issuer: issuer,
+      resources: [resource],
+      scopes_supported: scopes,
+      store: {Memory, store},
+      consent: fn conn, request -> Conn.send_resp(conn, 200, request.id) end
+    ]
+
+    server = AuthorizationServer.new(Keyword.merge(server_opts, opts))
 
     endpoint =
       ResourceEndpoint.init(
