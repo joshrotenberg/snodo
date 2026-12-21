@@ -9,14 +9,17 @@ Merely loading a module does not enable it.
 
 `initialize` selects the exact requested enabled legacy version, or the first
 configured initialize-capable dialect for an unsupported proposal. Malformed
-initialization and conflicting version headers fail. Subsequent requests use
-`MCP-Protocol-Version`; missing headers are rejected because the March 2025
-fallback dialect is not implemented. Initialization does not require that header.
+initialization and conflicting version headers fail. Clients should send
+`MCP-Protocol-Version` on subsequent requests. When a request omits the version
+and carries no modern protocol markers, Snodo can use the session's negotiated
+version. In sessionless mode it uses a configured March 2025 dialect if one is
+enabled, or the first configured legacy dialect. Initialization does not
+require the version header.
 `notifications/initialized` returns an empty HTTP 202 response. Ping is supported.
 JSON-RPC errors from executing a request, such as an
 unknown tool or method, are returned with HTTP 200, because clients of these
 revisions treat a non-2xx answer as a transport failure and 404 as an expired
-session. Admission failures (media type, Origin, a missing or unsupported
+session. Admission failures (media type, Origin, or an unsupported
 `MCP-Protocol-Version`) keep their 4xx statuses. Authentication remains
 application owned and is evaluated for each request; session or client metadata
 never becomes an identity.

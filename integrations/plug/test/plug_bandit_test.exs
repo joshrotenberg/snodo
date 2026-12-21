@@ -800,7 +800,10 @@ defmodule Snodo.Transport.PlugBanditTest do
       assert {200, %{"id" => 5, "error" => %{"code" => -32_601}}} =
                rpc(port, unknown_method, options)
 
-      assert {400, _} = rpc(port, listed, legacy: true)
+      assert {202, nil} = rpc(port, initialized, legacy: true)
+
+      assert {200, %{"result" => %{"tools" => [%{"name" => "inspect_context"}]}}} =
+               rpc(port, listed, legacy: true)
 
       assert {400, _} =
                rpc(port, listed, legacy: true, headers: [{"mcp-protocol-version", "1900-01-01"}])
@@ -893,9 +896,9 @@ defmodule Snodo.Transport.PlugBanditTest do
         "params" => %{"requestId" => 77}
       }
 
-      assert {202, nil} = rpc(port, cancellation, Keyword.put(options, :auth, :beta))
+      assert {202, nil} = rpc(port, cancellation, legacy: true, auth: :beta)
       refute Snodo.Cancellation.cancelled?(token)
-      assert {202, nil} = rpc(port, cancellation, Keyword.put(options, :auth, :alpha))
+      assert {202, nil} = rpc(port, cancellation, legacy: true, auth: :alpha)
       assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 1_000
       assert Snodo.Cancellation.cancelled?(token)
       assert read_all(socket) =~ "HTTP/1.1 204"

@@ -8,6 +8,7 @@ defmodule Snodo.SessionHTTPTest do
   alias Snodo.Session.Manager
   alias Snodo.Subscription.Hub
   alias Snodo.Transport.StreamableHTTP.Server, as: HTTPServer
+  alias SnodoTest.FutureDialect
   alias SnodoTest.TestFixtures
   alias SnodoTest.TestTools.{Echo, Trapping}
 
@@ -102,6 +103,14 @@ defmodule Snodo.SessionHTTPTest do
     def call(_arguments, _context) do
       {:ok, Result.input_required(input_requests: %{"again" => Rounds.field("again")})}
     end
+  end
+
+  defmodule ProtocolProbe do
+    @moduledoc false
+    use Snodo.Tool, name: "protocol_probe"
+
+    @impl true
+    def call(_arguments, context), do: {:ok, Result.text(context.protocol_version)}
   end
 
   defmodule HeaderGate do
@@ -285,6 +294,114 @@ defmodule Snodo.SessionHTTPTest do
       assert %{status: 405} = raw_request(port, "GET", session_headers("2025-11-25", "x"), "")
     end
 
+    test "requests without a version use the negotiated session" do
+      runtime = TestFixtures.runtime(tools: [ProtocolProbe], protocols: @legacy)
+      %{port: port} = listen(runtime, request_gate: {HeaderGate, []})
+      alice = [{"x-user", "alice"}]
+
+      assert %{status: 200, headers: %{"mcp-session-id" => id}} =
+               initialize(port, "2025-06-18", alice)
+
+      assert %{status: 202} =
+               post(
+                 port,
+                 %{"jsonrpc" => "2.0", "method" => "notifications/initialized"},
+                 nil,
+                 id,
+                 alice
+               )
+
+      call = request(2, "tools/call", %{"name" => "protocol_probe", "arguments" => %{}})
+      assert %{status: 200, body: body} = post(port, call, nil, id, alice)
+
+      assert %{"id" => 2, "result" => %{"content" => [%{"text" => "2025-06-18"}]}} =
+               JSON.decode!(body)
+
+      assert %{status: 200, body: unknown} =
+               post(port, request(4, "example/missing"), nil, id, alice)
+
+      assert %{"id" => 4, "error" => %{"code" => -32_601}} = JSON.decode!(unknown)
+
+      assert %{status: 404} =
+               post(port, request(3, "tools/list"), nil, id, [{"x-user", "bob"}])
+    end
+
+    test "sessionless legacy HTTP accepts an omitted version and rejects an unsupported version" do
+      runtime = TestFixtures.runtime(tools: [Echo], protocols: [V2025_11_25])
+      %{port: port} = listen(runtime, sessions: false)
+
+      assert %{status: 200} = initialize(port, "2025-11-25")
+
+      assert %{status: 202} =
+               post(
+                 port,
+                 %{"jsonrpc" => "2.0", "method" => "notifications/initialized"},
+                 nil,
+                 nil
+               )
+
+      assert %{status: 200, body: body} = post(port, request(2, "tools/list"), nil, nil)
+      assert %{"result" => %{"tools" => [%{"name" => "echo"}]}} = JSON.decode!(body)
+
+      assert %{status: 400, body: refused} =
+               post(port, request(3, "tools/list"), "2024-11-05", nil)
+
+      assert %{"error" => %{"code" => -32_022}} = JSON.decode!(refused)
+    end
+
+    test "sessionless fallback follows the configured legacy order" do
+      runtime =
+        TestFixtures.runtime(
+          tools: [ProtocolProbe],
+          protocols: [V2026_07_28, V2025_06_18, V2025_11_25]
+        )
+
+      %{port: port} = listen(runtime, sessions: false)
+      call = request(1, "tools/call", %{"name" => "protocol_probe", "arguments" => %{}})
+
+      assert %{status: 200, body: body} = post(port, call, nil, nil)
+
+      assert %{"id" => 1, "result" => %{"content" => [%{"text" => "2025-06-18"}]}} =
+               JSON.decode!(body)
+    end
+
+    test "modern signals still require a version on a mixed listener", %{hub: hub} do
+      %{port: port} = listen(runtime(hub), sessions: false)
+
+      assert %{status: 400} = post(port, TestFixtures.request(1, "tools/list"), nil, nil)
+
+      assert %{status: 400} =
+               post(port, request(2, "tools/list"), nil, nil, [{"Mcp-Method", "tools/list"}])
+
+      invalid =
+        request(3, "tools/list", %{"_meta" => %{"io.modelcontextprotocol/protocolVersion" => nil}})
+
+      assert %{status: 400} = post(port, invalid, nil, nil)
+
+      assert %{status: 400} = post(port, request(4, "server/discover"), nil, nil)
+    end
+
+    test "an exact custom dialect match takes precedence over the fallback" do
+      runtime =
+        TestFixtures.runtime(
+          tools: [ProtocolProbe],
+          protocols: [V2026_07_28, V2025_11_25, FutureDialect]
+        )
+
+      %{port: port} = listen(runtime, sessions: false)
+      meta = FutureDialect.request_metadata(%{})
+      custom = request(1, "acme/echo", %{"name" => "protocol_probe", "_meta" => meta})
+      assert %{status: 200, body: body} = post(port, custom, nil, nil)
+      assert %{"result" => %{"futureValue" => _}} = JSON.decode!(body)
+
+      shared = request(2, "tools/list", %{"_meta" => meta})
+      assert %{status: 404} = post(port, shared, nil, nil)
+
+      fallback = put_in(custom, ["params", "_meta"], %{"com.acme/fallback" => true})
+      assert %{status: 200, body: body} = post(port, fallback, nil, nil)
+      assert %{"result" => %{"futureValue" => _}} = JSON.decode!(body)
+    end
+
     test "a session is bound to the principal that created it", %{hub: hub} do
       %{port: port} = listen(runtime(hub), request_gate: {HeaderGate, []})
 
@@ -458,7 +575,7 @@ defmodule Snodo.SessionHTTPTest do
       "params" => %{"requestId" => "slow", "reason" => "test"}
     }
 
-    assert %{status: 202} = post(port, cancel, "2025-11-25", id)
+    assert %{status: 202} = post(port, cancel, nil, id)
     assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}
     assert Snodo.Cancellation.cancelled?(cancellation)
     :gen_tcp.close(socket)
