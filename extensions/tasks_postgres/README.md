@@ -20,6 +20,12 @@ Add this package and a PostgreSQL driver to the host application:
 ```
 <!-- x-release-please-end -->
 
+Set the Postgrex requirement in the host application to the patched range.
+
+```elixir
+{:postgrex, ">= 0.23.1 and < 1.0.0"}
+```
+
 Then configure and supervise the Repo normally:
 
 ```elixir
