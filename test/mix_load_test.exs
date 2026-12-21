@@ -24,7 +24,7 @@ defmodule Snodo.MixLoadTest do
   test "held handlers fill the executor and every request beyond it is rejected" do
     # 2 running and 3 queued are held; the other 7 can only be rejected, and
     # the gate releases the held handlers once those 7 are answered.
-    gate = start_gate(release_after: 7)
+    gate = start_gate(release_after: 7, handlers: 2)
 
     opts =
       Keyword.merge(@small, requests: 12, concurrency: 12, max_concurrency: 2, max_queue: 3)
@@ -41,6 +41,59 @@ defmodule Snodo.MixLoadTest do
       assert t.to_start.count == 5
       assert t.rejection_latency.count == 7
     end
+  end
+
+  test "the gate waits for a handler that starts after the final rejection" do
+    executor = start_supervised!({Executor, []})
+    gate = start_gate(release_after: 7, handlers: 2)
+
+    second =
+      Task.async(fn ->
+        receive do
+          :snodo_load_release -> :ok
+        end
+      end)
+
+    send(gate, {:snodo_load_executor, executor})
+    send(gate, {:snodo_load_started, self()})
+
+    for _ <- 1..7, do: send(gate, {:snodo_load_outcome, :http, :rejected})
+
+    send(gate, {:snodo_load_started, second.pid})
+
+    assert_receive {:gate_full, _stats, 2}
+    assert_receive :snodo_load_release
+    assert :ok = Task.await(second)
+  end
+
+  test "the gate counts only rejected requests toward release" do
+    executor = start_supervised!({Executor, []})
+    gate = start_gate(release_after: 7, handlers: 2)
+
+    second =
+      Task.async(fn ->
+        receive do
+          :snodo_load_release -> :ok
+        end
+      end)
+
+    send(gate, {:snodo_load_executor, executor})
+    send(gate, {:snodo_load_started, self()})
+    send(gate, {:snodo_load_started, second.pid})
+
+    for _ <- 1..6, do: send(gate, {:snodo_load_outcome, :http, :rejected})
+    send(gate, {:snodo_load_outcome, :http, :unanswered})
+
+    # The gate acknowledges this after processing all earlier messages.
+    ref = make_ref()
+    send(gate, {:snodo_load_gate_sync, self(), ref})
+    assert_receive {:snodo_load_gate_synced, ^ref}
+    refute_received {:gate_full, _stats, _count}
+
+    send(gate, {:snodo_load_outcome, :http, :rejected})
+    assert_receive {:gate_full, _stats, 2}
+    assert_receive :snodo_load_release
+    assert :ok = Task.await(second)
   end
 
   test "a queue that holds every request rejects none and reports queue wait" do
@@ -175,19 +228,19 @@ defmodule Snodo.MixLoadTest do
     assert_raise Mix.Error, ~r/--backlog must be/, fn -> LoadTask.run(~w(--backlog 70000)) end
   end
 
-  # Holds every handler that starts. With `release_after: n`, once n requests
-  # have an outcome it reports the executor's counters and the number held to
-  # the test, then releases them and any later ones. The count restarts with
+  # Holds every handler that starts. Once the expected handlers have started
+  # and the rejection threshold is met, it reports the executor's counters and
+  # releases the held handlers and any later ones. The counts restart with
   # each scenario's executor.
   defp start_gate(opts) do
     test = self()
-    spawn_link(fn -> gate(test, Map.new(opts), %{executor: nil, held: [], outcomes: 0}) end)
+    spawn_link(fn -> gate(test, Map.new(opts), %{executor: nil, held: [], rejections: 0}) end)
   end
 
   defp gate(test, opts, state) do
     receive do
       {:snodo_load_executor, executor} ->
-        gate(test, opts, %{executor: executor, held: [], outcomes: 0})
+        gate(test, opts, %{executor: executor, held: [], rejections: 0})
 
       {:snodo_load_stdio_server, server} ->
         gate(test, opts, Map.put(state, :server, server))
@@ -199,19 +252,27 @@ defmodule Snodo.MixLoadTest do
           send(pid, :snodo_load_release)
           gate(test, opts, state)
         else
-          gate(test, opts, %{state | held: [pid | state.held]})
+          release_if_ready(test, opts, %{state | held: [pid | state.held]})
         end
 
-      {:snodo_load_outcome, _transport, _outcome} ->
-        state = %{state | outcomes: state.outcomes + 1}
+      {:snodo_load_outcome, _transport, :rejected} ->
+        release_if_ready(test, opts, %{state | rejections: state.rejections + 1})
 
-        if state.outcomes == opts.release_after do
-          send(test, {:gate_full, Executor.stats(state.executor), length(state.held)})
-          Enum.each(state.held, &send(&1, :snodo_load_release))
-          gate(test, opts, %{state | held: :released})
-        else
-          gate(test, opts, state)
-        end
+      {:snodo_load_outcome, _transport, _other} ->
+        gate(test, opts, state)
+
+      {:snodo_load_gate_sync, caller, ref} ->
+        send(caller, {:snodo_load_gate_synced, ref})
+        gate(test, opts, state)
     end
   end
+
+  defp release_if_ready(test, %{release_after: release_after, handlers: handlers} = opts, state)
+       when state.rejections >= release_after and length(state.held) == handlers do
+    send(test, {:gate_full, Executor.stats(state.executor), handlers})
+    Enum.each(state.held, &send(&1, :snodo_load_release))
+    gate(test, opts, %{state | held: :released})
+  end
+
+  defp release_if_ready(test, opts, state), do: gate(test, opts, state)
 end
