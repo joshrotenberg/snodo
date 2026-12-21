@@ -8,6 +8,7 @@ defmodule Snodo.OAuth.AuthorizationServer.Authorize do
   alias Plug.Conn
   alias Snodo.OAuth.AuthorizationServer
   alias Snodo.OAuth.AuthorizationServer.AuthorizationRequest
+  alias Snodo.OAuth.AuthorizationServer.BrowserBinding
   alias Snodo.OAuth.AuthorizationServer.Client
   alias Snodo.OAuth.AuthorizationServer.Clients
   alias Snodo.OAuth.AuthorizationServer.HTTP
@@ -16,7 +17,6 @@ defmodule Snodo.OAuth.AuthorizationServer.Authorize do
   alias Snodo.OAuth.ResourceServer
 
   @code_challenge ~r/\A[A-Za-z0-9\-._~]{43,128}\z/
-  @nonce ~r/\A[A-Za-z0-9_\-]{43}\z/
 
   @spec call(Conn.t(), AuthorizationServer.t()) :: Conn.t()
   def call(conn, server) do
@@ -138,52 +138,40 @@ defmodule Snodo.OAuth.AuthorizationServer.Authorize do
     do: {:error, "invalid_target", "only one resource may be requested"}
 
   defp start(conn, server, client, params, redirect_uri, scopes, resource, code_challenge) do
-    conn = Conn.fetch_cookies(conn)
-    nonce = browser_nonce(conn, server)
     id = Secret.generate()
-    now = AuthorizationServer.now(server)
+    key = Secret.hash(id)
 
-    request = %AuthorizationRequest{
-      client_id: client.client_id,
-      client_name: client.client_name,
-      redirect_uri: redirect_uri,
-      scopes: scopes,
-      resource: resource,
-      state: params["state"],
-      params: Map.reject(params, fn {_key, value} -> is_list(value) end),
-      code_challenge: code_challenge,
-      browser_hash: Secret.hash(nonce),
-      created_at: now,
-      expires_at: now + server.request_ttl
-    }
+    case BrowserBinding.issue(conn, server.cookie, key, server.request_ttl) do
+      {:ok, conn, browser_cookie, browser_hash} ->
+        now = AuthorizationServer.now(server)
 
-    :ok = Store.put_request(server.store, Secret.hash(id), request)
+        request = %AuthorizationRequest{
+          client_id: client.client_id,
+          client_name: client.client_name,
+          redirect_uri: redirect_uri,
+          scopes: scopes,
+          resource: resource,
+          state: params["state"],
+          params: Map.reject(params, fn {_key, value} -> is_list(value) end),
+          code_challenge: code_challenge,
+          browser_cookie: browser_cookie,
+          browser_hash: browser_hash,
+          created_at: now,
+          expires_at: now + server.request_ttl
+        }
 
-    conn =
-      conn
-      |> Conn.put_resp_cookie(server.cookie.name, nonce,
-        http_only: true,
-        secure: server.cookie.secure,
-        same_site: "Lax",
-        max_age: server.request_ttl,
-        path: "/"
-      )
-      |> Conn.put_resp_header("cache-control", "no-store")
+        :ok = Store.put_request(server.store, key, request)
 
-    conn
-    |> then(&AuthorizationServer.invoke(server.consent, [&1, %{request | id: id}]))
-    |> Conn.halt()
-  end
+        conn
+        |> Conn.put_resp_header("cache-control", "no-store")
+        |> then(&AuthorizationServer.invoke(server.consent, [&1, %{request | id: id}]))
+        |> Conn.halt()
 
-  # One nonce per browser: a second authorization started in the same
-  # browser keeps the cookie, so both pending requests stay valid.
-  defp browser_nonce(conn, server) do
-    case conn.req_cookies[server.cookie.name] do
-      nonce when is_binary(nonce) ->
-        if Regex.match?(@nonce, nonce), do: nonce, else: Secret.generate()
-
-      nil ->
-        Secret.generate()
+      {:error, :too_many_pending} ->
+        AuthorizationServer.redirect(conn, server, redirect_uri, params["state"], [
+          {"error", "temporarily_unavailable"},
+          {"error_description", "Complete a pending authorization before starting another"}
+        ])
     end
   end
 end

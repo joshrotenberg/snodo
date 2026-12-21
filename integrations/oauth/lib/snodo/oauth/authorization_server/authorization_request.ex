@@ -24,6 +24,7 @@ defmodule Snodo.OAuth.AuthorizationServer.AuthorizationRequest do
   | `:state` | The client's `state`, returned in the redirect |
   | `:params` | Every query parameter of the request, for parameters such as `prompt` or `login_hint` |
   | `:code_challenge` | The PKCE `S256` challenge |
+  | `:browser_cookie` | The name of this request's browser binding cookie, or `nil` for older requests |
   | `:browser_hash` | The digest of the browser binding cookie |
   | `:created_at`, `:expires_at` | Unix seconds |
   """
@@ -45,6 +46,7 @@ defmodule Snodo.OAuth.AuthorizationServer.AuthorizationRequest do
     :resource,
     :state,
     :code_challenge,
+    :browser_cookie,
     :browser_hash,
     :created_at,
     :expires_at,
@@ -62,6 +64,7 @@ defmodule Snodo.OAuth.AuthorizationServer.AuthorizationRequest do
           state: String.t() | nil,
           params: %{optional(String.t()) => String.t()},
           code_challenge: String.t(),
+          browser_cookie: String.t() | nil,
           browser_hash: String.t(),
           created_at: integer(),
           expires_at: integer()

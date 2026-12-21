@@ -57,12 +57,15 @@ defmodule Snodo.OAuth.AuthorizationServer do
   application has already authenticated, or redirect to a login page and
   approve later. A request expires after `:request_ttl` seconds.
 
-  The plug binds each request to the browser that started it with an
-  `HttpOnly`, `SameSite=Lax` cookie, and `approve/4` refuses a request from
-  another browser. The application's consent form still needs its usual
-  CSRF protection. The consent page is the defense against a malicious
-  client that registered itself: show the client name and redirect host,
-  and do not approve without the user's action unless the client is known.
+  The plug issues a separate `HttpOnly`, `SameSite=Lax` browser binding
+  cookie for each pending request and expires it on approval or denial.
+  `approve/4` refuses a request from another browser. Protect the
+  application's consent form with CSRF checks. Show the client name and
+  redirect host, and require the user to approve unfamiliar clients.
+
+  If the browser sends the configured maximum number of binding cookies,
+  `/authorize` responds with `temporarily_unavailable`. Completing a
+  pending request or letting its cookie expire frees a slot.
 
   ## Configuration
 
@@ -98,7 +101,7 @@ defmodule Snodo.OAuth.AuthorizationServer do
   | `:request_ttl` | 600 | How long a pending authorization request waits for `approve/4` or `deny/4` |
   | `:paths` | under the issuer's path | Request paths: `:metadata`, `:authorize`, `:token`, `:register`, `:revoke` |
   | `:metadata` | `%{}` | Further RFC 8414 fields, string keys; computed fields take precedence |
-  | `:cookie` | `[]` | `:name` (`"_snodo_oauth"`) and `:secure` (true for an `https` issuer) for the browser binding cookie |
+  | `:cookie` | `[]` | `:name` prefix (`"_snodo_oauth"`), `:secure` (true for an `https` issuer), and `:max_pending` (16) for browser binding cookies |
   | `:max_body_bytes` | 65,536 | The largest token, revocation, or registration request body |
   | `:clock` | system time | A zero-arity function returning Unix seconds, for tests |
 
@@ -138,6 +141,7 @@ defmodule Snodo.OAuth.AuthorizationServer do
 
   alias Plug.Conn
   alias Snodo.OAuth.AuthorizationServer.AuthorizationRequest
+  alias Snodo.OAuth.AuthorizationServer.BrowserBinding
   alias Snodo.OAuth.AuthorizationServer.Client
   alias Snodo.OAuth.AuthorizationServer.Grant
   alias Snodo.OAuth.AuthorizationServer.Secret
@@ -191,7 +195,11 @@ defmodule Snodo.OAuth.AuthorizationServer do
           refresh_token_ttl: pos_integer(),
           code_ttl: pos_integer(),
           request_ttl: pos_integer(),
-          cookie: %{name: String.t(), secure: boolean()},
+          cookie: %{
+            required(:name) => String.t(),
+            required(:secure) => boolean(),
+            optional(:max_pending) => pos_integer()
+          },
           max_body_bytes: pos_integer()
         }
 
@@ -384,39 +392,22 @@ defmodule Snodo.OAuth.AuthorizationServer do
     do: take_request(conn, server, id)
 
   defp take_request(conn, server, id) when is_binary(id) do
-    conn = Conn.fetch_cookies(conn)
-
-    case Store.take_request(server.store, Secret.hash(id)) do
-      {:ok, %AuthorizationRequest{} = pending} ->
-        cond do
-          pending.expires_at <= now(server) ->
-            {:error, :expired}
-
-          not Secret.matches?(browser_nonce(conn, server), pending.browser_hash) ->
-            {:error, :browser_mismatch}
-
-          true ->
-            {:ok, conn, pending}
-        end
-
-      :error ->
-        {:error, :unknown_request}
+    with {:ok, %AuthorizationRequest{} = pending} <-
+           Store.take_request(server.store, Secret.hash(id)),
+         :ok <- check_request_expiry(server, pending),
+         {:ok, conn} <- BrowserBinding.confirm(conn, server.cookie, pending) do
+      {:ok, conn, pending}
+    else
+      :error -> {:error, :unknown_request}
+      {:error, _reason} = error -> error
     end
   end
 
   defp take_request(_conn, _server, other),
     do: raise(ArgumentError, "expected an AuthorizationRequest or its id, got: #{inspect(other)}")
 
-  @doc false
-  # The browser nonce: the request's cookie, or the one this conn is about
-  # to set (when the consent callback approves within the same request).
-  @spec browser_nonce(Conn.t(), t()) :: String.t() | nil
-  def browser_nonce(%Conn{} = conn, %__MODULE__{cookie: %{name: name}}) do
-    case conn.resp_cookies do
-      %{^name => %{value: value}} -> value
-      _none -> conn.req_cookies[name]
-    end
-  end
+  defp check_request_expiry(server, pending),
+    do: if(pending.expires_at > now(server), do: :ok, else: {:error, :expired})
 
   @doc false
   # Redirects to `redirect_uri` with `params`, `state`, and `iss` added to
@@ -587,13 +578,21 @@ defmodule Snodo.OAuth.AuthorizationServer do
 
   defp cookie!(issuer, opts) when is_list(opts) do
     opts =
-      Keyword.validate!(opts, name: "_snodo_oauth", secure: String.starts_with?(issuer, "https:"))
+      Keyword.validate!(opts,
+        name: "_snodo_oauth",
+        secure: String.starts_with?(issuer, "https:"),
+        max_pending: BrowserBinding.default_max_pending()
+      )
 
     unless is_binary(opts[:name]) and Regex.match?(~r/\A[A-Za-z0-9_\-]+\z/, opts[:name]),
       do:
         raise(ArgumentError, ":cookie name must be a cookie token, got: #{inspect(opts[:name])}")
 
-    %{name: opts[:name], secure: boolean!(opts[:secure], :secure)}
+    %{
+      name: opts[:name],
+      secure: boolean!(opts[:secure], :secure),
+      max_pending: positive!(opts[:max_pending], :max_pending)
+    }
   end
 
   defp cookie!(_issuer, other),

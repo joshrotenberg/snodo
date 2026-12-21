@@ -405,7 +405,9 @@ In `MyApp.Consent.submit/2`, fetch the session, parse the form, and run
 `Plug.CSRFProtection`. Scope the form parser to the consent route. Authenticate
 the resource owner, map the form's choice to `:approve` or `:deny`, and derive
 `subject` from the authenticated user's stable string ID. Pass the submission's
-connection so the authorization server can check its browser binding cookie.
+connection so the authorization server can check the pending request's browser
+binding cookie. Each pending request has its own cookie, which expires after
+approval, denial, or the request lifetime.
 
 ```elixir
 alias Snodo.OAuth.AuthorizationServer

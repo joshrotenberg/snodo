@@ -7,6 +7,8 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
   alias Plug.Conn
   alias Snodo.OAuth.AuthorizationServer
   alias Snodo.OAuth.AuthorizationServer.AuthorizationRequest
+  alias Snodo.OAuth.AuthorizationServer.Secret
+  alias Snodo.OAuth.AuthorizationServer.Store
   alias Snodo.OAuth.AuthorizationServer.Store.Memory
   alias Snodo.OAuth.AuthorizationServer.Verifier
   alias Snodo.OAuth.Client.PKCE
@@ -43,6 +45,7 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
             scopes_supported: ["has space"],
             default_scopes: ["mcp:admin"],
             access_token_ttl: 0,
+            cookie: [max_pending: 0],
             paths: [token: "token"],
             paths: [token: "/authorize"],
             clients: [%{"client_id" => "c", "redirect_uris" => ["ftp://x"]}],
@@ -272,12 +275,13 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
       assert response.halted
       assert Conn.get_resp_header(response, "cache-control") == ["no-store"]
 
+      assert_received {:consent, %AuthorizationRequest{} = request}
+      assert String.starts_with?(request.browser_cookie, "_snodo_oauth_")
+
       assert %{value: nonce, http_only: true, same_site: "Lax", secure: true, path: "/"} =
-               response.resp_cookies["_snodo_oauth"]
+               response.resp_cookies[request.browser_cookie]
 
       assert byte_size(nonce) == 43
-
-      assert_received {:consent, %AuthorizationRequest{} = request}
       assert request.id == response.resp_body
       assert request.client_id == client_id
       assert request.client_name == "Test Client"
@@ -481,31 +485,87 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
                  subject: "ada"
                )
 
-      other = conn(:post, "/consent") |> put_req_cookie("_snodo_oauth", String.duplicate("a", 43))
       started = authorize(server, params)
+      [cookie_name] = Map.keys(started.resp_cookies)
+      other = put_req_cookie(conn(:post, "/consent"), cookie_name, String.duplicate("a", 43))
 
       assert {:error, :browser_mismatch} =
                AuthorizationServer.deny(other, server, started.resp_body)
     end
 
-    test "a second authorization in the same browser keeps both requests valid", %{
+    test "two authorizations started before the browser has either cookie can both be decided", %{
+      server: server,
+      client_id: client_id
+    } do
+      {first_params, _verifier} = authorization_params(client_id, %{"state" => "first"})
+      {second_params, _verifier} = authorization_params(client_id, %{"state" => "second"})
+      first = authorize(server, first_params)
+      second = authorize(server, second_params)
+      [first_cookie] = Map.keys(first.resp_cookies)
+      [second_cookie] = Map.keys(second.resp_cookies)
+      assert first_cookie != second_cookie
+
+      consent = first |> browser() |> recycle_cookies(second)
+
+      assert {:ok, approved} =
+               AuthorizationServer.approve(consent, server, first.resp_body, subject: "ada")
+
+      assert %{"code" => _code, "state" => "first"} = redirect_query(approved)
+      assert [{^first_cookie, %{max_age: 0}}] = Map.to_list(approved.resp_cookies)
+
+      assert {:ok, denied} = AuthorizationServer.deny(browser(approved), server, second.resp_body)
+      assert %{"error" => "access_denied", "state" => "second"} = redirect_query(denied)
+      assert [{^second_cookie, %{max_age: 0}}] = Map.to_list(denied.resp_cookies)
+    end
+
+    test "a pending request with a legacy shared cookie can still be decided", %{
       server: server,
       client_id: client_id
     } do
       {params, _verifier} = authorization_params(client_id)
-      first = authorize(server, params)
-      second = authorize(server, params, first)
-      assert second.resp_cookies["_snodo_oauth"].value == first.resp_cookies["_snodo_oauth"].value
+      started = authorize(server, params)
+      key = Secret.hash(started.resp_body)
+      assert {:ok, pending} = Store.take_request(server.store, key)
+      :ok = Store.put_request(server.store, key, Map.delete(pending, :browser_cookie))
+      nonce = started.resp_cookies[pending.browser_cookie].value
+      consent = put_req_cookie(conn(:post, "/consent"), server.cookie.name, nonce)
 
-      assert {:ok, _conn} =
+      assert {:ok, approved} =
+               AuthorizationServer.approve(consent, server, started.resp_body, subject: "ada")
+
+      assert %{"code" => _code} = redirect_query(approved)
+      assert approved.resp_cookies == %{}
+    end
+
+    test "completing a pending authorization frees space for another" do
+      server = start_server(cookie: [name: "oauth_consent", max_pending: 2])
+      client_id = public_client(server)
+      {params, _verifier} = authorization_params(client_id)
+      unrelated = "oauth_consent_" <> String.duplicate("A", 42) <> "B"
+
+      session =
+        conn(:get, "/")
+        |> put_req_cookie("oauth_consent_session", "signed-in")
+        |> put_req_cookie(unrelated, "preference")
+
+      first = authorize(server, params, session)
+      assert_received {:consent, first_request}
+      assert String.starts_with?(first_request.browser_cookie, "oauth_consent_")
+      second = authorize(server, params, first)
+      assert_received {:consent, _request}
+
+      limited = authorize(server, params, second)
+      assert %{"error" => "temporarily_unavailable", "state" => "xyz"} = redirect_query(limited)
+      assert limited.resp_cookies == %{}
+      refute_received {:consent, _request}
+
+      assert {:ok, approved} =
                AuthorizationServer.approve(browser(second), server, first.resp_body,
                  subject: "ada"
                )
 
-      assert {:ok, _conn} =
-               AuthorizationServer.approve(browser(second), server, second.resp_body,
-                 subject: "ada"
-               )
+      assert authorize(server, params, approved).status == 200
+      assert_received {:consent, _request}
     end
 
     test "a request expires", %{client_id: _client_id} do
@@ -535,7 +595,9 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
       Agent.update(agent, fn _ -> server end)
       client_id = public_client(server)
       {params, _verifier} = authorization_params(client_id)
-      assert %{"code" => _code} = redirect_query(authorize(server, params))
+      approved = authorize(server, params)
+      assert %{"code" => _code} = redirect_query(approved)
+      assert [{_cookie, %{max_age: 0}}] = Map.to_list(approved.resp_cookies)
     end
 
     test "deny redirects with access_denied", %{server: server, client_id: client_id} do
