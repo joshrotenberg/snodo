@@ -25,10 +25,13 @@ defmodule Snodo.OAuth.AuthorizationServer do
   - The authorization code grant with PKCE `S256` only (RFC 7636), exact
     redirect URI matching with any port for loopback redirect URIs (RFC
     8252), resource indicators (RFC 8707), and the `iss` response parameter
-    (RFC 9207).
+    (RFC 9207). Clients that rely on a single registered redirect URI may
+    omit it from both the authorization and token requests.
   - The refresh token grant, with rotation: each refresh token works once,
     and presenting a used one revokes every token issued from the same
-    authorization. A code redeemed twice does the same.
+    authorization. A code redeemed twice does the same. The refreshed
+    access token can carry fewer scopes. The replacement refresh token
+    retains the scopes of the token it replaces.
   - Client authentication `none`, `client_secret_basic`, and
     `client_secret_post`.
   - Token revocation (RFC 7009).
@@ -347,6 +350,7 @@ defmodule Snodo.OAuth.AuthorizationServer do
         issued_at: now,
         expires_at: now + server.code_ttl,
         redirect_uri: pending.redirect_uri,
+        redirect_uri_required: Map.has_key?(pending.params, "redirect_uri"),
         code_challenge: pending.code_challenge
       }
 

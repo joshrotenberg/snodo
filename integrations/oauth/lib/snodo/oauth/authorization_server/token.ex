@@ -147,6 +147,8 @@ defmodule Snodo.OAuth.AuthorizationServer.Token do
 
   defp same_redirect_uri(%Grant{redirect_uri: uri}, uri), do: :ok
 
+  defp same_redirect_uri(%Grant{redirect_uri_required: false}, nil), do: :ok
+
   defp same_redirect_uri(_grant, _uri),
     do: {:error, "invalid_grant", "redirect_uri does not match the authorization request"}
 
@@ -176,12 +178,19 @@ defmodule Snodo.OAuth.AuthorizationServer.Token do
 
   defp issue(conn, server, client, %Grant{} = grant, scopes) do
     now = AuthorizationServer.now(server)
-    base = %{grant | scopes: scopes, issued_at: now, redirect_uri: nil, code_challenge: nil}
+    base = %{grant | issued_at: now, redirect_uri: nil, code_challenge: nil}
+
+    access_grant = %{
+      base
+      | type: :access,
+        scopes: scopes,
+        expires_at: now + server.access_token_ttl
+    }
+
     access = Secret.generate()
     refresh = if refresh?(server, client), do: Secret.generate()
 
-    with :ok <-
-           put(server, access, %{base | type: :access, expires_at: now + server.access_token_ttl}),
+    with :ok <- put(server, access, access_grant),
          :ok <-
            put_refresh(server, refresh, %{
              base

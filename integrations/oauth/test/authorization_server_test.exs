@@ -589,15 +589,19 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
       {code, verifier, _query} =
         code(server, client_id, %{}, subject: "ada", claims: %{"role" => "admin"})
 
-      assert {200, body, response} =
-               token(server, %{
-                 "grant_type" => "authorization_code",
-                 "code" => code,
-                 "code_verifier" => verifier,
-                 "client_id" => client_id,
-                 "redirect_uri" => @callback_uri,
-                 "resource" => resource()
-               })
+      params = %{
+        "grant_type" => "authorization_code",
+        "code" => code,
+        "code_verifier" => verifier,
+        "client_id" => client_id,
+        "redirect_uri" => @callback_uri,
+        "resource" => resource()
+      }
+
+      assert {400, %{"error" => "invalid_grant"}, _conn} =
+               token(server, Map.delete(params, "redirect_uri"))
+
+      assert {200, body, response} = token(server, params)
 
       assert %{
                "access_token" => access,
@@ -627,6 +631,39 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
       assert exp - iat == 3600
       assert {:error, :unknown_token} = Verifier.verify(refresh, server)
       assert {:error, :unknown_token} = Verifier.verify(code, server)
+    end
+
+    test "exchanges a code when the authorization defaulted to a single redirect URI", %{
+      server: server,
+      client_id: client_id
+    } do
+      for redirect <- [%{}, %{"redirect_uri" => @callback_uri}] do
+        {params, verifier} = authorization_params(client_id)
+        started = authorize(server, Map.delete(params, "redirect_uri"))
+        assert started.status == 200
+
+        assert {:ok, approved} =
+                 AuthorizationServer.approve(browser(started), server, started.resp_body,
+                   subject: "ada"
+                 )
+
+        assert %{"code" => code} = redirect_query(approved)
+
+        exchange = %{
+          "grant_type" => "authorization_code",
+          "code" => code,
+          "code_verifier" => verifier,
+          "client_id" => client_id
+        }
+
+        assert {400, %{"error" => "invalid_grant"}, _conn} =
+                 token(server, Map.put(exchange, "redirect_uri", @callback_uri <> "/other"))
+
+        assert {200, %{"access_token" => access}, _conn} =
+                 token(server, Map.merge(exchange, redirect))
+
+        assert {:ok, %{"sub" => "ada", "scope" => "mcp:read"}} = Verifier.verify(access, server)
+      end
     end
 
     test "approve may narrow the scopes", %{server: server, client_id: client_id} do
@@ -882,7 +919,10 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
       %{server: server, client_id: public_client(server)}
     end
 
-    test "rotates the refresh token", %{server: server, client_id: client_id} do
+    test "rotates the refresh token and preserves the approved scopes", %{
+      server: server,
+      client_id: client_id
+    } do
       %{"access_token" => access, "refresh_token" => refresh} =
         tokens(server, client_id, %{"scope" => "mcp:read mcp:write"})
 
@@ -900,13 +940,23 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
       assert {:ok, %{"scope" => "mcp:read"}} = Verifier.verify(access2, server)
       assert {:ok, _claims} = Verifier.verify(access, server)
 
+      rotated = %{
+        "grant_type" => "refresh_token",
+        "refresh_token" => refresh2,
+        "client_id" => client_id
+      }
+
       assert {400, %{"error" => "invalid_scope"}, _conn} =
-               token(server, %{
-                 "grant_type" => "refresh_token",
-                 "refresh_token" => refresh2,
-                 "client_id" => client_id,
-                 "scope" => "mcp:write"
-               })
+               token(server, Map.put(rotated, "scope", "mcp:admin"))
+
+      assert {200,
+              %{"access_token" => access3, "refresh_token" => refresh3, "scope" => "mcp:write"},
+              _conn} = token(server, Map.put(rotated, "scope", "mcp:write"))
+
+      assert {:ok, %{"scope" => "mcp:write"}} = Verifier.verify(access3, server)
+
+      assert {200, %{"scope" => "mcp:read mcp:write"}, _conn} =
+               token(server, %{rotated | "refresh_token" => refresh3})
     end
 
     test "a reused refresh token revokes the family", %{server: server, client_id: client_id} do

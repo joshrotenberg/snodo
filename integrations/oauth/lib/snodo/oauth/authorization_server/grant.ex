@@ -17,7 +17,8 @@ defmodule Snodo.OAuth.AuthorizationServer.Grant do
   | `:resource` | The canonical resource URI the grant is for (RFC 8707), the token's `aud` |
   | `:claims` | Extra claims the application attached when it approved, string keys |
   | `:issued_at`, `:expires_at` | Unix seconds |
-  | `:redirect_uri`, `:code_challenge` | Codes only: the values the token request must match |
+  | `:redirect_uri`, `:code_challenge` | Codes only: the resolved redirect URI and PKCE challenge |
+  | `:redirect_uri_required` | Codes only: the client supplied a redirect URI and must repeat it at exchange |
   """
 
   @enforce_keys [
@@ -40,6 +41,7 @@ defmodule Snodo.OAuth.AuthorizationServer.Grant do
     :expires_at,
     :redirect_uri,
     :code_challenge,
+    redirect_uri_required: true,
     scopes: [],
     claims: %{}
   ]
@@ -57,6 +59,7 @@ defmodule Snodo.OAuth.AuthorizationServer.Grant do
           issued_at: integer(),
           expires_at: integer(),
           redirect_uri: String.t() | nil,
+          redirect_uri_required: boolean(),
           code_challenge: String.t() | nil
         }
 end
