@@ -97,6 +97,15 @@ defmodule Snodo.ResourceRoutingTest do
     def read(params, _context), do: {:ok, Map.drop(params, ["uri", "_meta"])}
   end
 
+  defmodule UnicodePath do
+    @moduledoc false
+
+    use Snodo.Resource.Simple, uri_template: "mcp://demo/café/{entry}", name: "cafe_entry"
+
+    @impl true
+    def read(%{"entry" => entry}, _context), do: {:ok, %{"entry" => entry}}
+  end
+
   defp read(uri, resources) do
     runtime = TestFixtures.runtime(resources: resources)
 
@@ -134,6 +143,10 @@ defmodule Snodo.ResourceRoutingTest do
   describe "bound variables reach read/2" do
     test "one variable" do
       assert contents("hex://jason/info", [PackageInfo]) == %{"name" => "jason"}
+    end
+
+    test "an encoded resources/read routes to a template with a raw Unicode path literal" do
+      assert contents("mcp://demo/caf%C3%A9/guide", [UnicodePath]) == %{"entry" => "guide"}
     end
 
     test "several variables" do

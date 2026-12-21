@@ -15,7 +15,8 @@ defmodule Snodo.Resource.Template do
       follows it, as in `file:///{+path}`. An empty authority matches only an
       empty host.
     * Each path segment is one literal or one `{var}`. A `{var}` binds exactly
-      one whole, non-empty segment.
+      one whole, non-empty segment. Non-ASCII literal path characters allowed
+      by RFC 6570 are compiled to their UTF-8 percent escapes.
     * At most one variable-length path expression, anywhere in the path:
       * `/{+var}` (reserved expansion) binds one or more whole segments,
         joined with `/`;
@@ -374,7 +375,15 @@ defmodule Snodo.Resource.Template do
   defp compile_path(_items, _acc), do: {:error, @shared_segment}
 
   defp compile_segment([]), do: {:error, "an empty path segment"}
-  defp compile_segment([{:text, text}]), do: literal(text)
+
+  defp compile_segment([{:text, text}]) do
+    if Enum.all?(String.to_charlist(text), &path_literal_character?/1) do
+      # Keep ASCII, including authored percent escapes, byte for byte.
+      text |> URI.encode(&(&1 < 0x80)) |> literal()
+    else
+      {:error, "literal text that is not valid in a URI"}
+    end
+  end
 
   defp compile_segment([{:expression, op, specs}]) when op in ["", "+"] do
     case {op, specs} do
@@ -386,6 +395,16 @@ defmodule Snodo.Resource.Template do
   end
 
   defp compile_segment(_mixed), do: {:error, @shared_segment}
+
+  # RFC 6570 allows ucschar and iprivate in literal text. URI.new/1 checks
+  # ASCII later, after the path segments are assembled into a concrete URI.
+  defp path_literal_character?(char) when char < 0x10000 do
+    char < 0x80 or char in 0xA0..0xD7FF or char in 0xE000..0xFDCF or char in 0xFDF0..0xFFEF
+  end
+
+  defp path_literal_character?(char) do
+    (char <= 0xDFFFD or char >= 0xE1000) and rem(char, 0x10000) <= 0xFFFD
+  end
 
   defp literal(text) do
     case decode(text) do

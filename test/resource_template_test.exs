@@ -24,6 +24,25 @@ defmodule Snodo.ResourceTemplateTest do
       assert Template.variables(template) == ["name"]
     end
 
+    test "Unicode path literals compile to UTF-8 escapes while authored escapes stay exact" do
+      assert {:ok, template} = Template.compile("hex://packages/café%2f/{+path}/文档")
+
+      assert Template.match(template, "hex://packages/caf%C3%A9%2f/lib/demo/%E6%96%87%E6%A1%A3") ==
+               {:ok, %{"path" => "lib/demo"}}
+
+      assert :error =
+               Template.match(template, "hex://packages/caf%C3%A9%2F/lib/demo/%E6%96%87%E6%A1%A3")
+    end
+
+    test "supplementary-plane Unicode path literals also compile to UTF-8 escapes" do
+      for {literal, escaped} <- [{"\u{E1000}", "%F3%A1%80%80"}, {"\u{F0000}", "%F3%B0%80%80"}] do
+        assert {:ok, template} = Template.compile("hex://packages/#{literal}/{name}")
+
+        assert Template.match(template, "hex://packages/#{escaped}/ecto") ==
+                 {:ok, %{"name" => "ecto"}}
+      end
+    end
+
     test "percent-encoded literal characters remain supported" do
       assert {:ok, template} = Template.compile("hex://packages/hello%20world/{name}")
 
@@ -164,7 +183,10 @@ defmodule Snodo.ResourceTemplateTest do
             "hex://packages/<literal>",
             "hex://packages/back\\slash",
             "hex://[invalid]/{name}",
-            "hex://packages/café"
+            "hex://café/{name}",
+            "hex://packages/\u0085",
+            "hex://packages/\u{E0FFF}",
+            "hex://packages/\u{10FFFF}"
           ] do
         assert refused(template) =~ "not valid in a URI"
       end
