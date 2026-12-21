@@ -34,6 +34,7 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.ContractTest do
   defmacro __using__(_opts) do
     blocks = [
       client_test(),
+      registration_test(),
       request_test(),
       grant_test(),
       exchange_rollback_test(),
@@ -83,6 +84,54 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.ContractTest do
         assert :ok = Store.put_client(store, revised)
         assert {:ok, ^revised} = Store.get_client(store, client.client_id)
         assert {:ok, ^document} = Store.get_client(store, document.client_id)
+      end
+    end
+  end
+
+  defp registration_test do
+    quote do
+      test "admits only one registration at the last available slot", %{oauth_store: store} do
+        now = System.os_time(:second)
+
+        document = %Client{
+          client_id: "https://client.example.test/client.json",
+          source: :metadata_document,
+          token_endpoint_auth_method: "none",
+          redirect_uris: ["https://client.example.test/callback"],
+          issued_at: now,
+          expires_at: now + 600
+        }
+
+        configured = %{document | client_id: "configured", source: :configured, expires_at: nil}
+        first = %{configured | client_id: "registered-first", source: :registration}
+        second = %{first | client_id: "registered-second"}
+
+        assert :ok = Store.put_client(store, document)
+        assert :ok = Store.put_client(store, configured)
+
+        clients = [first, second]
+
+        operations =
+          Enum.map(clients, fn client -> fn -> Store.register_client(store, client, 1) end end)
+
+        results = oauth_store_run_together(operations)
+        assert Enum.sort(results) == [:ok, {:error, :capacity}]
+
+        for {client, result} <- Enum.zip(clients, results) do
+          case result do
+            :ok ->
+              assert {:ok, ^client} = Store.get_client(store, client.client_id)
+              duplicate = %{client | client_name: "Updated client"}
+              assert {:error, :unavailable} = Store.register_client(store, duplicate, 2)
+              assert {:ok, ^client} = Store.get_client(store, client.client_id)
+
+            {:error, :capacity} ->
+              assert :error = Store.get_client(store, client.client_id)
+          end
+        end
+
+        assert {:ok, ^document} = Store.get_client(store, document.client_id)
+        assert {:ok, ^configured} = Store.get_client(store, configured.client_id)
       end
     end
   end

@@ -13,10 +13,10 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.Memory do
 
       store: {Snodo.OAuth.AuthorizationServer.Store.Memory, MyApp.OAuthStore}
 
-  One process serializes every call, which makes `exchange_grant/5` and
-  `take_request/2` atomic. Every `:sweep_interval` milliseconds (default
-  60,000) it deletes requests, grants, cached metadata document clients, and
-  family revocations whose time has passed.
+  One process serializes every call, which makes `register_client/3`,
+  `exchange_grant/5`, and `take_request/2` atomic. Every `:sweep_interval`
+  milliseconds (default 60,000) it deletes requests, grants, cached
+  metadata document clients, and family revocations whose time has passed.
   """
 
   @behaviour Snodo.OAuth.AuthorizationServer.Store
@@ -43,6 +43,10 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.Memory do
 
   @impl Snodo.OAuth.AuthorizationServer.Store
   def put_client(store, %Client{} = client), do: GenServer.call(store, {:put_client, client})
+
+  @impl Snodo.OAuth.AuthorizationServer.Store
+  def register_client(store, %Client{source: :registration} = client, limit),
+    do: GenServer.call(store, {:register_client, client, limit})
 
   @impl Snodo.OAuth.AuthorizationServer.Store
   def get_client(store, client_id), do: GenServer.call(store, {:get_client, client_id})
@@ -85,6 +89,26 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.Memory do
   @impl GenServer
   def handle_call({:put_client, client}, _from, state),
     do: {:reply, :ok, put_in(state.clients[client.client_id], client)}
+
+  def handle_call({:register_client, client, limit}, _from, state) do
+    count =
+      Enum.count_until(
+        state.clients,
+        fn {_id, stored} -> stored.source == :registration end,
+        limit
+      )
+
+    cond do
+      count == limit ->
+        {:reply, {:error, :capacity}, state}
+
+      Map.has_key?(state.clients, client.client_id) ->
+        {:reply, {:error, :unavailable}, state}
+
+      true ->
+        {:reply, :ok, put_in(state.clients[client.client_id], client)}
+    end
+  end
 
   def handle_call({:get_client, client_id}, _from, state),
     do: {:reply, Map.fetch(state.clients, client_id), state}

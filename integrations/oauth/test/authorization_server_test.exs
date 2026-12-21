@@ -36,6 +36,9 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
       :ok
     end
 
+    def register_client(store, client, limit),
+      do: result(:register_client, fn -> Memory.register_client(store, client, limit) end)
+
     def get_grant(store, key), do: result(:get_grant, fn -> Memory.get_grant(store, key) end)
 
     def exchange_grant(store, key, grant, replacements, now),
@@ -67,6 +70,12 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
       assert nested.paths.token == "/oauth/token"
     end
 
+    test "requires the store's registration callback when registration is enabled" do
+      assert_raise ArgumentError, ~r/must implement register_client\/3/, fn ->
+        start_server(store: {__MODULE__, :unused})
+      end
+    end
+
     test "refuses invalid options" do
       store = {Memory, :unused}
       base = [issuer: issuer(), resources: [resource()], store: store, consent: &consent/2]
@@ -79,6 +88,7 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
             scopes_supported: ["has space"],
             default_scopes: ["mcp:admin"],
             access_token_ttl: 0,
+            max_registered_clients: 0,
             cookie: [max_pending: 0],
             paths: [token: "token"],
             paths: [token: "/authorize"],
@@ -200,6 +210,34 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
       assert body["client_secret_expires_at"] == 0
       assert byte_size(body["client_secret"]) == 43
       assert body["grant_types"] == ["authorization_code"]
+    end
+
+    test "refuses new registrations at capacity and retains issued client IDs" do
+      server = start_server(max_registered_clients: 1)
+      metadata = %{"redirect_uris" => [@callback_uri]}
+
+      assert {201, %{"client_id" => id}} = register(server, metadata)
+
+      assert {503,
+              %{
+                "error" => "temporarily_unavailable",
+                "error_description" => "Client registration capacity reached"
+              }} = register(server, metadata)
+
+      assert {:ok, %{client_id: ^id}} = Store.get_client(server.store, id)
+    end
+
+    test "a failed registration write leaves the slot available" do
+      server = start_server(max_registered_clients: 1)
+      {Memory, memory} = server.store
+      server = %{server | store: {TransientStore, memory}}
+      metadata = %{"redirect_uris" => [@callback_uri]}
+
+      TransientStore.fail_next(:register_client)
+
+      assert {503, %{"error" => "temporarily_unavailable"}} = register(server, metadata)
+      assert {201, %{"client_id" => id}} = register(server, metadata)
+      assert {:ok, %{client_id: ^id}} = Store.get_client(server.store, id)
     end
 
     test "refuses invalid metadata" do

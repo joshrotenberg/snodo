@@ -55,7 +55,15 @@ defmodule Snodo.OAuth.AuthorizationServer.Registration do
         expires_at: nil
     }
 
-    :ok = Store.put_client(server.store, client)
-    HTTP.json(conn, 201, Client.registration_response(client, secret), no_store: true)
+    case Store.register_client(server.store, client, server.max_registered_clients) do
+      :ok ->
+        HTTP.json(conn, 201, Client.registration_response(client, secret), no_store: true)
+
+      {:error, :capacity} ->
+        HTTP.error(conn, 503, "temporarily_unavailable", "Client registration capacity reached")
+
+      {:error, :unavailable} ->
+        HTTP.error(conn, 503, "temporarily_unavailable", "Client registration unavailable")
+    end
   end
 end

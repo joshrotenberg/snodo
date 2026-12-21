@@ -434,16 +434,25 @@ end
 To grant fewer scopes, pass the approved subset as `:scopes`. Denial sends
 `access_denied` through the registered client redirect. For clients that
 register dynamically, set `:registration` to `true` or supply a function
-that evaluates the validated client metadata. See
+that evaluates the validated client metadata. Each store admits up to
+`:max_registered_clients` dynamic registrations (default 1,000). At
+capacity the endpoint returns HTTP 503 with `temporarily_unavailable`.
+Existing registrations remain usable. Configured clients and cached client
+metadata documents have no effect on this count. Increase the limit or
+remove obsolete registrations from the backing store to make room. See
 `Snodo.OAuth.AuthorizationServer` for supported grants, options, and defaults.
 
 The memory store is local to one process and loses registrations and issued
 tokens on restart. Use an adapter implementing
 `Snodo.OAuth.AuthorizationServer.Store` when state must survive a restart or
-be shared across nodes. Implement `exchange_grant/5` as a transaction that
-marks the source grant used and inserts its replacements. Run
+be shared across nodes. With dynamic registration enabled,
+`AuthorizationServer.new/1` requires the adapter to export
+`register_client/3`. The callback checks the shared capacity and inserts
+the client in a single operation. Implement
+`exchange_grant/5` as a transaction that marks the source grant used and
+inserts its replacements. Run
 `Snodo.OAuth.AuthorizationServer.Store.ContractTest` against the adapter to
-check concurrent exchange, rollback, and revocation.
+check concurrent registration and exchange, rollback, and revocation.
 
 Run `mix example.oauth.authorization_server` from this package to check the
 embedded issuer. To try the consent prompt, run the example script with

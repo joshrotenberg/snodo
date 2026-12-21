@@ -11,10 +11,12 @@ import {
   ClientCredentialsProvider,
   InsufficientScopeError,
   ProtocolError,
+  RegistrationRejectedError,
   StreamableHTTPClientTransport,
   UnauthorizedError,
   discoverOAuthProtectedResourceMetadata,
   extractWWWAuthenticateParams,
+  registerClient,
 } from "@modelcontextprotocol/client";
 
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -186,6 +188,23 @@ async function authorizationCode(server) {
   return { authorizationCode: true, dynamicRegistration: true, pkce: "S256", resourceIndicator: true, policyRefusal: -32003 };
 }
 
+async function registrationCapacity(server) {
+  const { clientMetadata } = new InteropProvider();
+  await assert.rejects(
+    registerClient(server.issuer, {
+      clientMetadata,
+      fetchFn: (url, init) => fetch(url, { ...init, ...options() }),
+    }),
+    (error) => {
+      assert.ok(error instanceof RegistrationRejectedError, `unexpected ${error}`);
+      assert.equal(error.status, 503);
+      assert.equal(JSON.parse(error.body).error, "temporarily_unavailable");
+      return true;
+    },
+  );
+  return { registrationCapacity: 503 };
+}
+
 async function clientCredentials(server) {
   const provider = new ClientCredentialsProvider({
     clientId: server.clientId,
@@ -301,7 +320,7 @@ async function check(mode) {
     const transport = mode === "--embedded" ? "plug" : mode.slice(2);
     const userFlow = { transport, ...(await challenge(server)), ...(await authorizationCode(server)) };
     if (mode === "--embedded") {
-      result = { ...userFlow, authorizationServer: "embedded" };
+      result = { ...userFlow, authorizationServer: "embedded", ...(await registrationCapacity(server)) };
     } else {
       result = {
         ...userFlow,

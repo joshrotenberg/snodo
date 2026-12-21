@@ -20,6 +20,9 @@ defmodule Snodo.OAuth.AuthorizationServer.Store do
 
   ## Atomicity
 
+  - `c:register_client/3` counts and inserts dynamic clients atomically.
+    In SQL, serialize these registrations per store so concurrent inserts
+    cannot admit more clients than the configured capacity.
   - `c:take_request/2` returns a request to exactly one caller and removes it.
   - `c:exchange_grant/5` marks a code or refresh token used and inserts all
     resulting grants in one operation. A failed exchange rolls back both
@@ -51,11 +54,24 @@ defmodule Snodo.OAuth.AuthorizationServer.Store do
   @type t :: {module(), term()}
   @type key :: String.t()
   @type lookup_result :: {:ok, Grant.t()} | :error | {:error, :unavailable}
+  @type registration_result :: :ok | {:error, :capacity | :unavailable}
   @type replacement :: {key(), Grant.t()}
   @type exchange_result :: :ok | :used | :error | {:error, :revoked | :unavailable}
 
   @doc "Stores `client` under its client ID, replacing any record with that ID."
   @callback put_client(arg :: term(), Client.t()) :: :ok
+
+  @doc """
+  Inserts a new `:registration` client if fewer than `limit` clients in
+  the store have that source. Atomic. Configured clients and cached
+  metadata documents do not count toward the limit.
+
+  Returns `{:error, :capacity}` at the limit and `{:error, :unavailable}`
+  if the store cannot insert the record, including a duplicate client ID.
+  Either error leaves all records intact.
+  """
+  @callback register_client(arg :: term(), Client.t(), limit :: pos_integer()) ::
+              registration_result()
 
   @doc "Fetches a client by client ID."
   @callback get_client(arg :: term(), client_id :: String.t()) :: {:ok, Client.t()} | :error
@@ -114,6 +130,11 @@ defmodule Snodo.OAuth.AuthorizationServer.Store do
   @doc false
   @spec put_client(t(), Client.t()) :: :ok
   def put_client({module, arg}, client), do: module.put_client(arg, client)
+
+  @doc false
+  @spec register_client(t(), Client.t(), pos_integer()) :: registration_result()
+  def register_client({module, arg}, client, limit),
+    do: module.register_client(arg, client, limit)
 
   @doc false
   @spec get_client(t(), String.t()) :: {:ok, Client.t()} | :error

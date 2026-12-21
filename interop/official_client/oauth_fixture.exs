@@ -310,6 +310,7 @@ defmodule OAuthFixture.Embedded do
         resources: [resource],
         scopes_supported: scopes,
         store: {Memory, store},
+        max_registered_clients: 1,
         consent: &approve_fixture_user(&1, &2, config)
       )
 

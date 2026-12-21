@@ -97,6 +97,7 @@ defmodule Snodo.OAuth.AuthorizationServer do
   | `:scopes_supported` | `[]` | Scopes clients may request |
   | `:default_scopes` | `:scopes_supported` | Scopes granted when a request names none |
   | `:registration` | `true` | `true` for open dynamic client registration, `false` to turn it off, or a policy function of the validated `Snodo.OAuth.AuthorizationServer.Client` returning `:ok` or `{:error, description}` |
+  | `:max_registered_clients` | 1,000 | Maximum dynamic registrations in the store; new registrations receive HTTP 503 with `temporarily_unavailable` at capacity |
   | `:client_metadata_documents` | `false` | `true` or options to accept client ID metadata documents; see below |
   | `:clients` | `[]` | Configured clients: maps of RFC 7591 metadata with string keys, plus `"client_id"` and, for a confidential client, `"client_secret"` |
   | `:refresh_tokens` | `true` | Issue refresh tokens to clients registered for the `refresh_token` grant |
@@ -156,6 +157,7 @@ defmodule Snodo.OAuth.AuthorizationServer do
   @well_known "/.well-known/oauth-authorization-server"
   @scope_token ~r/\A[\x21\x23-\x5B\x5D-\x7E]+\z/
   @loopback ["localhost", "127.0.0.1", "::1"]
+  @max_registered_clients 1_000
 
   @enforce_keys [:issuer, :resources, :store, :consent, :paths]
   defstruct [
@@ -167,6 +169,7 @@ defmodule Snodo.OAuth.AuthorizationServer do
     :clock,
     :paths,
     :metadata_body,
+    max_registered_clients: @max_registered_clients,
     resources: [],
     scopes_supported: [],
     default_scopes: [],
@@ -188,6 +191,7 @@ defmodule Snodo.OAuth.AuthorizationServer do
           store: Store.t(),
           consent: callback(),
           registration: boolean() | callback(),
+          max_registered_clients: pos_integer(),
           client_metadata_documents: map() | nil,
           clock: callback() | nil,
           paths: %{atom() => String.t() | nil},
@@ -218,6 +222,7 @@ defmodule Snodo.OAuth.AuthorizationServer do
     scopes_supported: [],
     default_scopes: nil,
     registration: true,
+    max_registered_clients: @max_registered_clients,
     client_metadata_documents: false,
     clients: [],
     refresh_tokens: true,
@@ -250,6 +255,7 @@ defmodule Snodo.OAuth.AuthorizationServer do
     issuer = issuer!(opts[:issuer])
     scopes = scopes!(opts[:scopes_supported], :scopes_supported)
     default_scopes = scopes!(opts[:default_scopes] || scopes, :default_scopes)
+    registration = registration!(opts[:registration])
 
     unless default_scopes -- scopes == [],
       do: raise(ArgumentError, ":default_scopes must be a subset of :scopes_supported")
@@ -257,9 +263,10 @@ defmodule Snodo.OAuth.AuthorizationServer do
     server = %__MODULE__{
       issuer: issuer,
       resources: resources!(opts[:resources]),
-      store: store!(opts[:store]),
+      store: store!(opts[:store], registration),
       consent: callback!(opts[:consent], 2, :consent),
-      registration: registration!(opts[:registration]),
+      registration: registration,
+      max_registered_clients: positive!(opts[:max_registered_clients], :max_registered_clients),
       client_metadata_documents: cimd!(opts[:client_metadata_documents]),
       clock: opts[:clock] && callback!(opts[:clock], 0, :clock),
       paths: paths!(issuer, opts[:paths]),
@@ -476,14 +483,18 @@ defmodule Snodo.OAuth.AuthorizationServer do
     do:
       raise(ArgumentError, ":resources must be a non-empty list of URIs, got: #{inspect(other)}")
 
-  defp store!({module, _arg} = store) when is_atom(module) do
-    case Code.ensure_loaded(module) do
-      {:module, ^module} -> store
-      _error -> raise ArgumentError, ":store module #{inspect(module)} could not be loaded"
-    end
+  defp store!({module, _arg} = store, registration) when is_atom(module) do
+    unless Code.ensure_loaded?(module),
+      do: raise(ArgumentError, ":store module #{inspect(module)} could not be loaded")
+
+    if registration != false and not function_exported?(module, :register_client, 3),
+      do:
+        raise(ArgumentError, ":store module #{inspect(module)} must implement register_client/3")
+
+    store
   end
 
-  defp store!(other),
+  defp store!(other, _registration),
     do: raise(ArgumentError, ":store must be {module, arg}, got: #{inspect(other)}")
 
   defp callback!(fun, arity, _key) when is_function(fun, arity), do: fun
