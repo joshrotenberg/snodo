@@ -119,19 +119,18 @@ defmodule Snodo.OAuth.AuthorizationServer do
 
   | Option | Default | Meaning |
   |---|---|---|
-  | `:timeout_ms` | 5,000 | Connect and receive timeout |
-  | `:max_body_bytes` | 5,120 | The largest document accepted |
+  | `:timeout_ms` | 5,000 | Deadline for resolving, connecting, and reading the response |
+  | `:max_body_bytes` | 5,120 | Maximum document body size checked as bytes arrive |
   | `:cache_ttl` | 3,600 | Seconds to keep a document whose response sets no `max-age` |
   | `:max_cache_ttl` | 86,400 | The longest a document is kept, whatever its `max-age` |
   | `:allow_private_addresses` | `false` | Fetch from loopback, private, and link-local addresses, and over `http` to a loopback host; for tests |
 
   The document's `client_id` must equal its URL, it must list
   `redirect_uris`, and its `token_endpoint_auth_method` must be `none`.
-  Before fetching, the server resolves the host and refuses private and
-  special-purpose addresses. It does not pin the resolved address for the
-  connection, so a DNS answer that changes between the check and the
-  connection is not caught; run the server where outbound requests to
-  internal services are also blocked at the network.
+  The server resolves the host, rejects private and special-purpose
+  addresses by default, and connects directly to a checked address.
+  HTTPS certificate verification uses the host from the document URL.
+  The server does not follow redirects.
   """
 
   alias Plug.Conn

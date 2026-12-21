@@ -4,19 +4,21 @@ defmodule Snodo.OAuth.AuthorizationServer.ClientMetadataDocument do
   # an https URL with a path; the document at it is a JSON object whose
   # client_id equals the URL. Before fetching, every address the host
   # resolves to must be public, unless the configuration allows private
-  # addresses (tests). Redirects are not followed.
+  # addresses (tests). The connection uses one of those addresses and
+  # keeps the URL's host for TLS verification. Redirects are not followed.
 
   import Bitwise
 
+  alias Mint.HTTP1
   alias Snodo.OAuth.AuthorizationServer.Client
 
   @loopback ["localhost", "127.0.0.1", "::1"]
+  @fetch_error {:error, "the document could not be fetched"}
 
   @spec fetch(String.t(), map()) :: {:ok, Client.t(), non_neg_integer()} | {:error, String.t()}
   def fetch(url, config) do
     with {:ok, uri} <- check_url(url, config),
-         :ok <- check_addresses(uri.host, config),
-         {:ok, body, headers} <- get(url, config),
+         {:ok, body, headers} <- fetch_document(uri, config),
          {:ok, document} <- decode(body),
          :ok <- same_client_id(document, url),
          {:ok, client} <- client(document) do
@@ -37,6 +39,9 @@ defmodule Snodo.OAuth.AuthorizationServer.ClientMetadataDocument do
     end
   end
 
+  defp check_scheme(%URI{port: port}, _config) when is_integer(port) and port not in 1..65_535,
+    do: {:error, "the URL must use a valid TCP port"}
+
   defp check_scheme(%URI{scheme: "https"} = uri, _config), do: {:ok, uri}
 
   defp check_scheme(%URI{scheme: "http", host: host} = uri, %{allow_private_addresses: true})
@@ -47,17 +52,14 @@ defmodule Snodo.OAuth.AuthorizationServer.ClientMetadataDocument do
 
   defp dot_segment?(path), do: path |> String.split("/") |> Enum.any?(&(&1 in [".", ".."]))
 
-  defp check_addresses(_host, %{allow_private_addresses: true}), do: :ok
+  defp resolve_addresses(host, config) do
+    addresses = addresses(host)
 
-  defp check_addresses(host, _config) do
-    case addresses(host) do
-      [] ->
-        {:error, "the host does not resolve"}
-
-      addresses ->
-        if Enum.all?(addresses, &public?/1),
-          do: :ok,
-          else: {:error, "the host resolves to a non-public address"}
+    cond do
+      addresses == [] -> {:error, "the host does not resolve"}
+      config.allow_private_addresses -> {:ok, addresses}
+      Enum.all?(addresses, &public?/1) -> {:ok, addresses}
+      true -> {:error, "the host resolves to a non-public address"}
     end
   end
 
@@ -129,47 +131,143 @@ defmodule Snodo.OAuth.AuthorizationServer.ClientMetadataDocument do
     address |> Tuple.to_list() |> Enum.reduce(0, fn part, acc -> (acc <<< bits) + part end)
   end
 
-  defp get(url, config) do
-    {:ok, _started} = Application.ensure_all_started([:inets, :ssl])
+  defp fetch_document(uri, config) do
+    # The socket belongs to this task so a single deadline covers DNS,
+    # connecting, TLS negotiation, sending the request, and reading the body.
+    deadline = System.monotonic_time(:millisecond) + config.timeout_ms
 
-    http_options =
-      [timeout: config.timeout_ms, connect_timeout: config.timeout_ms, autoredirect: false] ++
-        ssl_options(url)
+    task =
+      Task.async(fn ->
+        with {:ok, addresses} <- resolve_addresses(uri.host, config) do
+          get(uri, addresses, config, deadline)
+        end
+      end)
 
-    request = {String.to_charlist(url), [{~c"accept", ~c"application/json"}]}
+    case Task.yield(task, max(0, deadline - System.monotonic_time(:millisecond))) do
+      {:ok, result} ->
+        result
 
-    case :httpc.request(:get, request, http_options, body_format: :binary) do
-      {:ok, {{_version, 200, _reason}, headers, body}}
-      when byte_size(body) <= config.max_body_bytes ->
-        {:ok, body, headers}
+      {:exit, _reason} ->
+        @fetch_error
 
-      {:ok, {{_version, 200, _reason}, _headers, _body}} ->
+      nil ->
+        _result = Task.shutdown(task, :brutal_kill)
+        @fetch_error
+    end
+  end
+
+  defp get(uri, addresses, config, deadline) do
+    target = URI.to_string(%URI{path: uri.path, query: uri.query})
+    headers = [{"accept", "application/json"}]
+    response = %{headers: nil, body: [], remaining: config.max_body_bytes, status: nil}
+
+    with {:ok, transport} <- transport(uri.scheme),
+         {:ok, conn} <- connect(uri, addresses, transport, deadline, []) do
+      try do
+        case HTTP1.request(conn, "GET", target, headers, nil) do
+          {:ok, conn, _ref} -> receive_document(conn, config.timeout_ms, response)
+          {:error, _conn, _reason} -> @fetch_error
+        end
+      after
+        {:ok, _closed} = HTTP1.close(conn)
+      end
+    end
+    |> case do
+      {:error, :too_large} ->
         {:error, "the document is larger than #{config.max_body_bytes} bytes"}
 
-      {:ok, {{_version, status, _reason}, _headers, _body}} ->
-        {:error, "the document request returned HTTP #{status}"}
-
-      {:error, _reason} ->
-        {:error, "the document could not be fetched"}
+      result ->
+        result
     end
   end
 
-  defp ssl_options(url) do
-    if URI.parse(url).scheme == "https" do
-      [
-        ssl: [
-          verify: :verify_peer,
-          cacerts: :public_key.cacerts_get(),
-          depth: 4,
-          customize_hostname_check: [
-            match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
-          ]
-        ]
-      ]
+  # Revisit candidates that timed out while sharing the deadline if no
+  # alternative connected and there is still time left.
+  defp connect(uri, [], transport, deadline, [_address | _rest] = timed_out),
+    do: connect(uri, Enum.reverse(timed_out), transport, deadline, :retry)
+
+  defp connect(_uri, [], _transport, _deadline, _timed_out), do: @fetch_error
+
+  defp connect(uri, [address | rest], {scheme, tls} = transport, deadline, timed_out) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      @fetch_error
     else
-      []
+      timeout = connect_timeout(remaining, rest, timed_out)
+
+      options = [
+        hostname: uri.host,
+        mode: :passive,
+        transport_opts: [timeout: timeout, send_timeout: remaining] ++ tls
+      ]
+
+      case HTTP1.connect(scheme, address, uri.port, options) do
+        {:ok, _conn} = result ->
+          result
+
+        {:error, %Mint.TransportError{reason: :timeout}} when is_list(timed_out) ->
+          connect(uri, rest, transport, deadline, [address | timed_out])
+
+        {:error, _reason} ->
+          connect(uri, rest, transport, deadline, timed_out)
+      end
     end
   end
+
+  defp connect_timeout(remaining, [], timed_out) when timed_out in [[], :retry], do: remaining
+
+  # TCP connect and TLS negotiation can each use the timeout. Reserve a
+  # share of the deadline for another address when one is available.
+  defp connect_timeout(remaining, _rest, _timed_out), do: max(1, div(remaining, 3))
+
+  defp transport("http"), do: {:ok, {:http, []}}
+
+  defp transport("https") do
+    {:ok, {:https, [cacerts: :public_key.cacerts_get(), versions: [:"tlsv1.3", :"tlsv1.2"]]}}
+  rescue
+    # OTP's trust-store loaders can raise while reading files or starting
+    # an OS tool. Fail the lookup without dropping certificate verification.
+    _error -> @fetch_error
+  end
+
+  defp receive_document(conn, timeout, response) do
+    case HTTP1.recv(conn, 0, timeout) do
+      {:ok, conn, events} ->
+        case Enum.reduce_while(events, response, &receive_event/2) do
+          %{} = response -> receive_document(conn, timeout, response)
+          result -> result
+        end
+
+      {:error, _conn, _reason, _events} ->
+        @fetch_error
+    end
+  end
+
+  defp receive_event({:status, _ref, 200}, response), do: {:cont, %{response | status: 200}}
+
+  defp receive_event({:status, _ref, status}, response) when status in 100..199 and status != 101,
+    do: {:cont, response}
+
+  defp receive_event({:status, _ref, status}, _response),
+    do: {:halt, {:error, "the document request returned HTTP #{status}"}}
+
+  defp receive_event({:headers, _ref, headers}, %{status: 200, headers: nil} = response),
+    do: {:cont, %{response | headers: headers}}
+
+  defp receive_event({:data, _ref, data}, %{remaining: remaining} = response)
+       when byte_size(data) <= remaining do
+    {:cont, %{response | remaining: remaining - byte_size(data), body: [data | response.body]}}
+  end
+
+  defp receive_event({:data, _ref, _data}, _response), do: {:halt, {:error, :too_large}}
+
+  defp receive_event({:done, _ref}, %{status: 200, headers: headers, body: chunks}),
+    do: {:halt, {:ok, IO.iodata_to_binary(Enum.reverse(chunks)), headers || []}}
+
+  defp receive_event({:error, _ref, _reason}, _response), do: {:halt, @fetch_error}
+
+  defp receive_event(_event, response), do: {:cont, response}
 
   defp decode(body) do
     case JSON.decode(body) do

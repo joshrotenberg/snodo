@@ -57,6 +57,7 @@ defmodule Snodo.OAuth.MixProject do
       snodo_dep(:snodo, "../.."),
       {:plug, "~> 1.20"},
       {:jose, "~> 1.11"},
+      {:mint, "~> 1.12.1"},
       # The integration tests drive Snodo.Transport.Plug on a real Bandit
       # listener. Neither is needed at runtime.
       {:snodo_plug, path: "../plug", only: [:dev, :test]},

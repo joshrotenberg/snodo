@@ -3,6 +3,11 @@ defmodule Snodo.OAuth.AuthorizationServer.ClientMetadataDocumentUnitTest do
 
   alias Snodo.OAuth.AuthorizationServer.ClientMetadataDocument
 
+  test "rejects a client metadata URL with an out-of-range port" do
+    assert {:error, "the URL must use a valid TCP port"} =
+             ClientMetadataDocument.fetch("https://client.example.test:65536/client.json", %{})
+  end
+
   test "public?/1 refuses special-purpose addresses" do
     for address <- [
           {0, 0, 0, 0},

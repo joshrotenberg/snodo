@@ -86,10 +86,22 @@ defmodule Snodo.OAuth.AuthorizationServerIntegrationTest do
       conn
       |> Conn.put_resp_content_type("application/json")
       |> Conn.put_resp_header("cache-control", cache_control)
-      |> Conn.send_resp(status, JSON.encode!(body))
+      |> send_document(status, body)
     end
 
     def call(conn, _opts), do: Conn.send_resp(conn, 404, "")
+
+    defp send_document(conn, status, {:chunked, chunks}) do
+      Enum.reduce_while(chunks, Conn.send_chunked(conn, status), fn chunk, conn ->
+        case Conn.chunk(conn, chunk) do
+          {:ok, conn} -> {:cont, conn}
+          {:error, _reason} -> {:halt, conn}
+        end
+      end)
+    end
+
+    defp send_document(conn, status, document),
+      do: Conn.send_resp(conn, status, JSON.encode!(document))
   end
 
   test "a dynamically registered client calls a protected tool with the approved identity" do
@@ -205,8 +217,33 @@ defmodule Snodo.OAuth.AuthorizationServerIntegrationTest do
     )
   end
 
+  test "authorization accepts a chunked document at the body limit with the original hostname" do
+    {issuer, resource, client_id, _store} =
+      listen_with_metadata("max-age=120",
+        document_host: "localhost",
+        document_response: &chunked_document(&1, 5_120)
+      )
+
+    {_oauth, client} = connect(issuer, resource, client_id: client_id)
+    assert read_identity(client) == client_id
+  end
+
+  test "authorization applies the body limit across metadata response chunks" do
+    assert_metadata_refused(
+      &chunked_document(&1, 5_121),
+      "the document is larger than 5120 bytes"
+    )
+  end
+
   test "authorization rejects an unsuccessful metadata response" do
     assert_metadata_refused(&{503, &1}, "the document request returned HTTP 503")
+  end
+
+  defp chunked_document(document, size) do
+    base_size = byte_size(JSON.encode!(Map.put(document, "padding", "")))
+    document = Map.put(document, "padding", String.duplicate("x", size - base_size))
+    <<first::binary-size(4096), rest::binary>> = JSON.encode!(document)
+    {200, {:chunked, [first, rest]}}
   end
 
   defp assert_metadata_refused(respond, reason) do
@@ -234,6 +271,7 @@ defmodule Snodo.OAuth.AuthorizationServerIntegrationTest do
 
   defp listen_with_metadata(cache_control, opts \\ []) do
     {respond, opts} = Keyword.pop(opts, :document_response, &{200, &1})
+    {host, opts} = Keyword.pop(opts, :document_host, "127.0.0.1")
     store = start_supervised!({Memory, []})
 
     listener =
@@ -250,7 +288,7 @@ defmodule Snodo.OAuth.AuthorizationServerIntegrationTest do
 
     # Pass the loopback document URL as the explicit client ID to exercise
     # metadata resolution on the authorization server.
-    client_id = "http://127.0.0.1:#{port}/client.json"
+    client_id = "http://#{host}:#{port}/client.json"
 
     metadata_opts = [
       registration: false,
