@@ -9,6 +9,7 @@ defmodule Snodo.OAuth.AuthorizationServerIntegrationTest do
   alias Snodo.OAuth.AuthorizationServer.Verifier
   alias Snodo.OAuth.Client, as: OAuthClient
   alias Snodo.Server.Executor
+  alias SnodoTest.AuthorizationServerHelpers, as: Helpers
   alias SnodoTest.FakeOAuth
   alias SnodoTest.OAuthFixtures.Endpoint, as: ResourceEndpoint
 
@@ -67,7 +68,7 @@ defmodule Snodo.OAuth.AuthorizationServerIntegrationTest do
     def init(opts), do: opts
 
     @impl true
-    def call(%Conn{method: "GET", request_path: "/client.json"} = conn, {owner, max_age}) do
+    def call(%Conn{method: "GET", request_path: "/client.json"} = conn, {owner, cache_control}) do
       send(owner, :client_metadata_fetched)
 
       document = %{
@@ -79,7 +80,7 @@ defmodule Snodo.OAuth.AuthorizationServerIntegrationTest do
 
       conn
       |> Conn.put_resp_content_type("application/json")
-      |> Conn.put_resp_header("cache-control", "max-age=#{max_age}")
+      |> Conn.put_resp_header("cache-control", cache_control)
       |> Conn.send_resp(200, JSON.encode!(document))
     end
 
@@ -125,31 +126,13 @@ defmodule Snodo.OAuth.AuthorizationServerIntegrationTest do
     assert read_identity(client) == client_id
   end
 
-  test "a client ID metadata document is fetched once for authorization and token exchange" do
-    store = start_supervised!({Memory, []})
+  test "a client ID metadata document is cached until its advertised expiry" do
+    {clock, clock_fun} = Helpers.fake_clock(System.os_time(:second))
     max_age = 120
 
-    listener =
-      start_supervised!(
-        {Bandit,
-         plug: {MetadataEndpoint, {self(), max_age}},
-         ip: {127, 0, 0, 1},
-         port: 0,
-         startup_log: false},
-        id: MetadataEndpoint
-      )
+    {issuer, resource, client_id, store} =
+      listen_with_metadata("max-age=#{max_age}", clock: clock_fun)
 
-    {:ok, {_ip, port}} = ThousandIsland.listener_info(listener)
-    client_id = "http://127.0.0.1:#{port}/client.json"
-
-    {issuer, resource} =
-      listen(store,
-        registration: false,
-        client_metadata_documents: [allow_private_addresses: true]
-      )
-
-    # The server accepts a loopback document in tests. Pass its URL as the
-    # explicit client ID so this test exercises server-side resolution.
     {_oauth, client} = connect(issuer, resource, client_id: client_id)
     assert read_identity(client) == client_id
 
@@ -165,6 +148,59 @@ defmodule Snodo.OAuth.AuthorizationServerIntegrationTest do
             }} = Memory.get_client(store, client_id)
 
     assert expires_at - issued_at == max_age
+
+    :ok = Helpers.advance(clock, max_age)
+    {_fresh_oauth, fresh_client} = connect(issuer, resource, client_id: client_id)
+    assert read_identity(fresh_client) == client_id
+
+    assert_received :client_metadata_fetched
+    refute_received :client_metadata_fetched
+
+    assert {:ok, %AuthorizationServer.Client{issued_at: ^expires_at, expires_at: new_expiry}} =
+             Memory.get_client(store, client_id)
+
+    assert new_expiry == expires_at + max_age
+  end
+
+  test "no-store prevents caching a client ID metadata document" do
+    {issuer, resource, client_id, store} = listen_with_metadata("max-age=120, no-store")
+
+    {_oauth, client} = connect(issuer, resource, client_id: client_id)
+    assert read_identity(client) == client_id
+
+    assert_received :client_metadata_fetched
+    assert_received :client_metadata_fetched
+    refute_received :client_metadata_fetched
+    assert :error = Memory.get_client(store, client_id)
+  end
+
+  defp listen_with_metadata(cache_control, opts \\ []) do
+    store = start_supervised!({Memory, []})
+
+    listener =
+      start_supervised!(
+        {Bandit,
+         plug: {MetadataEndpoint, {self(), cache_control}},
+         ip: {127, 0, 0, 1},
+         port: 0,
+         startup_log: false},
+        id: MetadataEndpoint
+      )
+
+    {:ok, {_ip, port}} = ThousandIsland.listener_info(listener)
+
+    # Pass the loopback document URL as the explicit client ID to exercise
+    # metadata resolution on the authorization server.
+    client_id = "http://127.0.0.1:#{port}/client.json"
+
+    metadata_opts = [
+      registration: false,
+      client_metadata_documents: [allow_private_addresses: true]
+    ]
+
+    {issuer, resource} = listen(store, Keyword.merge(metadata_opts, opts))
+
+    {issuer, resource, client_id, store}
   end
 
   defp connect(issuer, resource, opts \\ []) do
@@ -174,7 +210,7 @@ defmodule Snodo.OAuth.AuthorizationServerIntegrationTest do
       authorization_timeout: 5_000
     ]
 
-    oauth = start_supervised!({OAuthClient, Keyword.merge(oauth_opts, opts)})
+    oauth = start_supervised!({OAuthClient, Keyword.merge(oauth_opts, opts)}, id: make_ref())
 
     assert {:ok, client} =
              Client.connect({:http, resource},
