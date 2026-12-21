@@ -51,7 +51,7 @@ their output as `official-client-acceptance`, including on check failures.
   store-backed verifier, then checks the approved identity and scope policy
   on a real MCP tool call. A second registration reaches the configured
   capacity, and the SDK reports HTTP 503 with `temporarily_unavailable`.
-  [TypeScript SDK 2.5.0 OAuth flow](https://github.com/modelcontextprotocol/typescript-sdk/blob/v2.5.0/docs/clients/oauth.md#finish-the-flow-from-the-callback).
+  [TypeScript SDK 2.6.0 OAuth flow](https://github.com/modelcontextprotocol/typescript-sdk/blob/v2.6.0/docs/clients/oauth.md#finish-the-flow-from-the-callback).
 
 Successful checks print JSON summaries. An assertion or process error fails the
 command; the workflow does not suppress failures. MRTR fixtures bind HTTP to
