@@ -6,7 +6,9 @@ defmodule Snodo.OAuth.AuthorizationServer.Store do
   Configure a store as `store: {module, arg}`; every callback receives `arg`
   first. `Snodo.OAuth.AuthorizationServer.Store.Memory` keeps everything in
   one process. An application with a database implements this behaviour on
-  it, so tokens survive restarts and several nodes share them.
+  it, so tokens survive restarts and several nodes share them. Use
+  `Snodo.OAuth.AuthorizationServer.Store.ContractTest` to check an adapter
+  against the shared ExUnit suite.
 
   ## Keys
 

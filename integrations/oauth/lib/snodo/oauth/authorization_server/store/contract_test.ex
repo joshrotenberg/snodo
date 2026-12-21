@@ -1,0 +1,257 @@
+defmodule Snodo.OAuth.AuthorizationServer.Store.ContractTest do
+  @moduledoc """
+  Reusable ExUnit checks for a `Snodo.OAuth.AuthorizationServer.Store`
+  implementation.
+
+  Use this module in an `ExUnit.Case` and provide a fresh store reference
+  as `:oauth_store` in each test's setup. The setup can use the case's
+  supervision and cleanup facilities.
+
+      defmodule MyApp.OAuthStoreContractTest do
+        use ExUnit.Case, async: false
+        use Snodo.OAuth.AuthorizationServer.Store.ContractTest
+
+        setup do
+          server = start_supervised!(MyApp.OAuthStore)
+          %{oauth_store: {MyApp.OAuthStore, server}}
+        end
+      end
+
+  The checks call the public store callbacks. The store reference must
+  allow calls from the test process and its tasks. Use independent database
+  connections for concurrent callers where available. Run backend-specific
+  checks for specific transaction interleavings, restarts, and persistence
+  alongside this suite.
+  """
+
+  alias Snodo.OAuth.AuthorizationServer.AuthorizationRequest
+  alias Snodo.OAuth.AuthorizationServer.Client
+  alias Snodo.OAuth.AuthorizationServer.Grant
+  alias Snodo.OAuth.AuthorizationServer.Secret
+  alias Snodo.OAuth.AuthorizationServer.Store
+
+  @doc "Injects the shared authorization store tests into an ExUnit case."
+  defmacro __using__(_opts) do
+    blocks = [
+      client_test(),
+      request_test(),
+      grant_test(),
+      revocation_test(),
+      lapsed_revocation_test(),
+      test_helpers()
+    ]
+
+    quote do
+      (unquote_splicing(blocks))
+    end
+  end
+
+  defp client_test do
+    quote do
+      test "stores client records and replaces them by client ID", %{oauth_store: store} do
+        now = System.os_time(:second)
+
+        client = %Client{
+          client_id: "contract-client",
+          client_name: "Contract client",
+          client_secret_hash: Secret.hash("contract-client-secret"),
+          token_endpoint_auth_method: "client_secret_basic",
+          redirect_uris: ["https://client.example.test/callback"],
+          grant_types: ["authorization_code", "refresh_token"],
+          scope: ["mcp:read"],
+          metadata: %{"software_id" => "contract"},
+          source: :registration,
+          issued_at: now
+        }
+
+        document = %Client{
+          client_id: "https://client.example.test/client.json",
+          token_endpoint_auth_method: "none",
+          redirect_uris: client.redirect_uris,
+          source: :metadata_document,
+          issued_at: now,
+          expires_at: now + 600
+        }
+
+        revised = %{client | client_name: "Updated contract client"}
+
+        assert :error = Store.get_client(store, client.client_id)
+        assert :ok = Store.put_client(store, client)
+        assert :ok = Store.put_client(store, document)
+        assert {:ok, ^client} = Store.get_client(store, client.client_id)
+        assert :ok = Store.put_client(store, revised)
+        assert {:ok, ^revised} = Store.get_client(store, client.client_id)
+        assert {:ok, ^document} = Store.get_client(store, document.client_id)
+      end
+    end
+  end
+
+  defp request_test do
+    quote do
+      test "only one concurrent caller takes a pending authorization request", %{
+        oauth_store: store
+      } do
+        now = System.os_time(:second)
+
+        request = %AuthorizationRequest{
+          client_id: "contract-client",
+          client_name: "Contract client",
+          redirect_uri: "https://client.example.test/callback",
+          resource: "https://mcp.example.test/mcp",
+          code_challenge: Secret.hash("contract-verifier"),
+          browser_hash: Secret.hash("contract-browser"),
+          state: "contract-state",
+          scopes: ["mcp:read"],
+          params: %{"prompt" => "consent"},
+          created_at: now,
+          expires_at: now + 600
+        }
+
+        other_request = %{request | state: "other-contract-state"}
+        missing_key = Secret.hash("contract-unknown-request")
+
+        for round <- 1..3 do
+          key = Secret.hash("contract-request-#{round}")
+          other_key = Secret.hash("contract-other-request-#{round}")
+
+          assert :ok = Store.put_request(store, key, request)
+          assert :ok = Store.put_request(store, other_key, other_request)
+          assert :error = Store.take_request(store, missing_key)
+
+          take = fn -> Store.take_request(store, key) end
+          results = oauth_store_run_together(List.duplicate(take, 4))
+          assert Enum.frequencies(results) == %{{:ok, request} => 1, :error => 3}
+          assert :error = Store.take_request(store, key)
+          assert {:ok, ^other_request} = Store.take_request(store, other_key)
+        end
+      end
+    end
+  end
+
+  defp grant_test do
+    quote do
+      test "only one concurrent caller first uses a code or refresh grant", %{oauth_store: store} do
+        for type <- [:code, :refresh], round <- 1..3 do
+          grant = oauth_store_grant(type)
+          other = %{grant | subject: "other-contract-user"}
+          key = Secret.hash("contract-grant-#{type}-#{round}")
+          other_key = Secret.hash("contract-other-grant-#{type}-#{round}")
+
+          assert :error = Store.get_grant(store, key)
+          assert :ok = Store.put_grant(store, key, grant)
+          assert :ok = Store.put_grant(store, other_key, other)
+          assert {:ok, ^grant} = Store.get_grant(store, key)
+
+          use_grant = fn -> Store.use_grant(store, key) end
+          results = oauth_store_run_together(List.duplicate(use_grant, 4))
+          assert Enum.frequencies(results) == %{{:ok, grant} => 1, {:used, grant} => 3}
+          assert {:ok, ^grant} = Store.get_grant(store, key)
+          assert {:used, ^grant} = Store.use_grant(store, key)
+
+          assert :ok = Store.delete_grant(store, key)
+          assert :ok = Store.delete_grant(store, key)
+          assert :error = Store.get_grant(store, key)
+          assert :error = Store.use_grant(store, key)
+          assert {:ok, ^other} = Store.use_grant(store, other_key)
+        end
+      end
+    end
+  end
+
+  defp revocation_test do
+    quote do
+      test "family revocation deletes only its grants and refuses new grants", %{
+        oauth_store: store
+      } do
+        code = oauth_store_grant(:code)
+        access = oauth_store_grant(:access)
+        refresh = oauth_store_grant(:refresh)
+        other = %{access | family: "other-contract-family"}
+
+        code_key = Secret.hash("contract-revoked-code")
+        access_key = Secret.hash("contract-revoked-access")
+        refresh_key = Secret.hash("contract-revoked-refresh")
+        other_key = Secret.hash("contract-unrelated-access")
+        concurrent_key = Secret.hash("contract-concurrent-access")
+        next_key = Secret.hash("contract-next-access")
+
+        assert :ok = Store.put_grant(store, code_key, code)
+        assert {:ok, ^code} = Store.use_grant(store, code_key)
+        assert :ok = Store.put_grant(store, access_key, access)
+        assert :ok = Store.put_grant(store, refresh_key, refresh)
+        assert :ok = Store.put_grant(store, other_key, other)
+
+        assert [put_result, :ok] =
+                 oauth_store_run_together([
+                   fn -> Store.put_grant(store, concurrent_key, access) end,
+                   fn -> Store.revoke_family(store, code.family, code.expires_at) end
+                 ])
+
+        assert put_result in [:ok, {:error, :revoked}]
+        assert :error = Store.get_grant(store, concurrent_key)
+        assert :error = Store.get_grant(store, code_key)
+        assert :error = Store.get_grant(store, access_key)
+        assert :error = Store.get_grant(store, refresh_key)
+        assert {:ok, ^other} = Store.get_grant(store, other_key)
+        assert {:error, :revoked} = Store.put_grant(store, next_key, access)
+        assert :error = Store.get_grant(store, next_key)
+      end
+    end
+  end
+
+  defp lapsed_revocation_test do
+    quote do
+      test "a lapsed family revocation allows new grants", %{oauth_store: store} do
+        grant = oauth_store_grant(:access)
+        key = Secret.hash("contract-access-after-revocation")
+
+        assert :ok = Store.revoke_family(store, grant.family, 1_000_000_000)
+        assert :ok = Store.put_grant(store, key, grant)
+        assert {:ok, ^grant} = Store.get_grant(store, key)
+      end
+    end
+  end
+
+  defp test_helpers do
+    quote do
+      defp oauth_store_grant(type) do
+        now = System.os_time(:second)
+        code? = type == :code
+
+        %Grant{
+          type: type,
+          family: "contract-family",
+          client_id: "contract-client",
+          subject: "contract-user",
+          scopes: ["mcp:read"],
+          resource: "https://mcp.example.test/mcp",
+          claims: %{"role" => "reader"},
+          issued_at: now,
+          expires_at: now + 600,
+          redirect_uri: if(code?, do: "https://client.example.test/callback"),
+          code_challenge: if(code?, do: Secret.hash("contract-verifier"))
+        }
+      end
+
+      defp oauth_store_run_together(operations) do
+        owner = self()
+        gate = make_ref()
+
+        tasks =
+          for operation <- operations do
+            Elixir.Task.async(fn ->
+              send(owner, {:ready, gate})
+
+              receive do
+                ^gate -> operation.()
+              end
+            end)
+          end
+
+        Enum.each(tasks, fn _task -> assert_receive {:ready, ^gate}, 5_000 end)
+        Enum.each(tasks, fn task -> send(task.pid, gate) end)
+        Elixir.Task.await_many(tasks, 15_000)
+      end
+    end
+  end
+end
