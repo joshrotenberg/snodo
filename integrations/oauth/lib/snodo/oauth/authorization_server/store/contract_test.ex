@@ -36,6 +36,7 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.ContractTest do
       client_test(),
       request_test(),
       grant_test(),
+      exchange_rollback_test(),
       revocation_test(),
       lapsed_revocation_test(),
       test_helpers()
@@ -130,7 +131,9 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.ContractTest do
 
   defp grant_test do
     quote do
-      test "only one concurrent caller first uses a code or refresh grant", %{oauth_store: store} do
+      test "only one concurrent exchange commits its full set of replacement grants", %{
+        oauth_store: store
+      } do
         for type <- [:code, :refresh], round <- 1..3 do
           grant = oauth_store_grant(type)
           other = %{grant | subject: "other-contract-user"}
@@ -142,18 +145,66 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.ContractTest do
           assert :ok = Store.put_grant(store, other_key, other)
           assert {:ok, ^grant} = Store.get_grant(store, key)
 
-          use_grant = fn -> Store.use_grant(store, key) end
-          results = oauth_store_run_together(List.duplicate(use_grant, 4))
-          assert Enum.frequencies(results) == %{{:ok, grant} => 1, {:used, grant} => 3}
+          replacements =
+            for attempt <- 1..4 do
+              oauth_store_replacements(grant, "#{type}-#{round}-#{attempt}")
+            end
+
+          [sample | _rest] = replacements
+          assert :error = Store.exchange_grant(store, key, other, sample, grant.issued_at)
+          assert :error = Store.exchange_grant(store, key, grant, sample, grant.expires_at)
+
+          results = oauth_store_exchange_together(store, key, grant, replacements)
+          assert Enum.frequencies(results) == %{:ok => 1, :used => 3}
+
+          attempts = Enum.zip(results, replacements)
+
+          for {:ok, grants} <- attempts, {new_key, new_grant} <- grants do
+            assert {:ok, ^new_grant} = Store.get_grant(store, new_key)
+          end
+
+          for {:used, grants} <- attempts, {new_key, _new_grant} <- grants do
+            assert :error = Store.get_grant(store, new_key)
+          end
+
           assert {:ok, ^grant} = Store.get_grant(store, key)
-          assert {:used, ^grant} = Store.use_grant(store, key)
+          assert :used = Store.exchange_grant(store, key, grant, sample, grant.issued_at)
 
           assert :ok = Store.delete_grant(store, key)
           assert :ok = Store.delete_grant(store, key)
           assert :error = Store.get_grant(store, key)
-          assert :error = Store.use_grant(store, key)
-          assert {:ok, ^other} = Store.use_grant(store, other_key)
+          assert :error = Store.exchange_grant(store, key, grant, sample, grant.issued_at)
+          assert {:ok, ^other} = Store.get_grant(store, other_key)
         end
+      end
+    end
+  end
+
+  defp exchange_rollback_test do
+    quote do
+      test "a failed exchange leaves the source grant available and inserts no replacements", %{
+        oauth_store: store
+      } do
+        grant = oauth_store_grant(:refresh)
+        key = Secret.hash("contract-rollback-source")
+        replacements = oauth_store_replacements(grant, "rollback")
+        [{access_key, access}, {refresh_key, refresh}] = replacements
+        existing = %{access | family: "unrelated-contract-family"}
+
+        assert :ok = Store.put_grant(store, key, grant)
+        assert :ok = Store.put_grant(store, refresh_key, existing)
+
+        assert {:error, :unavailable} =
+                 Store.exchange_grant(store, key, grant, replacements, grant.issued_at)
+
+        assert :error = Store.get_grant(store, access_key)
+        assert {:ok, ^existing} = Store.get_grant(store, refresh_key)
+        assert {:ok, ^grant} = Store.get_grant(store, key)
+
+        assert :ok = Store.delete_grant(store, refresh_key)
+        assert :ok = Store.exchange_grant(store, key, grant, replacements, grant.issued_at)
+        assert {:ok, ^access} = Store.get_grant(store, access_key)
+        assert {:ok, ^refresh} = Store.get_grant(store, refresh_key)
       end
     end
   end
@@ -165,36 +216,49 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.ContractTest do
       } do
         code = oauth_store_grant(:code)
         access = oauth_store_grant(:access)
-        refresh = oauth_store_grant(:refresh)
         other = %{access | family: "other-contract-family"}
+        replacements = oauth_store_replacements(code, "concurrent")
 
         code_key = Secret.hash("contract-revoked-code")
         access_key = Secret.hash("contract-revoked-access")
-        refresh_key = Secret.hash("contract-revoked-refresh")
         other_key = Secret.hash("contract-unrelated-access")
-        concurrent_key = Secret.hash("contract-concurrent-access")
         next_key = Secret.hash("contract-next-access")
 
         assert :ok = Store.put_grant(store, code_key, code)
-        assert {:ok, ^code} = Store.use_grant(store, code_key)
         assert :ok = Store.put_grant(store, access_key, access)
-        assert :ok = Store.put_grant(store, refresh_key, refresh)
         assert :ok = Store.put_grant(store, other_key, other)
 
-        assert [put_result, :ok] =
+        assert [exchange_result, :ok] =
                  oauth_store_run_together([
-                   fn -> Store.put_grant(store, concurrent_key, access) end,
+                   fn ->
+                     Store.exchange_grant(store, code_key, code, replacements, code.issued_at)
+                   end,
                    fn -> Store.revoke_family(store, code.family, code.expires_at) end
                  ])
 
-        assert put_result in [:ok, {:error, :revoked}]
-        assert :error = Store.get_grant(store, concurrent_key)
+        assert exchange_result in [:ok, :error, {:error, :revoked}]
         assert :error = Store.get_grant(store, code_key)
         assert :error = Store.get_grant(store, access_key)
-        assert :error = Store.get_grant(store, refresh_key)
+        for {key, _replacement} <- replacements, do: assert(:error = Store.get_grant(store, key))
         assert {:ok, ^other} = Store.get_grant(store, other_key)
         assert {:error, :revoked} = Store.put_grant(store, next_key, access)
         assert :error = Store.get_grant(store, next_key)
+      end
+
+      test "an individual grant insert racing family revocation leaves no grant", %{
+        oauth_store: store
+      } do
+        grant = oauth_store_grant(:access)
+        key = Secret.hash("contract-revoked-concurrent-insert")
+
+        assert [put_result, :ok] =
+                 oauth_store_run_together([
+                   fn -> Store.put_grant(store, key, grant) end,
+                   fn -> Store.revoke_family(store, grant.family, grant.expires_at) end
+                 ])
+
+        assert put_result in [:ok, {:error, :revoked}]
+        assert :error = Store.get_grant(store, key)
       end
     end
   end
@@ -231,6 +295,25 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.ContractTest do
           redirect_uri: if(code?, do: "https://client.example.test/callback"),
           code_challenge: if(code?, do: Secret.hash("contract-verifier"))
         }
+      end
+
+      defp oauth_store_replacements(grant, label) do
+        access = %{grant | type: :access, redirect_uri: nil, code_challenge: nil}
+        refresh = %{access | type: :refresh}
+
+        [
+          {Secret.hash("contract-access-#{label}"), access},
+          {Secret.hash("contract-refresh-#{label}"), refresh}
+        ]
+      end
+
+      defp oauth_store_exchange_together(store, key, grant, attempts) do
+        operations =
+          for replacements <- attempts do
+            fn -> Store.exchange_grant(store, key, grant, replacements, grant.issued_at) end
+          end
+
+        oauth_store_run_together(operations)
       end
 
       defp oauth_store_run_together(operations) do

@@ -60,27 +60,29 @@ defmodule Snodo.OAuth.AuthorizationServer.Token do
     with {:ok, code} <- required(params, "code"),
          {:ok, verifier} <- required(params, "code_verifier"),
          :ok <- verifier_format(verifier),
-         {:ok, grant} <- lookup(server, code, :code),
+         key = Secret.hash(code),
+         {:ok, grant} <- lookup(server, key, :code),
          :ok <- same_client(grant, client),
          :ok <- same_redirect_uri(grant, params["redirect_uri"]),
          :ok <- pkce(grant, verifier),
-         :ok <- same_resource(grant, params["resource"]),
-         :ok <- consume(server, code, :code) do
-      issue(conn, server, client, grant, grant.scopes)
+         :ok <- same_resource(grant, params["resource"]) do
+      issue(conn, server, client, key, grant, grant.scopes)
     else
+      {:error, :unavailable} -> store_unavailable(conn)
       {:error, code, description} -> HTTP.error(conn, 400, code, description)
     end
   end
 
   defp refresh_token(conn, server, client, params) do
     with {:ok, token} <- required(params, "refresh_token"),
-         {:ok, grant} <- lookup(server, token, :refresh),
+         key = Secret.hash(token),
+         {:ok, grant} <- lookup(server, key, :refresh),
          :ok <- same_client(grant, client),
          :ok <- same_resource(grant, params["resource"]),
-         {:ok, scopes} <- narrowed_scopes(grant, params["scope"]),
-         :ok <- consume(server, token, :refresh) do
-      issue(conn, server, client, grant, scopes)
+         {:ok, scopes} <- narrowed_scopes(grant, params["scope"]) do
+      issue(conn, server, client, key, grant, scopes)
     else
+      {:error, :unavailable} -> store_unavailable(conn)
       {:error, code, description} -> HTTP.error(conn, 400, code, description)
     end
   end
@@ -101,31 +103,17 @@ defmodule Snodo.OAuth.AuthorizationServer.Token do
   # Finds an unexpired code or refresh token without consuming it, so a
   # request that fails a later check (another client, a wrong verifier)
   # leaves it usable by its rightful client.
-  defp lookup(server, secret, type) do
+  defp lookup(server, key, type) do
     now = AuthorizationServer.now(server)
 
-    case Store.get_grant(server.store, Secret.hash(secret)) do
+    case Store.get_grant(server.store, key) do
       {:ok, %Grant{type: ^type, expires_at: expires_at} = grant} when expires_at > now ->
         {:ok, grant}
 
+      {:error, :unavailable} = error ->
+        error
+
       _expired_or_unknown ->
-        {:error, "invalid_grant", "the #{label(type)} is invalid or expired"}
-    end
-  end
-
-  # Marks the code or refresh token used, once every check has passed. A
-  # second use means it leaked or was replayed: revoke everything issued
-  # from the same authorization.
-  defp consume(server, secret, type) do
-    case Store.use_grant(server.store, Secret.hash(secret)) do
-      {:ok, %Grant{}} ->
-        :ok
-
-      {:used, %Grant{} = grant} ->
-        revoke_family(server, grant.family, AuthorizationServer.now(server))
-        {:error, "invalid_grant", "the #{label(type)} was already used"}
-
-      :error ->
         {:error, "invalid_grant", "the #{label(type)} is invalid or expired"}
     end
   end
@@ -176,7 +164,7 @@ defmodule Snodo.OAuth.AuthorizationServer.Token do
       else: {:error, "invalid_scope", "scope exceeds the original grant"}
   end
 
-  defp issue(conn, server, client, %Grant{} = grant, scopes) do
+  defp issue(conn, server, client, key, %Grant{} = grant, scopes) do
     now = AuthorizationServer.now(server)
     base = %{grant | issued_at: now, redirect_uri: nil, code_challenge: nil}
 
@@ -189,33 +177,56 @@ defmodule Snodo.OAuth.AuthorizationServer.Token do
 
     access = Secret.generate()
     refresh = if refresh?(server, client), do: Secret.generate()
+    replacements = [{Secret.hash(access), access_grant}]
 
-    with :ok <- put(server, access, access_grant),
-         :ok <-
-           put_refresh(server, refresh, %{
-             base
-             | type: :refresh,
-               expires_at: now + server.refresh_token_ttl
-           }) do
-      body = %{
-        "access_token" => access,
-        "token_type" => "Bearer",
-        "expires_in" => server.access_token_ttl,
-        "scope" => Enum.join(scopes, " ")
-      }
+    replacements =
+      if refresh do
+        refresh_grant = %{base | type: :refresh, expires_at: now + server.refresh_token_ttl}
+        [{Secret.hash(refresh), refresh_grant} | replacements]
+      else
+        replacements
+      end
 
-      body = if refresh, do: Map.put(body, "refresh_token", refresh), else: body
-      HTTP.json(conn, 200, body, no_store: true)
-    else
-      {:error, :revoked} -> HTTP.error(conn, 400, "invalid_grant", "the grant was revoked")
+    case Store.exchange_grant(server.store, key, grant, replacements, now) do
+      :ok ->
+        token_response(conn, access, refresh, scopes, server.access_token_ttl)
+
+      :used ->
+        revoke_family(server, grant.family, AuthorizationServer.now(server))
+        HTTP.error(conn, 400, "invalid_grant", "the #{label(grant.type)} was already used")
+
+      :error ->
+        HTTP.error(conn, 400, "invalid_grant", "the #{label(grant.type)} is invalid or expired")
+
+      {:error, :revoked} ->
+        HTTP.error(conn, 400, "invalid_grant", "the grant was revoked")
+
+      {:error, :unavailable} ->
+        store_unavailable(conn)
     end
   end
 
   defp refresh?(server, client),
     do: server.refresh_tokens and "refresh_token" in client.grant_types
 
-  defp put(server, secret, grant), do: Store.put_grant(server.store, Secret.hash(secret), grant)
+  defp store_unavailable(conn),
+    do:
+      HTTP.error(
+        conn,
+        503,
+        "temporarily_unavailable",
+        "the token exchange could not be completed"
+      )
 
-  defp put_refresh(_server, nil, _grant), do: :ok
-  defp put_refresh(server, secret, grant), do: put(server, secret, grant)
+  defp token_response(conn, access, refresh, scopes, expires_in) do
+    body = %{
+      "access_token" => access,
+      "token_type" => "Bearer",
+      "expires_in" => expires_in,
+      "scope" => Enum.join(scopes, " ")
+    }
+
+    body = if refresh, do: Map.put(body, "refresh_token", refresh), else: body
+    HTTP.json(conn, 200, body, no_store: true)
+  end
 end

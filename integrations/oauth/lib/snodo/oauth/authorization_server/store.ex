@@ -20,24 +20,21 @@ defmodule Snodo.OAuth.AuthorizationServer.Store do
 
   ## Atomicity
 
-  Two callbacks must be atomic with respect to concurrent calls on the same
-  key:
-
   - `c:take_request/2` returns a request to exactly one caller and removes it.
-  - `c:use_grant/2` marks a code or refresh token used and returns
-    `{:ok, grant}` to exactly one caller; every later call returns
-    `{:used, grant}` until the grant expires. The server redeems a code and
-    rotates a refresh token this way, and treats `{:used, grant}` as replay:
-    it revokes the grant's family.
+  - `c:exchange_grant/5` marks a code or refresh token used and inserts all
+    resulting grants in one operation. A failed exchange rolls back both
+    changes. Only one concurrent exchange can succeed for the same grant.
+    The server treats `:used` as replay and revokes the grant's family.
 
-  `c:revoke_family/3` deletes every grant in the family and must make
-  `c:put_grant/3` refuse that family, with `{:error, :revoked}`, until the
-  given time. This closes the race in which a refresh rotation that already
-  passed `c:use_grant/2` stores its new tokens after the family was revoked.
+  `c:revoke_family/3` deletes every grant in the family and must serialize
+  with exchanges and `c:put_grant/3` for that family. Until the given time
+  the revocation prevents insertion of further grants for the family.
 
-  In SQL, `use_grant` is an `UPDATE ... SET used = true WHERE key = $1 AND
-  NOT used` whose affected-row count decides `:ok` or `:used`, and
-  `take_request` is a `DELETE ... RETURNING`.
+  In SQL, use a transaction for the exchange. Check the source row and
+  revocation, mark the source used, and insert every replacement before
+  committing. Serialize with revocation for the same family, for example
+  with a shared lock on the family record. Use a unique constraint on grant
+  keys. Implement `take_request` with `DELETE ... RETURNING` where available.
 
   ## Expiry
 
@@ -53,6 +50,9 @@ defmodule Snodo.OAuth.AuthorizationServer.Store do
 
   @type t :: {module(), term()}
   @type key :: String.t()
+  @type lookup_result :: {:ok, Grant.t()} | :error | {:error, :unavailable}
+  @type replacement :: {key(), Grant.t()}
+  @type exchange_result :: :ok | :used | :error | {:error, :revoked | :unavailable}
 
   @doc "Stores `client` under its client ID, replacing any record with that ID."
   @callback put_client(arg :: term(), Client.t()) :: :ok
@@ -72,21 +72,42 @@ defmodule Snodo.OAuth.AuthorizationServer.Store do
   """
   @callback put_grant(arg :: term(), key(), Grant.t()) :: :ok | {:error, :revoked}
 
-  @doc "Fetches a grant whether or not it was used."
-  @callback get_grant(arg :: term(), key()) :: {:ok, Grant.t()} | :error
+  @doc """
+  Fetches a grant whether or not it was used. Returns `:error` for a
+  missing grant and `{:error, :unavailable}` when the read fails.
+  """
+  @callback get_grant(arg :: term(), key()) :: lookup_result()
 
   @doc """
-  Marks a grant used. Returns `{:ok, grant}` to the first caller and
-  `{:used, grant}` to every later one. Atomic.
+  Atomically exchanges an unused code or refresh token for its replacements.
+  Each replacement is a new access or refresh grant in the same family.
+
+  - `:ok` commits the used marker and every replacement.
+  - `:used` means the expected grant is live at `now` and already used.
+  - `:error` means the grant is missing, expired at `now`, or differs from
+    the record the server validated.
+  - `{:error, :revoked}` means a family revocation prevents the exchange.
+  - `{:error, :unavailable}` means the exchange rolled back, for example
+    because a replacement key already exists or a write failed.
+
+  Every result other than `:ok` leaves the grants as they were. Check
+  expiry against the supplied server time in Unix seconds.
   """
-  @callback use_grant(arg :: term(), key()) :: {:ok, Grant.t()} | {:used, Grant.t()} | :error
+  @callback exchange_grant(
+              arg :: term(),
+              key(),
+              Grant.t(),
+              nonempty_list(replacement()),
+              integer()
+            ) ::
+              exchange_result()
 
   @doc "Deletes one grant. Deleting a missing grant is `:ok`."
   @callback delete_grant(arg :: term(), key()) :: :ok
 
   @doc """
-  Deletes every grant whose `family` is `family`, and refuses
-  `c:put_grant/3` for that family until `until` (Unix seconds).
+  Deletes every grant whose `family` is `family`. Until `until` (Unix
+  seconds), the store refuses new grants for that family.
   """
   @callback revoke_family(arg :: term(), family :: String.t(), until :: integer()) :: :ok
 
@@ -111,12 +132,14 @@ defmodule Snodo.OAuth.AuthorizationServer.Store do
   def put_grant({module, arg}, key, grant), do: module.put_grant(arg, key, grant)
 
   @doc false
-  @spec get_grant(t(), key()) :: {:ok, Grant.t()} | :error
+  @spec get_grant(t(), key()) :: lookup_result()
   def get_grant({module, arg}, key), do: module.get_grant(arg, key)
 
   @doc false
-  @spec use_grant(t(), key()) :: {:ok, Grant.t()} | {:used, Grant.t()} | :error
-  def use_grant({module, arg}, key), do: module.use_grant(arg, key)
+  @spec exchange_grant(t(), key(), Grant.t(), nonempty_list(replacement()), integer()) ::
+          exchange_result()
+  def exchange_grant({module, arg}, key, expected, replacements, now),
+    do: module.exchange_grant(arg, key, expected, replacements, now)
 
   @doc false
   @spec delete_grant(t(), key()) :: :ok

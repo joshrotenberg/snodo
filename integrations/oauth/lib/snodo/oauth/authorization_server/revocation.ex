@@ -21,9 +21,8 @@ defmodule Snodo.OAuth.AuthorizationServer.Revocation do
     with {:ok, pairs, conn} <- HTTP.read_form(conn, server.max_body_bytes),
          {params, []} <- HTTP.params(pairs),
          {:ok, client} <- ClientAuth.authenticate(conn, server, params),
-         {:ok, token} <- token(params) do
-      revoke(server, client.client_id, Secret.hash(token))
-
+         {:ok, token} <- token(params),
+         :ok <- revoke(server, client.client_id, Secret.hash(token)) do
       conn
       |> Conn.put_resp_header("cache-control", "no-store")
       |> Conn.send_resp(200, "")
@@ -37,6 +36,14 @@ defmodule Snodo.OAuth.AuthorizationServer.Revocation do
 
       {:error, %Conn{} = conn} ->
         conn
+
+      {:error, :unavailable} ->
+        HTTP.error(
+          conn,
+          503,
+          "temporarily_unavailable",
+          "the token could not be checked for revocation"
+        )
 
       :missing_token ->
         HTTP.error(conn, 400, "invalid_request", "token is required")
@@ -58,6 +65,9 @@ defmodule Snodo.OAuth.AuthorizationServer.Revocation do
       {:ok, %Grant{type: :access, client_id: ^client_id, expires_at: expires_at}}
       when expires_at > now ->
         Store.delete_grant(server.store, key)
+
+      {:error, :unavailable} = error ->
+        error
 
       _other ->
         :ok

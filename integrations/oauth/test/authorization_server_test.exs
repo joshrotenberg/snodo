@@ -12,8 +12,42 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
   alias Snodo.OAuth.AuthorizationServer.Store.Memory
   alias Snodo.OAuth.AuthorizationServer.Verifier
   alias Snodo.OAuth.Client.PKCE
+  alias Snodo.OAuth.ResourceServer.Bearer
+  alias Snodo.OAuth.ResourceServer.Native
+  alias Snodo.Transport.StreamableHTTP.Request
+  alias Snodo.Transport.StreamableHTTP.Response
 
   @callback_uri "https://client.example.test/callback"
+
+  defmodule TransientStore do
+    @moduledoc false
+    @behaviour Store
+
+    defdelegate put_client(store, client), to: Memory
+    defdelegate get_client(store, client_id), to: Memory
+    defdelegate put_request(store, key, request), to: Memory
+    defdelegate take_request(store, key), to: Memory
+    defdelegate put_grant(store, key, grant), to: Memory
+    defdelegate delete_grant(store, key), to: Memory
+    defdelegate revoke_family(store, family, until), to: Memory
+
+    def fail_next(operation) do
+      Process.put({__MODULE__, operation}, true)
+      :ok
+    end
+
+    def get_grant(store, key), do: result(:get_grant, fn -> Memory.get_grant(store, key) end)
+
+    def exchange_grant(store, key, grant, replacements, now),
+      do:
+        result(:exchange_grant, fn ->
+          Memory.exchange_grant(store, key, grant, replacements, now)
+        end)
+
+    defp result(operation, call) do
+      if Process.delete({__MODULE__, operation}), do: {:error, :unavailable}, else: call.()
+    end
+  end
 
   describe "new/1" do
     test "derives the endpoint paths from the issuer's path" do
@@ -1110,6 +1144,67 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
     end
   end
 
+  test "code and refresh exchanges can retry after a failed read or write" do
+    server = use_transient_store(start_server())
+    client_id = public_client(server)
+    {code, verifier, _query} = code(server, client_id)
+
+    %{"access_token" => access, "refresh_token" => refresh} =
+      assert_exchange_retry(server, %{
+        "grant_type" => "authorization_code",
+        "code" => code,
+        "code_verifier" => verifier,
+        "client_id" => client_id,
+        "redirect_uri" => @callback_uri
+      })
+
+    %{"access_token" => rotated_access} =
+      assert_exchange_retry(server, %{
+        "grant_type" => "refresh_token",
+        "refresh_token" => refresh,
+        "client_id" => client_id
+      })
+
+    assert {:ok, _claims} = Verifier.verify(access, server)
+    assert {:ok, _claims} = Verifier.verify(rotated_access, server)
+  end
+
+  test "a failed access token read returns 503 and leaves the token usable" do
+    server = use_transient_store(start_server())
+    %{"access_token" => access} = tokens(server, public_client(server))
+    bearer = [resource: resource(), verifier: {Verifier, server}]
+    opts = Bearer.init(bearer)
+    authorization = "Bearer " <> access
+    request = Conn.put_req_header(conn(:post, "/mcp"), "authorization", authorization)
+
+    :ok = TransientStore.fail_next(:get_grant)
+    unavailable = Bearer.call(request, opts)
+    assert unavailable.status == 503
+    assert unavailable.halted
+    assert Conn.get_resp_header(unavailable, "www-authenticate") == []
+    assert JSON.decode!(unavailable.resp_body) == %{"error" => "temporarily_unavailable"}
+
+    assert %{mcp_auth: %{principal: "ada"}} = Bearer.call(request, opts).assigns
+
+    native =
+      Native.init(
+        [metadata: [resource: resource(), authorization_servers: [issuer()]], bearer: bearer],
+        %{path: "/mcp"}
+      )
+
+    request = %Request{
+      method: "POST",
+      path: "/mcp",
+      headers: [{"authorization", authorization}],
+      body: ""
+    }
+
+    :ok = TransientStore.fail_next(:get_grant)
+    assert {:response, %Response{status: 503, headers: headers}} = Native.check(request, native)
+    refute List.keymember?(headers, "www-authenticate", 0)
+    assert {:ok, %{principal: "ada"}} = Native.check(request, native)
+  end
+
   describe "revocation" do
     setup do
       server = start_server()
@@ -1203,9 +1298,38 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
       assert revoke(server, %{"token" => "unknown", "client_id" => client_id}) == 200
     end
 
+    test "a failed grant lookup leaves revocation retryable", %{
+      server: server,
+      client_id: client_id
+    } do
+      server = use_transient_store(server)
+      %{"access_token" => access, "refresh_token" => refresh} = tokens(server, client_id)
+      params = %{"token" => refresh, "client_id" => client_id}
+
+      :ok = TransientStore.fail_next(:get_grant)
+      assert revoke(server, params) == 503
+      assert {:ok, _claims} = Verifier.verify(access, server)
+
+      assert revoke(server, params) == 200
+      assert {:error, :unknown_token} = Verifier.verify(access, server)
+    end
+
     test "requires client authentication and a token", %{server: server, client_id: client_id} do
       assert revoke(server, %{"token" => "x"}) == 401
       assert revoke(server, %{"client_id" => client_id}) == 400
     end
+  end
+
+  defp use_transient_store(%{store: {Memory, store}} = server),
+    do: %{server | store: {TransientStore, store}}
+
+  defp assert_exchange_retry(server, params) do
+    for operation <- [:get_grant, :exchange_grant] do
+      :ok = TransientStore.fail_next(operation)
+      assert {503, %{"error" => "temporarily_unavailable"}, _conn} = token(server, params)
+    end
+
+    assert {200, body, _conn} = token(server, params)
+    body
   end
 end

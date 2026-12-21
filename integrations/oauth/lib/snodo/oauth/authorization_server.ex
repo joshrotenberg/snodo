@@ -42,6 +42,10 @@ defmodule Snodo.OAuth.AuthorizationServer do
   client credentials grant, introspection (RFC 7662), DPoP, pushed
   authorization requests, or CORS.
 
+  Code exchange and refresh rotation commit the used grant and its
+  replacements together. A failed grant read or a rolled-back exchange
+  returns HTTP 503 with `temporarily_unavailable` so the client can retry.
+
   ## The consent step
 
   When an authorization request is valid, the plug stores it and calls the

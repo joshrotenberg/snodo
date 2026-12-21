@@ -13,7 +13,7 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.Memory do
 
       store: {Snodo.OAuth.AuthorizationServer.Store.Memory, MyApp.OAuthStore}
 
-  One process serializes every call, which makes `use_grant/2` and
+  One process serializes every call, which makes `exchange_grant/5` and
   `take_request/2` atomic. Every `:sweep_interval` milliseconds (default
   60,000) it deletes requests, grants, cached metadata document clients, and
   family revocations whose time has passed.
@@ -24,6 +24,7 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.Memory do
   use GenServer
 
   alias Snodo.OAuth.AuthorizationServer.Client
+  alias Snodo.OAuth.AuthorizationServer.Grant
 
   @doc false
   def child_spec(opts) do
@@ -59,7 +60,8 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.Memory do
   def get_grant(store, key), do: GenServer.call(store, {:get_grant, key})
 
   @impl Snodo.OAuth.AuthorizationServer.Store
-  def use_grant(store, key), do: GenServer.call(store, {:use_grant, key})
+  def exchange_grant(store, key, expected, replacements, now),
+    do: GenServer.call(store, {:exchange_grant, key, expected, replacements, now})
 
   @impl Snodo.OAuth.AuthorizationServer.Store
   def delete_grant(store, key), do: GenServer.call(store, {:delete_grant, key})
@@ -98,15 +100,9 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.Memory do
   end
 
   def handle_call({:put_grant, key, grant}, _from, state) do
-    case Map.fetch(state.revoked, grant.family) do
-      {:ok, until} when until > 0 ->
-        if until > now(),
-          do: {:reply, {:error, :revoked}, state},
-          else: store_grant(key, grant, state)
-
-      _no_revocation ->
-        store_grant(key, grant, state)
-    end
+    if revoked?(state, grant.family),
+      do: {:reply, {:error, :revoked}, state},
+      else: {:reply, :ok, put_in(state.grants[key], {grant, false})}
   end
 
   def handle_call({:get_grant, key}, _from, state) do
@@ -116,13 +112,15 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.Memory do
     end
   end
 
-  def handle_call({:use_grant, key}, _from, state) do
+  def handle_call({:exchange_grant, key, expected, replacements, now}, _from, state) do
     case state.grants do
-      %{^key => {grant, true}} ->
-        {:reply, {:used, grant}, state}
+      %{^key => {^expected, true}}
+      when expected.expires_at > now and expected.type in [:code, :refresh] ->
+        {:reply, :used, state}
 
-      %{^key => {grant, false}} ->
-        {:reply, {:ok, grant}, put_in(state.grants[key], {grant, true})}
+      %{^key => {^expected, false}}
+      when expected.expires_at > now and expected.type in [:code, :refresh] ->
+        exchange(state, key, expected, replacements)
 
       _missing ->
         {:reply, :error, state}
@@ -155,8 +153,35 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.Memory do
      }}
   end
 
-  defp store_grant(key, grant, state),
-    do: {:reply, :ok, put_in(state.grants[key], {grant, false})}
+  defp exchange(state, key, grant, replacements) do
+    if revoked?(state, grant.family) do
+      {:reply, {:error, :revoked}, state}
+    else
+      grants = Map.put(state.grants, key, {grant, true})
+
+      case insert_replacements(grants, grant.family, replacements) do
+        {:ok, grants} -> {:reply, :ok, %{state | grants: grants}}
+        {:error, :unavailable} = error -> {:reply, error, state}
+      end
+    end
+  end
+
+  defp insert_replacements(grants, family, [_first | _rest] = replacements) do
+    Enum.reduce_while(replacements, {:ok, grants}, fn
+      {key, %Grant{family: ^family, type: type} = grant}, {:ok, acc}
+      when type in [:access, :refresh] ->
+        if Map.has_key?(acc, key),
+          do: {:halt, {:error, :unavailable}},
+          else: {:cont, {:ok, Map.put(acc, key, {grant, false})}}
+
+      _invalid, _acc ->
+        {:halt, {:error, :unavailable}}
+    end)
+  end
+
+  defp insert_replacements(_grants, _family, []), do: {:error, :unavailable}
+
+  defp revoked?(state, family), do: Map.get(state.revoked, family, 0) > now()
 
   defp stale?(%Client{expires_at: expires_at}, now) when is_integer(expires_at),
     do: expires_at <= now

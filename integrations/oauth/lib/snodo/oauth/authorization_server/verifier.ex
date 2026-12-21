@@ -35,6 +35,7 @@ defmodule Snodo.OAuth.AuthorizationServer.Verifier do
   def verify(token, %AuthorizationServer{} = server) when is_binary(token) do
     case Store.get_grant(server.store, Secret.hash(token)) do
       {:ok, %Grant{type: :access} = grant} -> {:ok, claims(server, grant)}
+      {:error, :unavailable} = error -> error
       _other -> {:error, :unknown_token}
     end
   end

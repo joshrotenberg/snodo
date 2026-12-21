@@ -440,8 +440,10 @@ that evaluates the validated client metadata. See
 The memory store is local to one process and loses registrations and issued
 tokens on restart. Use an adapter implementing
 `Snodo.OAuth.AuthorizationServer.Store` when state must survive a restart or
-be shared across nodes. Run
-`Snodo.OAuth.AuthorizationServer.Store.ContractTest` against the adapter.
+be shared across nodes. Implement `exchange_grant/5` as a transaction that
+marks the source grant used and inserts its replacements. Run
+`Snodo.OAuth.AuthorizationServer.Store.ContractTest` against the adapter to
+check concurrent exchange, rollback, and revocation.
 
 Run `mix example.oauth.authorization_server` from this package to check the
 embedded issuer. To try the consent prompt, run the example script with
