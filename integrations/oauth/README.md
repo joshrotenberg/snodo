@@ -168,7 +168,7 @@ For a public HTTPS resource, terminate TLS at a reverse proxy and keep the
 native listener on a private bind address, as in this example.
 
 [`examples/33_oauth_resource_server.exs`](https://github.com/joshrotenberg/snodo/blob/main/examples/33_oauth_resource_server.exs)
-(`mix example.oauth` from this package) runs this setup with a static key:
+(`mix example.oauth.resource_server` from this package) runs this setup with a static key:
 it mints tokens, calls a tool that reads the verified principal, and shows
 the 401 and 403 answers.
 
@@ -440,6 +440,13 @@ tokens on restart. Use an adapter implementing
 `Snodo.OAuth.AuthorizationServer.Store` when state must survive a restart or
 be shared across nodes. Run
 `Snodo.OAuth.AuthorizationServer.Store.ContractTest` against the adapter.
+
+Run `mix example.oauth.authorization_server` from this package to check the
+embedded issuer. To try the consent prompt, run the example script with
+`mix run ../../examples/37_oauth_authorization_server.exs` from this package.
+The example uses a demo user and a preconfigured client. It starts the issuer
+and MCP resource on loopback after you approve at the terminal, then calls a
+protected tool. Check mode supplies the demo approval automatically.
 
 ## Client
 
