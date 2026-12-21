@@ -36,6 +36,7 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.ContractTest do
       client_test(),
       registration_test(),
       request_test(),
+      approval_test(),
       grant_test(),
       exchange_rollback_test(),
       revocation_test(),
@@ -138,12 +139,8 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.ContractTest do
 
   defp request_test do
     quote do
-      test "only one concurrent caller takes a pending authorization request", %{
-        oauth_store: store
-      } do
-        now = System.os_time(:second)
-
-        request = %AuthorizationRequest{
+      defp oauth_store_request(now) do
+        %AuthorizationRequest{
           client_id: "contract-client",
           client_name: "Contract client",
           redirect_uri: "https://client.example.test/callback",
@@ -156,6 +153,14 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.ContractTest do
           created_at: now,
           expires_at: now + 600
         }
+      end
+
+      test "only one concurrent caller takes a pending authorization request", %{
+        oauth_store: store
+      } do
+        now = System.os_time(:second)
+
+        request = oauth_store_request(now)
 
         other_request = %{request | state: "other-contract-state"}
         missing_key = Secret.hash("contract-unknown-request")
@@ -173,6 +178,61 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.ContractTest do
           assert Enum.frequencies(results) == %{{:ok, request} => 1, :error => 3}
           assert :error = Store.take_request(store, key)
           assert {:ok, ^other_request} = Store.take_request(store, other_key)
+        end
+      end
+    end
+  end
+
+  defp approval_test do
+    quote do
+      test "commits one approval and preserves the pending request on failure", %{
+        oauth_store: store
+      } do
+        grant = oauth_store_grant(:code)
+        now = grant.issued_at
+        request = oauth_store_request(now)
+        request_key = Secret.hash("contract-approval-request")
+        occupied = Secret.hash("contract-occupied-code")
+        available = Secret.hash("contract-available-code")
+        alternate = Secret.hash("contract-alternate-code")
+        original = %{grant | subject: "existing-user"}
+
+        assert :ok = Store.put_request(store, request_key, request)
+        assert :ok = Store.put_grant(store, occupied, original)
+        assert {:ok, ^request} = Store.get_request(store, request_key)
+
+        assert {:error, :unavailable} =
+                 Store.approve_request(store, request_key, request, {occupied, grant}, now)
+
+        assert {:ok, ^request} = Store.get_request(store, request_key)
+        assert {:ok, ^original} = Store.get_grant(store, occupied)
+
+        assert {:error, :expired} =
+                 Store.approve_request(
+                   store,
+                   request_key,
+                   request,
+                   {available, grant},
+                   request.expires_at
+                 )
+
+        assert :error = Store.get_grant(store, available)
+
+        keys = [available, alternate]
+
+        operations =
+          for code_key <- keys do
+            fn -> Store.approve_request(store, request_key, request, {code_key, grant}, now) end
+          end
+
+        results = oauth_store_run_together(operations)
+        assert Enum.sort(results) == [:ok, {:error, :unknown_request}]
+        assert :error = Store.take_request(store, request_key)
+
+        for {key, result} <- Enum.zip(keys, results) do
+          if result == :ok,
+            do: assert({:ok, ^grant} = Store.get_grant(store, key)),
+            else: assert(:error = Store.get_grant(store, key))
         end
       end
     end

@@ -97,7 +97,7 @@ defmodule Snodo.OAuth.AuthorizationServer do
   | `:scopes_supported` | `[]` | Scopes clients may request |
   | `:default_scopes` | `:scopes_supported` | Scopes granted when a request names none |
   | `:registration` | `true` | `true` for open dynamic client registration, `false` to turn it off, or a policy function of the validated `Snodo.OAuth.AuthorizationServer.Client` returning `:ok` or `{:error, description}` |
-  | `:max_registered_clients` | 1,000 | Maximum dynamic registrations in the store; new registrations receive HTTP 503 with `temporarily_unavailable` at capacity |
+  | `:max_registered_clients` | 1,000 | Maximum dynamic registrations in the store. At capacity the endpoint returns HTTP 503 with `temporarily_unavailable`. |
   | `:client_metadata_documents` | `false` | `true` or options to accept client ID metadata documents; see below |
   | `:clients` | `[]` | Configured clients: maps of RFC 7591 metadata with string keys, plus `"client_id"` and, for a confidential client, `"client_secret"` |
   | `:refresh_tokens` | `true` | Issue refresh tokens to clients registered for the `refresh_token` grant |
@@ -212,7 +212,7 @@ defmodule Snodo.OAuth.AuthorizationServer do
           max_body_bytes: pos_integer()
         }
 
-  @type decision_error :: :unknown_request | :expired | :browser_mismatch
+  @type decision_error :: :unknown_request | :expired | :browser_mismatch | :unavailable
 
   @options [
     :issuer,
@@ -315,24 +315,27 @@ defmodule Snodo.OAuth.AuthorizationServer do
       "code_challenge_methods_supported" => ["S256"],
       "authorization_response_iss_parameter_supported" => true
     })
-    |> put_if(server.scopes_supported != [], "scopes_supported", server.scopes_supported)
-    |> put_if(server.registration != false, "registration_endpoint", url.(:register))
-    |> put_if(
+    |> put_optional(server.scopes_supported != [], "scopes_supported", server.scopes_supported)
+    |> put_optional(server.registration != false, "registration_endpoint", url.(:register))
+    |> put_optional(
       server.client_metadata_documents != nil,
       "client_id_metadata_document_supported",
       true
     )
   end
 
-  defp put_if(map, true, key, value), do: Map.put(map, key, value)
-  defp put_if(map, false, _key, _value), do: map
+  defp put_optional(map, true, key, value), do: Map.put(map, key, value)
+  defp put_optional(map, false, key, _value), do: Map.delete(map, key)
 
   @doc """
   Approves a pending authorization request and redirects to the client with
   an authorization code.
 
   `request` is the `AuthorizationRequest` the consent callback received, or
-  its `:id`. The request is consumed whatever the outcome. Options:
+  its `:id`. Approval consumes the pending request and stores its code
+  in one operation.
+
+  ### Approval options
 
   | Option | Default | Meaning |
   |---|---|---|
@@ -344,8 +347,9 @@ defmodule Snodo.OAuth.AuthorizationServer do
   without sending anything: `:unknown_request` when no such request is
   pending (including one already decided), `:expired`, or
   `:browser_mismatch` when the conn lacks the browser binding cookie set
-  when the request started. The application then shows its own error page;
-  the client is not redirected because nothing proves which client to trust.
+  when the request started. `:unavailable` means the store could not read
+  the request or commit the code. The application can retry the approval of
+  the pending request in that case.
   """
   @spec approve(Conn.t(), t(), AuthorizationRequest.t() | String.t(), keyword()) ::
           {:ok, Conn.t()} | {:error, decision_error()}
@@ -353,8 +357,11 @@ defmodule Snodo.OAuth.AuthorizationServer do
     opts = Keyword.validate!(opts, [:subject, claims: %{}, scopes: nil])
     subject = subject!(opts[:subject])
     claims = claims!(opts[:claims])
+    key = request_key!(request)
 
-    with {:ok, conn, pending} <- take_request(conn, server, request) do
+    with {:ok, pending} <- get_request(server, key),
+         :ok <- check_request_expiry(server, pending),
+         {:ok, conn} <- BrowserBinding.confirm(conn, server.cookie, pending) do
       scopes = granted_scopes!(opts[:scopes], pending.scopes)
       now = now(server)
       code = Secret.generate()
@@ -374,8 +381,11 @@ defmodule Snodo.OAuth.AuthorizationServer do
         code_challenge: pending.code_challenge
       }
 
-      :ok = Store.put_grant(server.store, Secret.hash(code), grant)
-      {:ok, redirect(conn, server, pending.redirect_uri, pending.state, [{"code", code}])}
+      replacement = {Secret.hash(code), grant}
+
+      with :ok <- Store.approve_request(server.store, key, pending, replacement, now) do
+        {:ok, redirect(conn, server, pending.redirect_uri, pending.state, [{"code", code}])}
+      end
     end
   end
 
@@ -383,8 +393,9 @@ defmodule Snodo.OAuth.AuthorizationServer do
   Refuses a pending authorization request and redirects to the client with
   `error=access_denied`.
 
-  Takes the same `request` as `approve/4` and returns the same errors. The
-  `:description` option sets `error_description`.
+  Takes the same `request` as `approve/4`. Returns `:unknown_request`,
+  `:expired`, or `:browser_mismatch` when the pending request cannot be
+  denied. The `:description` option sets `error_description`.
   """
   @spec deny(Conn.t(), t(), AuthorizationRequest.t() | String.t(), keyword()) ::
           {:ok, Conn.t()} | {:error, decision_error()}
@@ -400,12 +411,16 @@ defmodule Snodo.OAuth.AuthorizationServer do
     end
   end
 
-  defp take_request(conn, server, %AuthorizationRequest{id: id}) when is_binary(id),
-    do: take_request(conn, server, id)
+  defp get_request(server, key) do
+    case Store.get_request(server.store, key) do
+      :error -> {:error, :unknown_request}
+      result -> result
+    end
+  end
 
-  defp take_request(conn, server, id) when is_binary(id) do
+  defp take_request(conn, server, request) do
     with {:ok, %AuthorizationRequest{} = pending} <-
-           Store.take_request(server.store, Secret.hash(id)),
+           Store.take_request(server.store, request_key!(request)),
          :ok <- check_request_expiry(server, pending),
          {:ok, conn} <- BrowserBinding.confirm(conn, server.cookie, pending) do
       {:ok, conn, pending}
@@ -415,7 +430,10 @@ defmodule Snodo.OAuth.AuthorizationServer do
     end
   end
 
-  defp take_request(_conn, _server, other),
+  defp request_key!(%AuthorizationRequest{id: id}) when is_binary(id), do: Secret.hash(id)
+  defp request_key!(id) when is_binary(id), do: Secret.hash(id)
+
+  defp request_key!(other),
     do: raise(ArgumentError, "expected an AuthorizationRequest or its id, got: #{inspect(other)}")
 
   defp check_request_expiry(server, pending),

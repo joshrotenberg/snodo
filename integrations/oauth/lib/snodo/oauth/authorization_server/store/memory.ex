@@ -13,8 +13,7 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.Memory do
 
       store: {Snodo.OAuth.AuthorizationServer.Store.Memory, MyApp.OAuthStore}
 
-  One process serializes every call, which makes `register_client/3`,
-  `exchange_grant/5`, and `take_request/2` atomic. Every `:sweep_interval`
+  One process serializes every store operation. Every `:sweep_interval`
   milliseconds (default 60,000) it deletes requests, grants, cached
   metadata document clients, and family revocations whose time has passed.
   """
@@ -53,6 +52,13 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.Memory do
 
   @impl Snodo.OAuth.AuthorizationServer.Store
   def put_request(store, key, request), do: GenServer.call(store, {:put_request, key, request})
+
+  @impl Snodo.OAuth.AuthorizationServer.Store
+  def get_request(store, key), do: GenServer.call(store, {:get_request, key})
+
+  @impl Snodo.OAuth.AuthorizationServer.Store
+  def approve_request(store, key, expected, replacement, now),
+    do: GenServer.call(store, {:approve_request, key, expected, replacement, now})
 
   @impl Snodo.OAuth.AuthorizationServer.Store
   def take_request(store, key), do: GenServer.call(store, {:take_request, key})
@@ -115,6 +121,27 @@ defmodule Snodo.OAuth.AuthorizationServer.Store.Memory do
 
   def handle_call({:put_request, key, request}, _from, state),
     do: {:reply, :ok, put_in(state.requests[key], request)}
+
+  def handle_call({:get_request, key}, _from, state),
+    do: {:reply, Map.fetch(state.requests, key), state}
+
+  def handle_call({:approve_request, key, expected, {code_key, grant}, now}, _from, state) do
+    cond do
+      not match?(%{^key => ^expected}, state.requests) ->
+        {:reply, {:error, :unknown_request}, state}
+
+      expected.expires_at <= now ->
+        {:reply, {:error, :expired}, state}
+
+      Map.has_key?(state.grants, code_key) or revoked?(state, grant.family) ->
+        {:reply, {:error, :unavailable}, state}
+
+      true ->
+        requests = Map.delete(state.requests, key)
+        grants = Map.put(state.grants, code_key, {grant, false})
+        {:reply, :ok, %{state | requests: requests, grants: grants}}
+    end
+  end
 
   def handle_call({:take_request, key}, _from, state) do
     case Map.pop(state.requests, key) do

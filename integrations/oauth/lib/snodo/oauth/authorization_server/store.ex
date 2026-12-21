@@ -23,6 +23,9 @@ defmodule Snodo.OAuth.AuthorizationServer.Store do
   - `c:register_client/3` counts and inserts dynamic clients atomically.
     In SQL, serialize these registrations per store so concurrent inserts
     cannot admit more clients than the configured capacity.
+  - `c:approve_request/5` consumes a validated pending request and stores
+    its authorization code in one transaction. Serialize with `c:take_request/2`
+    so only one decision is recorded.
   - `c:take_request/2` returns a request to exactly one caller and removes it.
   - `c:exchange_grant/5` marks a code or refresh token used and inserts all
     resulting grants in one operation. A failed exchange rolls back both
@@ -56,6 +59,7 @@ defmodule Snodo.OAuth.AuthorizationServer.Store do
   @type lookup_result :: {:ok, Grant.t()} | :error | {:error, :unavailable}
   @type registration_result :: :ok | {:error, :capacity | :unavailable}
   @type replacement :: {key(), Grant.t()}
+  @type approval_result :: :ok | {:error, :unknown_request | :expired | :unavailable}
   @type exchange_result :: :ok | :used | :error | {:error, :revoked | :unavailable}
 
   @doc "Stores `client` under its client ID, replacing any record with that ID."
@@ -78,6 +82,30 @@ defmodule Snodo.OAuth.AuthorizationServer.Store do
 
   @doc "Stores a pending authorization request."
   @callback put_request(arg :: term(), key(), AuthorizationRequest.t()) :: :ok
+
+  @doc """
+  Fetches a pending request for validation. Returns `:error` if the request
+  is missing or `{:error, :unavailable}` on a storage failure.
+  """
+  @callback get_request(arg :: term(), key()) ::
+              {:ok, AuthorizationRequest.t()} | :error | {:error, :unavailable}
+
+  @doc """
+  Atomically removes the validated request and inserts its authorization code.
+
+  Return `{:error, :unknown_request}` if the pending request is gone or has
+  changed, or `{:error, :expired}` if it expires at or before `now` in Unix
+  seconds. Return `{:error, :unavailable}` if the new code key already exists
+  or the transaction cannot commit. Every error preserves the pending
+  request and grants as they were.
+  """
+  @callback approve_request(
+              arg :: term(),
+              key(),
+              AuthorizationRequest.t(),
+              replacement(),
+              integer()
+            ) :: approval_result()
 
   @doc "Removes and returns a pending authorization request. Atomic."
   @callback take_request(arg :: term(), key()) :: {:ok, AuthorizationRequest.t()} | :error
@@ -143,6 +171,17 @@ defmodule Snodo.OAuth.AuthorizationServer.Store do
   @doc false
   @spec put_request(t(), key(), AuthorizationRequest.t()) :: :ok
   def put_request({module, arg}, key, request), do: module.put_request(arg, key, request)
+
+  @doc false
+  @spec get_request(t(), key()) ::
+          {:ok, AuthorizationRequest.t()} | :error | {:error, :unavailable}
+  def get_request({module, arg}, key), do: module.get_request(arg, key)
+
+  @doc false
+  @spec approve_request(t(), key(), AuthorizationRequest.t(), replacement(), integer()) ::
+          approval_result()
+  def approve_request({module, arg}, key, expected, replacement, now),
+    do: module.approve_request(arg, key, expected, replacement, now)
 
   @doc false
   @spec take_request(t(), key()) :: {:ok, AuthorizationRequest.t()} | :error

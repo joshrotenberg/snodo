@@ -423,6 +423,7 @@ case conn.body_params do
 
     case result do
       {:ok, redirected} -> redirected
+      {:error, :unavailable} -> Plug.Conn.send_resp(conn, 503, "Retry this consent submission.")
       {:error, _reason} -> Plug.Conn.send_resp(conn, 400, "Start a new authorization request.")
     end
 
@@ -436,10 +437,9 @@ To grant fewer scopes, pass the approved subset as `:scopes`. Denial sends
 register dynamically, set `:registration` to `true` or supply a function
 that evaluates the validated client metadata. Each store admits up to
 `:max_registered_clients` dynamic registrations (default 1,000). At
-capacity the endpoint returns HTTP 503 with `temporarily_unavailable`.
-Existing registrations remain usable. Configured clients and cached client
-metadata documents have no effect on this count. Increase the limit or
-remove obsolete registrations from the backing store to make room. See
+capacity the endpoint returns HTTP 503 with `temporarily_unavailable`
+and the issuer continues to authorize existing clients. Increase the limit
+or remove obsolete registrations from the backing store to make room. See
 `Snodo.OAuth.AuthorizationServer` for supported grants, options, and defaults.
 
 The memory store is local to one process and loses registrations and issued
@@ -448,8 +448,9 @@ tokens on restart. Use an adapter implementing
 be shared across nodes. With dynamic registration enabled,
 `AuthorizationServer.new/1` requires the adapter to export
 `register_client/3`. The callback checks the shared capacity and inserts
-the client in a single operation. Implement
-`exchange_grant/5` as a transaction that marks the source grant used and
+the client in a single operation. Implement `approve_request/5` as a
+transaction that consumes the pending request and stores its authorization
+code. Implement `exchange_grant/5` as a transaction that marks the source grant used and
 inserts its replacements. Run
 `Snodo.OAuth.AuthorizationServer.Store.ContractTest` against the adapter to
 check concurrent registration and exchange, rollback, and revocation.

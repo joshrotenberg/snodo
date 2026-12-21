@@ -101,9 +101,12 @@ defmodule Snodo.OAuth.AuthorizationServer.HTTP do
   end
 
   defp read_body(conn, max_bytes) do
-    case Conn.read_body(conn, length: max_bytes, read_length: min(max_bytes, 65_536)) do
-      {:ok, body, conn} -> {:ok, body, conn}
-      {:more, _partial, conn} -> {:error, "the body is too large", conn}
+    # Leave room for adapters to consume the terminator of an exact-limit chunked body.
+    read_limit = max_bytes + 1
+
+    case Conn.read_body(conn, length: read_limit, read_length: min(read_limit, 65_536)) do
+      {:ok, body, conn} when byte_size(body) <= max_bytes -> {:ok, body, conn}
+      {result, _body, conn} when result in [:ok, :more] -> {:error, "the body is too large", conn}
       {:error, _reason} -> {:error, "the body could not be read", conn}
     end
   end

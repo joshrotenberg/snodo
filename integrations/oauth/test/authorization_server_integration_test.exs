@@ -104,6 +104,25 @@ defmodule Snodo.OAuth.AuthorizationServerIntegrationTest do
       do: Conn.send_resp(conn, status, JSON.encode!(document))
   end
 
+  test "Bandit accepts a chunked registration of exactly the configured size" do
+    store = start_supervised!({Memory, []})
+    body = JSON.encode!(%{"redirect_uris" => ["https://client.example.test/callback"]})
+    {issuer, _resource} = listen(store, max_body_bytes: byte_size(body) + 1)
+    url = String.to_charlist(issuer <> "/register")
+
+    chunk = fn
+      [first | rest] -> {:ok, first, rest}
+      [] -> :eof
+    end
+
+    for {padding, status} <- [{" ", 201}, {"  ", 400}] do
+      request = {url, [], ~c"application/json", {:chunkify, chunk, [body, padding]}}
+
+      assert {:ok, {{_version, ^status, _message}, _headers, _response}} =
+               :httpc.request(:post, request, [timeout: 5_000], body_format: :binary)
+    end
+  end
+
   test "a dynamically registered client calls a protected tool with the approved identity" do
     store = start_supervised!({Memory, []})
     {issuer, resource} = listen(store)

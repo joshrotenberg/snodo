@@ -27,6 +27,16 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
     defdelegate get_client(store, client_id), to: Memory
     defdelegate put_request(store, key, request), to: Memory
     defdelegate take_request(store, key), to: Memory
+
+    def get_request(store, key),
+      do: result(:get_request, fn -> Memory.get_request(store, key) end)
+
+    def approve_request(store, key, request, replacement, now),
+      do:
+        result(:approve_request, fn ->
+          Memory.approve_request(store, key, request, replacement, now)
+        end)
+
     defdelegate put_grant(store, key, grant), to: Memory
     defdelegate delete_grant(store, key), to: Memory
     defdelegate revoke_family(store, family, until), to: Memory
@@ -152,10 +162,24 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
     end
 
     test "leaves out registration when it is off, and answers 405 to other methods" do
-      server = start_server(registration: false, refresh_tokens: false)
+      server =
+        start_server(
+          registration: false,
+          refresh_tokens: false,
+          scopes_supported: [],
+          metadata: %{
+            "registration_endpoint" => issuer() <> "/custom",
+            "client_id_metadata_document_supported" => true,
+            "scopes_supported" => ["obsolete"],
+            "service_documentation" => "https://docs.example.test"
+          }
+        )
+
       document = AuthorizationServer.metadata(server)
       refute Map.has_key?(document, "registration_endpoint")
       refute Map.has_key?(document, "client_id_metadata_document_supported")
+      refute Map.has_key?(document, "scopes_supported")
+      assert document["service_documentation"] == "https://docs.example.test"
       assert document["grant_types_supported"] == ["authorization_code"]
 
       assert call(server, conn(:post, "/.well-known/oauth-authorization-server")).status == 405
@@ -527,6 +551,41 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
       assert byte_size(code) == 43
     end
 
+    test "approval can retry after a failed store read or commit", %{
+      server: server,
+      client_id: id
+    } do
+      {Memory, memory} = server.store
+      server = %{server | store: {TransientStore, memory}}
+      {params, verifier} = authorization_params(id)
+      started = authorize(server, params)
+      consent = browser(started)
+
+      for operation <- [:get_request, :approve_request] do
+        TransientStore.fail_next(operation)
+
+        assert {:error, :unavailable} =
+                 AuthorizationServer.approve(consent, server, started.resp_body, subject: "ada")
+      end
+
+      assert {:ok, approved} =
+               AuthorizationServer.approve(consent, server, started.resp_body, subject: "ada")
+
+      assert %{"code" => code} = redirect_query(approved)
+
+      assert {200, %{"access_token" => _token}, _conn} =
+               token(server, %{
+                 "grant_type" => "authorization_code",
+                 "code" => code,
+                 "code_verifier" => verifier,
+                 "client_id" => id,
+                 "redirect_uri" => @callback_uri
+               })
+
+      assert {:error, :unknown_request} =
+               AuthorizationServer.deny(consent, server, started.resp_body)
+    end
+
     test "a request is decided once", %{server: server, client_id: client_id} do
       {params, _verifier} = authorization_params(client_id)
       started = authorize(server, params)
@@ -556,6 +615,13 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
                AuthorizationServer.approve(conn(:post, "/consent"), server, started.resp_body,
                  subject: "ada"
                )
+
+      assert {:ok, approved} =
+               AuthorizationServer.approve(browser(started), server, started.resp_body,
+                 subject: "ada"
+               )
+
+      assert %{"code" => _code} = redirect_query(approved)
 
       started = authorize(server, params)
       [cookie_name] = Map.keys(started.resp_cookies)
@@ -710,6 +776,14 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
           scopes: ["mcp:write"]
         )
       end
+
+      assert {:ok, approved} =
+               AuthorizationServer.approve(browser(started), server, started.resp_body,
+                 subject: "ada",
+                 scopes: ["mcp:read"]
+               )
+
+      assert %{"code" => _code} = redirect_query(approved)
     end
   end
 
