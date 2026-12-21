@@ -1,6 +1,7 @@
 # OAuth 2.1 for snodo
 
-`snodo_oauth` implements both sides of the
+`snodo_oauth` provides resource server plugs, an embeddable authorization
+server, and client authorization flows for the
 [MCP authorization specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization).
 
 For HTTP servers, the resource-server side: the
@@ -17,9 +18,12 @@ registration, the authorization code flow with PKCE, and the client
 credentials grant. OAuth Client Credentials is a Stable MCP extension. See
 [Extension maturity](https://hexdocs.pm/snodo/extensions.html#extension-maturity).
 
-It depends on `plug` and `jose`; the `snodo` core stays free of Hex
-dependencies. It does not implement the authorization server, token
-introspection (RFC 7662), DPoP (RFC 9449), or CORS.
+Applications that issue their own tokens can mount the embedded
+[authorization server](#authorization-server). It serves discovery and
+handles client registration, authorization codes, refresh, and revocation.
+
+`snodo_oauth` depends on `plug` and `jose`. The `snodo` core stays free of
+Hex dependencies.
 
 ## Install
 
@@ -292,6 +296,150 @@ Another verifier implements `Snodo.OAuth.ResourceServer.Verifier` with one
 function, `verify(token, options)`, returning `{:ok, claims}` with string
 keys or `{:error, reason}`. The lifetime, audience, and scope checks stay in
 the plug, so they apply to every verifier.
+
+## Authorization server
+
+The embedded server was added after `0.5.0`. Use a release that includes
+`Snodo.OAuth.AuthorizationServer`. For a development checkout, point
+`snodo_oauth` at `integrations/oauth` and `snodo_plug` at `integrations/plug`
+in the same checkout. Both use its local `snodo` core.
+
+Embed `Snodo.OAuth.AuthorizationServer` when your application issues its own
+access tokens. Use the public HTTPS issuer URL as `:issuer` and include the
+exact MCP URL in `:resources`. In this example, clients discover the issuer
+from `/.well-known/oauth-protected-resource/mcp`, then fetch its authorization
+server metadata. [RFC 8414](https://www.rfc-editor.org/rfc/rfc8414.html).
+
+Start `{Snodo.OAuth.AuthorizationServer.Store.Memory, name: MyApp.OAuthStore}`
+before the Bandit listener in your supervision tree. Pass the runtime and
+executor options from the [Bandit setup](#bandit) to `MyApp.OAuthEndpoint`.
+The example uses a configured public client. Replace the client ID and redirect
+URI with your client's values.
+
+Mount `MyApp.OAuthEndpoint` inside your application's endpoint. Configure and
+call `Plug.Session` in the enclosing endpoint before delegating the two browser
+routes, `GET /authorize` and `POST /consent`. The consent handlers below fetch
+that session.
+
+```elixir
+defmodule MyApp.OAuthEndpoint do
+  @behaviour Plug
+
+  alias Snodo.OAuth.AuthorizationServer
+  alias Snodo.OAuth.AuthorizationServer.Store.Memory
+  alias Snodo.OAuth.ResourceServer.Bearer
+  alias Snodo.OAuth.ResourceServer.Metadata
+
+  @issuer "https://mcp.example.com"
+  @resource @issuer <> "/mcp"
+
+  @impl true
+  def init(transport_opts) do
+    server =
+      AuthorizationServer.new(
+        issuer: @issuer,
+        resources: [@resource],
+        scopes_supported: ["mcp:read"],
+        store: {Memory, MyApp.OAuthStore},
+        consent: &MyApp.Consent.render/2,
+        registration: false,
+        clients: [
+          %{
+            "client_id" => "my-mcp-client",
+            "redirect_uris" => ["https://client.example.com/callback"],
+            "token_endpoint_auth_method" => "none"
+          }
+        ]
+      )
+
+    %{
+      server: server,
+      metadata:
+        Metadata.init(
+          resource: @resource,
+          authorization_servers: [@issuer],
+          scopes_supported: ["mcp:read"]
+        ),
+      bearer:
+        Bearer.init(
+          resource: @resource,
+          verifier: {AuthorizationServer.Verifier, server},
+          required_scopes: ["mcp:read"]
+        ),
+      transport: Snodo.Transport.Plug.init(transport_opts)
+    }
+  end
+
+  @impl true
+  def call(%Plug.Conn{method: "POST", request_path: "/consent"} = conn, %{server: server}) do
+    MyApp.Consent.submit(conn, server)
+  end
+
+  def call(conn, plugs) do
+    conn
+    |> AuthorizationServer.Plug.call(plugs.server)
+    |> Metadata.call(plugs.metadata)
+    |> Bearer.call(plugs.bearer)
+    |> Snodo.Transport.Plug.call(plugs.transport)
+  end
+end
+```
+
+Mount the authorization server plug before a general body parser and the
+bearer gate. It reads OAuth request bodies and halts the requests it handles.
+Your application routes the browser's consent submission before the bearer
+gate, using the same server and its own session and form handling.
+
+### Consent and store lifetime
+
+Use the application's session on both browser routes. In
+`MyApp.Consent.render/2`, fetch the session and run `Plug.CSRFProtection`
+before rendering the validated
+`Snodo.OAuth.AuthorizationServer.AuthorizationRequest`. Show the client
+name or ID, redirect host, and requested scopes using HTML escaping. The
+form posts to `/consent` and includes `request.id` as `request_id` and the
+value from `Plug.CSRFProtection.get_csrf_token/0` as `_csrf_token`.
+[Plug.CSRFProtection](https://hexdocs.pm/plug/Plug.CSRFProtection.html).
+
+In `MyApp.Consent.submit/2`, fetch the session, parse the form, and run
+`Plug.CSRFProtection`. Scope the form parser to the consent route. Authenticate
+the resource owner, map the form's choice to `:approve` or `:deny`, and derive
+`subject` from the authenticated user's stable string ID. Pass the submission's
+connection so the authorization server can check its browser binding cookie.
+
+```elixir
+alias Snodo.OAuth.AuthorizationServer
+
+case conn.body_params do
+  %{"request_id" => request_id}
+      when is_binary(request_id) and byte_size(request_id) > 0 and decision in [:approve, :deny] ->
+    result =
+      case decision do
+        :approve -> AuthorizationServer.approve(conn, server, request_id, subject: subject)
+        :deny -> AuthorizationServer.deny(conn, server, request_id)
+      end
+
+    case result do
+      {:ok, redirected} -> redirected
+      {:error, _reason} -> Plug.Conn.send_resp(conn, 400, "Start a new authorization request.")
+    end
+
+  _invalid_submission ->
+    Plug.Conn.send_resp(conn, 400, "A valid authorization request ID and decision are required.")
+end
+```
+
+To grant fewer scopes, pass the approved subset as `:scopes`. Denial sends
+`access_denied` through the registered client redirect. For clients that
+register dynamically, set `:registration` to `true` or supply a function
+that evaluates the validated client metadata. See
+`Snodo.OAuth.AuthorizationServer` for supported grants, options, and defaults.
+
+The memory store is local to one process and loses registrations and issued
+tokens on restart. Use an adapter implementing
+`Snodo.OAuth.AuthorizationServer.Store` when state must survive a restart or
+be shared across nodes. Run
+`Snodo.OAuth.AuthorizationServer.Store.ContractTest` against the adapter.
 
 ## Client
 

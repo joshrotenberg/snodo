@@ -18,3 +18,6 @@ The [guides](../../guides) describe the current library.
 - [Executor load run](2026-11-20-executor-load.md) reports `mix snodo.load`
   results for 1,000 concurrent requests over stdio and HTTP, and which
   executor features they call for.
+- [Embedded OAuth authorization server](2026-12-21-embedded-oauth-authorization-server.md)
+  records the move to offering an embedded issuer and how applications own
+  login, consent, and storage.

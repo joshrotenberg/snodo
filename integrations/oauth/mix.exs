@@ -13,7 +13,8 @@ defmodule Snodo.OAuth.MixProject do
       version: @version,
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
-      description: "MCP OAuth 2.1 resource server plugs and client authorization flows for snodo",
+      description:
+        "OAuth 2.1 authorization server, resource server plugs, and client flows for MCP",
       source_url: @source_url,
       package: [
         licenses: ["MIT"],
