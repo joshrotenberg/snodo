@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
   Client,
@@ -144,8 +145,9 @@ async function authorizationCode(server) {
   );
   await first.close();
 
-  assert.ok(provider.registered?.client_id?.startsWith("dcr-"), "dynamic client registration");
+  assert.ok(provider.registered?.client_id, "dynamic client registration");
   const authorize = provider.authorizationUrl.searchParams;
+  assert.equal(authorize.get("client_id"), provider.registered.client_id);
   assert.equal(authorize.get("resource"), server.resource);
   assert.equal(authorize.get("scope"), "mcp:read");
   assert.equal(authorize.get("code_challenge_method"), "S256");
@@ -259,37 +261,67 @@ async function underScopedToken(server) {
 
 async function startFixture(mode) {
   const child = spawn(elixir, [fixture, mode], { cwd: project, env, stdio: ["pipe", "pipe", "inherit"] });
+  const exited = once(child, "exit");
   const lines = createInterface({ input: child.stdout });
-  const exited = once(child, "exit").then(([code]) => { throw new Error(`${mode} fixture exited with ${code}`); });
-  const [line] = await Promise.race([once(lines, "line"), exited]);
-  exited.catch(() => {});
+  const waitForExit = () => Promise.race([exited, delay(5_000, null, { ref: false })]);
   const stop = async () => {
-    child.stdin.end();
-    if (child.exitCode === null) await once(child, "exit");
+    lines.close();
+    if (child.exitCode === null && child.signalCode === null) child.stdin.end();
+    try {
+      const status = await waitForExit();
+      if (status === null) {
+        child.kill("SIGKILL");
+        if ((await waitForExit()) === null) throw new Error(`${mode} fixture did not exit after SIGKILL`);
+        throw new Error(`${mode} fixture did not stop on EOF`);
+      }
+      const [code, signal] = status;
+      assert.equal(code, 0, `${mode} fixture exited with ${signal ?? code}`);
+    } finally {
+      child.stdin.destroy();
+      child.stdout.destroy();
+    }
   };
-  return { ...JSON.parse(line), stop };
+
+  try {
+    const [line] = await Promise.race([
+      once(lines, "line", options()),
+      exited.then(([code, signal]) => { throw new Error(`${mode} fixture exited before readiness: ${signal ?? code}`); }),
+    ]);
+    return { ...JSON.parse(line), stop };
+  } catch (error) {
+    await stop().catch(() => {});
+    throw error;
+  }
 }
 
 async function check(mode) {
   const server = await startFixture(mode);
+  let result;
   try {
-    return {
-      transport: mode.slice(2),
-      ...(await challenge(server)),
-      ...(await authorizationCode(server)),
-      ...(await clientCredentials(server)),
-      ...(await refusedToken(server)),
-      ...(await underScopedToken(server)),
-    };
-  } finally {
-    await server.stop();
+    const transport = mode === "--embedded" ? "plug" : mode.slice(2);
+    const userFlow = { transport, ...(await challenge(server)), ...(await authorizationCode(server)) };
+    if (mode === "--embedded") {
+      result = { ...userFlow, authorizationServer: "embedded" };
+    } else {
+      result = {
+        ...userFlow,
+        ...(await clientCredentials(server)),
+        ...(await refusedToken(server)),
+        ...(await underScopedToken(server)),
+      };
+    }
+  } catch (error) {
+    await server.stop().catch(() => {});
+    throw error;
   }
+  await server.stop();
+  return result;
 }
 
 const selected = process.argv.slice(2);
-const modes = selected.length > 0 ? selected : ["--native", "--plug"];
+const modes = selected.length > 0 ? selected : ["--native", "--plug", "--embedded"];
 
 for (const mode of modes) {
-  if (!["--native", "--plug"].includes(mode)) throw new Error(`unknown mode ${mode}`);
+  if (!["--native", "--plug", "--embedded"].includes(mode)) throw new Error(`unknown mode ${mode}`);
   process.stdout.write(`${JSON.stringify(await check(mode))}\n`);
 }

@@ -1,6 +1,6 @@
-# A server protected by snodo_oauth, and the loopback authorization server
-# that issues its tokens. The resource server holds no static keys: it
-# fetches the authorization server's JWKS document like a deployment would.
+# Protects a server with snodo_oauth. The native and Plug lanes use a
+# JWT issuer and fetch its JWKS. The embedded lane uses the authorization
+# server and its store-backed verifier.
 project = Path.expand("../..", __DIR__)
 
 build =
@@ -268,94 +268,181 @@ defmodule OAuthFixture.Endpoint do
   end
 end
 
-free_port = fn ->
-  {:ok, socket} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
-  {:ok, port} = :inet.port(socket)
-  :ok = :gen_tcp.close(socket)
-  port
-end
+defmodule OAuthFixture.Embedded do
+  @moduledoc false
+  @behaviour Plug
 
-{:ok, _state} = Agent.start_link(fn -> %{} end, name: OAuthFixture.AS)
+  alias Snodo.OAuth.AuthorizationServer
+  alias Snodo.OAuth.AuthorizationServer.Store.Memory
 
-{:ok, as_listener} =
-  Bandit.start_link(plug: OAuthFixture.AS, ip: {127, 0, 0, 1}, port: 0, startup_log: false)
+  @impl true
+  def init(config), do: config
 
-{:ok, {_ip, as_port}} = ThousandIsland.listener_info(as_listener)
-issuer = "http://127.0.0.1:#{as_port}"
-mcp_port = free_port.()
-resource = "http://127.0.0.1:#{mcp_port}/mcp"
-scopes = ["mcp:read", "mcp:write"]
+  @impl true
+  def call(conn, config) do
+    %{server: server, endpoint: endpoint} = Agent.get(config, & &1)
 
-signing_key =
-  {:ec, "P-256"} |> JOSE.JWK.generate_key() |> JOSE.JWK.merge(%{"kid" => "interop"})
-
-for {key, value} <- [
-      issuer: issuer,
-      resource: resource,
-      scopes: scopes,
-      signing_key: signing_key,
-      client_id: "interop-service",
-      client_secret: Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
-    ] do
-  :persistent_term.put({OAuthFixture.AS, key}, value)
-end
-
-{:ok, _jwks} =
-  Snodo.OAuth.ResourceServer.JWKS.start_link(name: OAuthFixture.JWKS, url: issuer <> "/jwks")
-
-metadata = [resource: resource, authorization_servers: [issuer], scopes_supported: scopes]
-
-bearer = [
-  resource: resource,
-  verifier: {Snodo.OAuth.ResourceServer.Verifier.JWT, keys: OAuthFixture.JWKS, issuer: issuer},
-  required_scopes: ["mcp:read"]
-]
-
-runtime = OAuthFixture.Server.runtime()
-
-stop =
-  case System.argv() do
-    ["--native"] ->
-      {:ok, listener} =
-        Snodo.Transport.StreamableHTTP.Server.start_link(
-          runtime: runtime,
-          ip: {127, 0, 0, 1},
-          port: mcp_port,
-          path: "/mcp",
-          request_gate: {Snodo.OAuth.ResourceServer.Native, metadata: metadata, bearer: bearer}
-        )
-
-      fn -> GenServer.stop(listener) end
-
-    ["--plug"] ->
-      {:ok, executor} = Snodo.Server.Executor.start_link(max_concurrency: 8, max_queue: 16)
-
-      {:ok, listener} =
-        Bandit.start_link(
-          plug:
-            {OAuthFixture.Endpoint,
-             metadata: metadata,
-             bearer: bearer,
-             transport: [runtime: runtime, executor: executor, path: "/mcp"]},
-          ip: {127, 0, 0, 1},
-          port: mcp_port,
-          startup_log: false
-        )
-
-      fn -> Supervisor.stop(listener) end
-
-    _arguments ->
-      raise "usage: elixir oauth_fixture.exs --native|--plug"
+    conn
+    |> AuthorizationServer.Plug.call(server)
+    |> OAuthFixture.Endpoint.call(endpoint)
   end
 
-IO.puts(
-  JSON.encode!(%{
-    "resource" => resource,
-    "issuer" => issuer,
-    "clientId" => :persistent_term.get({OAuthFixture.AS, :client_id}),
-    "clientSecret" => :persistent_term.get({OAuthFixture.AS, :client_secret})
-  })
-)
+  def start(scopes) do
+    {:ok, store} = Memory.start_link()
+    {:ok, executor} = Snodo.Server.Executor.start_link(max_concurrency: 8, max_queue: 16)
+    {:ok, config} = Agent.start_link(fn -> nil end)
 
-_input = IO.read(:stdio, :eof)
-:ok = stop.()
+    {:ok, listener} =
+      Bandit.start_link(
+        plug: {__MODULE__, config},
+        ip: {127, 0, 0, 1},
+        port: 0,
+        startup_log: false
+      )
+
+    {:ok, {_ip, port}} = ThousandIsland.listener_info(listener)
+    issuer = "http://127.0.0.1:#{port}"
+    resource = issuer <> "/mcp"
+
+    server =
+      AuthorizationServer.new(
+        issuer: issuer,
+        resources: [resource],
+        scopes_supported: scopes,
+        store: {Memory, store},
+        consent: &approve_fixture_user(&1, &2, config)
+      )
+
+    endpoint =
+      OAuthFixture.Endpoint.init(
+        metadata: [resource: resource, authorization_servers: [issuer], scopes_supported: scopes],
+        bearer: [
+          resource: resource,
+          verifier: {AuthorizationServer.Verifier, server},
+          required_scopes: ["mcp:read"]
+        ],
+        transport: [runtime: OAuthFixture.Server.runtime(), executor: executor, path: "/mcp"]
+      )
+
+    :ok = Agent.update(config, fn _ -> %{server: server, endpoint: endpoint} end)
+
+    {%{resource: resource, issuer: issuer}, fn -> Supervisor.stop(listener) end}
+  end
+
+  # The loopback fixture simulates consent for its test user.
+  defp approve_fixture_user(conn, request, config) do
+    server = Agent.get(config, & &1.server)
+
+    {:ok, conn} = AuthorizationServer.approve(conn, server, request, subject: "interop-user")
+    conn
+  end
+end
+
+defmodule OAuthFixture.Runner do
+  @moduledoc false
+
+  @scopes ["mcp:read", "mcp:write"]
+
+  def run(arguments) do
+    {info, stop} = start(arguments)
+    IO.puts(JSON.encode!(info))
+    _input = IO.read(:stdio, :eof)
+    :ok = stop.()
+  end
+
+  defp start(["--embedded"]), do: OAuthFixture.Embedded.start(@scopes)
+
+  defp start([mode]) when mode in ["--native", "--plug"] do
+    {:ok, _state} = Agent.start_link(fn -> %{} end, name: OAuthFixture.AS)
+
+    {:ok, as_listener} =
+      Bandit.start_link(plug: OAuthFixture.AS, ip: {127, 0, 0, 1}, port: 0, startup_log: false)
+
+    {:ok, {_ip, as_port}} = ThousandIsland.listener_info(as_listener)
+    issuer = "http://127.0.0.1:#{as_port}"
+    mcp_port = free_port()
+    resource = "http://127.0.0.1:#{mcp_port}/mcp"
+    scopes = @scopes
+
+    signing_key =
+      {:ec, "P-256"} |> JOSE.JWK.generate_key() |> JOSE.JWK.merge(%{"kid" => "interop"})
+
+    for {key, value} <- [
+          issuer: issuer,
+          resource: resource,
+          scopes: scopes,
+          signing_key: signing_key,
+          client_id: "interop-service",
+          client_secret: Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
+        ] do
+      :persistent_term.put({OAuthFixture.AS, key}, value)
+    end
+
+    {:ok, _jwks} =
+      Snodo.OAuth.ResourceServer.JWKS.start_link(name: OAuthFixture.JWKS, url: issuer <> "/jwks")
+
+    metadata = [resource: resource, authorization_servers: [issuer], scopes_supported: scopes]
+
+    bearer = [
+      resource: resource,
+      verifier:
+        {Snodo.OAuth.ResourceServer.Verifier.JWT, keys: OAuthFixture.JWKS, issuer: issuer},
+      required_scopes: ["mcp:read"]
+    ]
+
+    runtime = OAuthFixture.Server.runtime()
+
+    stop =
+      case mode do
+        "--native" ->
+          {:ok, listener} =
+            Snodo.Transport.StreamableHTTP.Server.start_link(
+              runtime: runtime,
+              ip: {127, 0, 0, 1},
+              port: mcp_port,
+              path: "/mcp",
+              request_gate:
+                {Snodo.OAuth.ResourceServer.Native, metadata: metadata, bearer: bearer}
+            )
+
+          fn -> GenServer.stop(listener) end
+
+        "--plug" ->
+          {:ok, executor} = Snodo.Server.Executor.start_link(max_concurrency: 8, max_queue: 16)
+
+          {:ok, listener} =
+            Bandit.start_link(
+              plug:
+                {OAuthFixture.Endpoint,
+                 metadata: metadata,
+                 bearer: bearer,
+                 transport: [runtime: runtime, executor: executor, path: "/mcp"]},
+              ip: {127, 0, 0, 1},
+              port: mcp_port,
+              startup_log: false
+            )
+
+          fn -> Supervisor.stop(listener) end
+      end
+
+    info = %{
+      "resource" => resource,
+      "issuer" => issuer,
+      "clientId" => :persistent_term.get({OAuthFixture.AS, :client_id}),
+      "clientSecret" => :persistent_term.get({OAuthFixture.AS, :client_secret})
+    }
+
+    {info, stop}
+  end
+
+  defp start(_arguments), do: raise("usage: elixir oauth_fixture.exs --native|--plug|--embedded")
+
+  defp free_port do
+    {:ok, socket} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
+    {:ok, port} = :inet.port(socket)
+    :ok = :gen_tcp.close(socket)
+    port
+  end
+end
+
+OAuthFixture.Runner.run(System.argv())
