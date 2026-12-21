@@ -4,7 +4,8 @@ defmodule Snodo.OAuth.AuthorizationServer.Revocation do
   # family, including the access tokens issued from the same authorization;
   # revoking an access token revokes that token. The response is 200 for an
   # unknown token, an expired one, and one issued to another client, so it
-  # reveals nothing about which tokens exist.
+  # reveals nothing about which tokens exist. An expired grant is ignored
+  # even when the store has retained it.
 
   alias Plug.Conn
   alias Snodo.OAuth.AuthorizationServer
@@ -46,11 +47,16 @@ defmodule Snodo.OAuth.AuthorizationServer.Revocation do
   defp token(_params), do: :missing_token
 
   defp revoke(server, client_id, key) do
-    case Store.get_grant(server.store, key) do
-      {:ok, %Grant{type: :refresh, client_id: ^client_id, family: family}} ->
-        Token.revoke_family(server, family, AuthorizationServer.now(server))
+    grant = Store.get_grant(server.store, key)
+    now = AuthorizationServer.now(server)
 
-      {:ok, %Grant{type: :access, client_id: ^client_id}} ->
+    case grant do
+      {:ok, %Grant{type: :refresh, client_id: ^client_id, family: family, expires_at: expires_at}}
+      when expires_at > now ->
+        Token.revoke_family(server, family, now)
+
+      {:ok, %Grant{type: :access, client_id: ^client_id, expires_at: expires_at}}
+      when expires_at > now ->
         Store.delete_grant(server.store, key)
 
       _other ->

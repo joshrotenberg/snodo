@@ -34,7 +34,8 @@ defmodule Snodo.OAuth.AuthorizationServer do
     retains the scopes of the token it replaces.
   - Client authentication `none`, `client_secret_basic`, and
     `client_secret_post`.
-  - Token revocation (RFC 7009).
+  - Token revocation (RFC 7009). Expired tokens receive the same response
+    and treatment as unknown tokens.
 
   Tokens are opaque random strings. The store keeps their SHA-256 digests,
   never the tokens. It does not issue JWTs, and it does not implement the

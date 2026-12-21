@@ -1116,17 +1116,61 @@ defmodule Snodo.OAuth.AuthorizationServerTest do
       %{server: server, client_id: public_client(server)}
     end
 
-    test "revoking a refresh token revokes the family", %{server: server, client_id: client_id} do
+    test "revoking a live refresh token revokes the family after rotation", %{
+      server: server,
+      client_id: client_id
+    } do
       %{"access_token" => access, "refresh_token" => refresh} = tokens(server, client_id)
+
+      refresh_request = %{
+        "grant_type" => "refresh_token",
+        "refresh_token" => refresh,
+        "client_id" => client_id
+      }
+
+      assert {200, %{"access_token" => rotated_access, "refresh_token" => rotated_refresh}, _conn} =
+               token(server, refresh_request)
+
       assert revoke(server, %{"token" => refresh, "client_id" => client_id}) == 200
       assert {:error, :unknown_token} = Verifier.verify(access, server)
+      assert {:error, :unknown_token} = Verifier.verify(rotated_access, server)
 
       assert {400, %{"error" => "invalid_grant"}, _conn} =
-               token(server, %{
-                 "grant_type" => "refresh_token",
-                 "refresh_token" => refresh,
-                 "client_id" => client_id
-               })
+               token(server, %{refresh_request | "refresh_token" => rotated_refresh})
+    end
+
+    test "revoking an expired refresh token leaves its replacement usable before and after cleanup" do
+      {clock, clock_fun} = fake_clock()
+      server = start_server(clock: clock_fun, refresh_token_ttl: 10)
+      client_id = public_client(server)
+      %{"refresh_token" => refresh} = tokens(server, client_id)
+
+      refresh_request = %{
+        "grant_type" => "refresh_token",
+        "refresh_token" => refresh,
+        "client_id" => client_id
+      }
+
+      advance(clock, 5)
+
+      assert {200, %{"access_token" => access, "refresh_token" => rotated_refresh}, _conn} =
+               token(server, refresh_request)
+
+      advance(clock, 5)
+      key = Secret.hash(refresh)
+      assert {:ok, %{expires_at: expires_at}} = Store.get_grant(server.store, key)
+      assert expires_at == AuthorizationServer.now(server)
+
+      revoke_request = %{"token" => refresh, "client_id" => client_id}
+      assert revoke(server, revoke_request) == 200
+      assert {:ok, _claims} = Verifier.verify(access, server)
+
+      assert :ok = Store.delete_grant(server.store, key)
+      assert revoke(server, revoke_request) == 200
+      assert {:ok, _claims} = Verifier.verify(access, server)
+
+      assert {200, %{"access_token" => _access}, _conn} =
+               token(server, %{refresh_request | "refresh_token" => rotated_refresh})
     end
 
     test "revoking an access token revokes only it", %{server: server, client_id: client_id} do
