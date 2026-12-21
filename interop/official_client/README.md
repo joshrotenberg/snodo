@@ -45,7 +45,13 @@ their output as `official-client-acceptance`, including on check failures.
   `ClientCredentialsProvider`, `tools/list` filtered by `ScopePolicy` and its
   `-32003` refusal of a tool that needs `mcp:write`, a refused token
   (401 `invalid_token`, `UnauthorizedError`), and a token without the endpoint
-  scope (403 `insufficient_scope`, `InsufficientScopeError`).
+  scope (403 `insufficient_scope`, `InsufficientScopeError`). A third lane
+  uses the embedded `Snodo.OAuth.AuthorizationServer` on Bandit. It repeats
+  discovery, registration, and the authorization code flow with the
+  store-backed verifier, then checks the approved identity and scope policy
+  on a real MCP tool call. A second registration reaches the configured
+  capacity, and the SDK reports HTTP 503 with `temporarily_unavailable`.
+  [TypeScript SDK 2.5.0 OAuth flow](https://github.com/modelcontextprotocol/typescript-sdk/blob/v2.5.0/docs/clients/oauth.md#finish-the-flow-from-the-callback).
 
 Successful checks print JSON summaries. An assertion or process error fails the
 command; the workflow does not suppress failures. MRTR fixtures bind HTTP to
@@ -62,9 +68,11 @@ npm run check:mrtr -- --stdio
 npm run check:mrtr -- --http
 npm run check:oauth -- --native
 npm run check:oauth -- --plug
+npm run check:oauth -- --embedded
 ```
 
-`SNODO_ELIXIR` selects the Elixir executable. `SNODO_EBIN` overrides the default
+`SNODO_ELIXIR` selects the Elixir executable. A wrapper script should `exec`
+Elixir so the fixture timeout can stop it. `SNODO_EBIN` overrides the default
 `_build/dev/lib/snodo/ebin` directory. The OAuth fixture loads every
 application under `integrations/oauth/_build/dev/lib`, or under
 `$MIX_BUILD_PATH/lib` when `MIX_BUILD_PATH` is set; `SNODO_OAUTH_BUILD` overrides

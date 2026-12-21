@@ -89,10 +89,7 @@ defmodule Snodo.OAuth.ResourceServer.Native do
         {:response,
          %Response{
            status: status,
-           headers: [
-             {"www-authenticate", challenge},
-             {"content-type", "application/json; charset=utf-8"}
-           ],
+           headers: Bearer.refusal_headers(challenge),
            body: body
          }}
     end

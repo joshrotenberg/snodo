@@ -13,7 +13,8 @@ defmodule Snodo.OAuth.MixProject do
       version: @version,
       elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
-      description: "MCP OAuth 2.1 resource server plugs and client authorization flows for snodo",
+      description:
+        "OAuth 2.1 authorization server, resource server plugs, and client flows for MCP",
       source_url: @source_url,
       package: [
         licenses: ["MIT"],
@@ -56,6 +57,7 @@ defmodule Snodo.OAuth.MixProject do
       snodo_dep(:snodo, "../.."),
       {:plug, "~> 1.20"},
       {:jose, "~> 1.11"},
+      {:mint, "~> 1.12.1"},
       # The integration tests drive Snodo.Transport.Plug on a real Bandit
       # listener. Neither is needed at runtime.
       {:snodo_plug, path: "../plug", only: [:dev, :test]},
@@ -76,10 +78,32 @@ defmodule Snodo.OAuth.MixProject do
         "test --warnings-as-errors --raise",
         "example.oauth"
       ],
-      "example.oauth": ["run ../../examples/33_oauth_resource_server.exs --check"],
+      "example.oauth": [&run_oauth_examples/1],
+      "example.oauth.resource_server": ["run ../../examples/33_oauth_resource_server.exs --check"],
+      "example.oauth.authorization_server": [
+        "run ../../examples/37_oauth_authorization_server.exs --check"
+      ],
       "quality.types": ["dialyzer --force-check --format short --list-unused-filters"]
     ]
   end
+
+  defp run_oauth_examples([]) do
+    mix = System.find_executable("mix") || Mix.raise("mix executable was not found")
+    env = [{"MIX_ENV", Atom.to_string(Mix.env())}]
+
+    for task <- ["example.oauth.resource_server", "example.oauth.authorization_server"] do
+      case System.cmd(mix, [task],
+             env: env,
+             into: IO.stream(:stdio, :line),
+             stderr_to_stdout: true
+           ) do
+        {_output, 0} -> :ok
+        {_output, status} -> Mix.raise("#{task} failed with status #{status}")
+      end
+    end
+  end
+
+  defp run_oauth_examples(_args), do: Mix.raise("usage: mix example.oauth")
 
   defp elixirc_paths(:test), do: ["lib", "test/support"]
   defp elixirc_paths(_env), do: ["lib"]

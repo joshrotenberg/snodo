@@ -13,6 +13,8 @@ defmodule Snodo.OAuth.ResourceServer.Verifier do
   payload or an RFC 7662 introspection response does. An error reason is
   reported to the client only by its name (an atom, or the first element of a
   tuple), so it can be specific without leaking detail.
+  Return `{:error, :unavailable}` for a temporary verification failure.
+  The resource server responds with HTTP 503 in that case.
 
   `Snodo.OAuth.ResourceServer.Verifier.JWT` verifies signed JWT access
   tokens. Token introspection is not implemented in this package.

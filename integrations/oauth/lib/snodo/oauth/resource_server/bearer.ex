@@ -26,9 +26,9 @@ defmodule Snodo.OAuth.ResourceServer.Bearer do
   or a `scp` list. The raw token is not included in the assign; a handler
   must never forward it to another service.
 
-  A request that fails is halted with a JSON body and a `WWW-Authenticate`
-  challenge naming the metadata document, as the MCP authorization
-  specification and RFC 9728 require:
+  A request that fails is halted with a JSON body. Bearer challenges name
+  the metadata document, as the MCP authorization specification and RFC
+  9728 require:
 
   | Status | Header | When |
   |---|---|---|
@@ -36,6 +36,7 @@ defmodule Snodo.OAuth.ResourceServer.Bearer do
   | 401 | `Bearer error="invalid_token", ...` | The verifier refused the token, it has expired or is not yet valid, or its audience is not this resource |
   | 403 | `Bearer error="insufficient_scope", scope="...", ...` | A required scope is missing |
   | 400 | `Bearer error="invalid_request", ...` | A malformed token or more than one `Authorization` header |
+  | 503 | Omitted | The verifier reported `:unavailable` |
 
   When `:required_scopes` is set, the `scope` parameter is on every
   challenge, so a client knows what to request before it authorizes. The
@@ -79,6 +80,7 @@ defmodule Snodo.OAuth.ResourceServer.Bearer do
   | `:wrong_audience` | The `aud` claim is missing or does not name this resource |
   | `:expired` | `exp` has passed, or the verifier reported an expired signature |
   | `:insufficient_scope` | The token is valid but lacks a required scope |
+  | `:unavailable` | The verifier is temporarily unable to complete the check |
 
   Events never carry the token, its claims, or the verifier's error reason.
   Pass `Snodo.Instrumentation.Telemetry` from `snodo_telemetry` to receive
@@ -123,8 +125,8 @@ defmodule Snodo.OAuth.ResourceServer.Bearer do
 
       {:error, status, challenge, body} ->
         conn
-        |> Conn.put_resp_header("www-authenticate", challenge)
-        |> Conn.put_resp_content_type("application/json")
+        |> Conn.delete_resp_header("www-authenticate")
+        |> Conn.merge_resp_headers(refusal_headers(challenge))
         |> Conn.send_resp(status, body)
         |> Conn.halt()
     end
@@ -132,7 +134,7 @@ defmodule Snodo.OAuth.ResourceServer.Bearer do
 
   @doc false
   @spec authorize([{String.t(), String.t()}], map()) ::
-          {:ok, map()} | {:error, pos_integer(), String.t(), binary()}
+          {:ok, map()} | {:error, pos_integer(), String.t() | nil, binary()}
   def authorize(headers, opts) when is_list(headers) do
     Instrumentation.span(
       opts.instrumentation,
@@ -143,6 +145,13 @@ defmodule Snodo.OAuth.ResourceServer.Bearer do
     )
     |> elem(1)
   end
+
+  @doc false
+  @spec refusal_headers(String.t() | nil) :: [{String.t(), String.t()}]
+  def refusal_headers(nil), do: [{"content-type", "application/json; charset=utf-8"}]
+
+  def refusal_headers(challenge),
+    do: [{"www-authenticate", challenge} | refusal_headers(nil)]
 
   defp decide(headers, opts) do
     case token(headers) do
@@ -189,6 +198,10 @@ defmodule Snodo.OAuth.ResourceServer.Bearer do
     case module.verify(token, options) do
       {:ok, claims} when is_map(claims) ->
         admit(claims, opts)
+
+      {:error, :unavailable} ->
+        body = JSON.encode!(%{"error" => "temporarily_unavailable"})
+        {:unavailable, {:error, 503, nil, body}}
 
       {:error, reason} ->
         refuse(

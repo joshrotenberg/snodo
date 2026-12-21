@@ -43,7 +43,8 @@ defmodule Mix.Tasks.Examples do
     {"plug", "example.plug", "21_plug_bandit: ok"},
     {"schema_jsv", "example.jsv", "22_full_schema_validation: ok"},
     {"proxy", "example.proxy", "32_proxy: ok"},
-    {"oauth", "example.oauth", "33_oauth_resource_server: ok"}
+    {"oauth", "example.oauth.resource_server", "33_oauth_resource_server: ok"},
+    {"oauth", "example.oauth.authorization_server", "37_oauth_authorization_server: ok"}
   ]
   @total_examples length(@examples) + length(@tasks_examples) + 1 + length(@integration_examples)
 
