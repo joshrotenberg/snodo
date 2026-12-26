@@ -116,6 +116,7 @@ defmodule SnodoTest.PlugFixtures do
           )
         end),
       protocols: Keyword.get(opts, :protocols, [Snodo.Protocol.V2026_07_28]),
+      extensions: Keyword.get(opts, :extensions, []),
       server_info: %{"name" => "plug-acceptance", "version" => "0.1.0"},
       capabilities: Keyword.get(opts, :capabilities, %{"tools" => %{"listChanged" => true}}),
       subscription_source: Snodo.Subscription.Hub.source(hub),

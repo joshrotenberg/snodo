@@ -21,7 +21,7 @@ defmodule Snodo.Extensions.Events.MixProject do
           "credo --strict",
           "test --warnings-as-errors --raise"
         ],
-        "quality.types": ["dialyzer --format short --list-unused-filters"]
+        "quality.types": ["dialyzer --force-check --format short --list-unused-filters"]
       ]
     ]
   end

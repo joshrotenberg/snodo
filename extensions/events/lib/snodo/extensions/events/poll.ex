@@ -5,6 +5,7 @@ defmodule Snodo.Extensions.Events.Poll do
   alias Snodo.Extensions.Events.Catalog
   alias Snodo.Extensions.Events.Wire
   alias Snodo.Result
+  alias Snodo.Transport.StreamableHTTP
 
   @default_next_poll_ms 30_000
 
@@ -42,6 +43,12 @@ defmodule Snodo.Extensions.Events.Poll do
     }
 
     with {:ok, event} <- Catalog.fetch(catalog, name, context),
+         :ok <-
+           StreamableHTTP.validate_parameter_headers(
+             context.transport,
+             arguments,
+             event.parameter_mirrors
+           ),
          :ok <- validate_arguments(validator, arguments, event.descriptor["inputSchema"]),
          :ok <- authorize(event, arguments, context),
          {:ok, batch} <- event.poll.(request, context) do

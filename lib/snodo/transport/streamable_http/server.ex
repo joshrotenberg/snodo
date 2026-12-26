@@ -560,7 +560,7 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
   defp execute_prepared(socket, request, prepared, auth, opts) do
     prepared = with_auth(prepared, auth, opts.request_gate)
     sink = Progress.sink(self())
-    prepared = put_in(prepared.transport.metadata[:progress_sink], sink)
+    prepared = install_progress(prepared, sink)
     prepared = put_in(prepared.transport.metadata[:subscription_owner], self())
     opts = Map.merge(opts, %{progress: Progress.state(sink), progress_started?: false})
 
@@ -654,6 +654,11 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
 
   defp with_auth(prepared, _auth, nil), do: prepared
   defp with_auth(prepared, auth, _gate), do: put_in(prepared.transport.metadata[:auth], auth)
+
+  defp install_progress(%{policy: %{stream_mode: :json}} = prepared, _sink), do: prepared
+
+  defp install_progress(prepared, sink),
+    do: put_in(prepared.transport.metadata[:progress_sink], sink)
 
   defp await_execution(socket, executor, execution_ref, key, prepared, opts) do
     case :inet.setopts(socket, active: :once) do
