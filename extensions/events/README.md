@@ -1,7 +1,7 @@
 # Snodo Events
 
-This development package serves SEP-3415 event discovery and polling on
-MCP 2026-07-28. Use it as a Mix path dependency. The application supplies
+This development package serves SEP-3415 event discovery, polling, and push
+on MCP 2026-07-28. Use it as a Mix path dependency. The application supplies
 event data, cursors and access decisions.
 
 ```elixir
@@ -15,7 +15,10 @@ descriptor = %{
 extensions = [
   Snodo.Extensions.Events.extension(
     events: [
-      {descriptor, authorize: &MyApp.Events.authorize/2, poll: &MyApp.Events.poll/2}
+      {descriptor,
+       authorize: &MyApp.Events.authorize/2,
+       poll: &MyApp.Events.poll/2,
+       push: {MyApp.Events.PushSource, store: MyApp.Events}}
     ]
   )
 ]
@@ -23,15 +26,16 @@ extensions = [
 
 Pass `extensions` to the server DSL or `Snodo.Server.Runtime.new/1`.
 Descriptors use their name as the description when omitted. Use remote
-function captures for callbacks configured through the server DSL.
+function captures for callbacks configured through the server DSL. Each
+descriptor needs a poll callback, a push source, or both.
 
 ## Callbacks
 
 - `authorize.(arguments, context)` returns `:ok` or `:forbidden`. It runs
-  for every poll before the source reads, including polls from clients that
-  omit the Events capability.
+  before the source reads or opens a stream, including for clients that omit
+  the Events capability.
 - `visible?.(context)` is optional and defaults to true. Return false to
-  hide the descriptor from the catalog and answer polls for it as unknown.
+  hide the descriptor from the catalog and answer delivery requests as unknown.
 - `poll.(request, context)` returns `{:ok, batch}` or
   `{:error, %Snodo.Error{}}`. The request has string keys `"name"`,
   `"arguments"`, `"cursor"`, `"maxAgeMs"`, and `"maxEvents"`. For a null
@@ -50,6 +54,39 @@ function captures for callbacks configured through the server DSL.
   `"data"`. The extension sets the name from the descriptor. The batch
   may include `"hasMore"`, `"truncated"`, and `"nextPollMs"`.
 
+## Push sources
+
+A push source implements `Snodo.Extensions.Events.PushSource`. Its
+`open(request, context, options)` receives the event name, arguments,
+cursor, replay age limit, and granted heartbeat interval as string-keyed
+request fields. Open returns `{:ok, %{"cursor" => cursor}, handle}` or an
+error. Set `"truncated" => true` when replay starts after the requested
+position, including when applying `"maxAgeMs"` moves the start forward.
+A null request cursor starts at the source's current position. A source
+without history returns a null cursor for the lifetime of the stream.
+
+`next(handle, options)` may block for another event. Return one of:
+
+| Item | Result |
+| --- | --- |
+| `{:event, occurrence}` | An event notification. Include the position after this event in `"cursor"`. |
+| `{:position, cursor}` | A heartbeat with a new safe-to-persist position when no event matched. |
+| `{:gap, cursor}` | A new active notification with a reset cursor and `"truncated" => true`. |
+| `{:error, error}` | A recoverable error notification carrying a `Snodo.Error`. The next pull continues the stream. |
+| `{:terminated, error}` | A termination notification carrying a `Snodo.Error`, followed by stream completion. |
+| `:closed` | Graceful stream completion. |
+
+Push occurrences use the same payload fields and schema as poll occurrences.
+A push request has one event source, so every notification carries its
+request ID as the subscription ID. The server sends a heartbeat with the
+last position when the source has not produced another message within the
+granted interval. The default is 30,000 ms. Requested intervals are clamped
+to 1,000–30,000 ms.
+
+`close(handle, reason, options)` releases the source once. Streamable HTTP
+clients cancel by closing their request stream. Stdio clients send
+`notifications/cancelled` with the stream's request ID.
+
 ## Limits and errors
 
 The catalog page size defaults to 100. A listing cursor expires when the
@@ -62,16 +99,20 @@ payload or cursor, or stalled cursor when there are available events returns
 The default `Snodo.Schema.Validator.Basic` validates the supported JSON
 Schema subset. Set `:validator` for application-specific schema validation.
 An unknown or hidden event returns `-32023`. Authorization refusal returns
-`-32024`. Invalid request arguments return `-32602`.
+`-32024`. Invalid request arguments return `-32602`. An unconfigured delivery mode
+returns `-32026`. The HTTP listener and Plug adapter default to 256 simultaneous subscriptions.
+Stdio defaults to 32. At the configured limit, push requests
+return `-32025` before opening the source. Each transport also bounds pending
+source opens to its subscription limit plus one. After cancellation the
+extension gives a pending open up to 30 seconds to return a handle for cleanup.
 
-Streamable HTTP requires a matching `Mcp-Name` on polls and returns
-HTTP 400 with `-32020` when it is missing or mismatched. For a visible event,
+Streamable HTTP requires a matching `Mcp-Name` on poll and push requests
+and returns HTTP 400 with `-32020` when it is missing or mismatched. For a visible event,
 an `x-mcp-header` annotation in its `inputSchema` requires a matching
 `Mcp-Param-*` header for the corresponding argument. Clients omit the header
 for absent or null values and may omit it for integers outside JavaScript's
 safe range. The event's schema still applies to the argument. A malformed
 header or a missing or mismatched required mirror returns HTTP 400 with
-`-32020`. Polls use a JSON
-response so the transport can send that status after the visibility check.
+`-32020`. Polls use JSON and push streams use SSE.
 Stdio and direct requests use the arguments in the request body.
 Polling uses a replay source with string cursors.

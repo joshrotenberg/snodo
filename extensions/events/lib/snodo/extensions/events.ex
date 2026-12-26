@@ -1,6 +1,6 @@
 defmodule Snodo.Extensions.Events do
   @moduledoc """
-  Poll delivery for the MCP Events extension on protocol 2026-07-28.
+  Poll and push delivery for MCP Events on protocol 2026-07-28.
 
   Install the entry returned by `extension/1` on a runtime. The catalog
   advertises event types, and the application owns their data, authorization
@@ -14,6 +14,7 @@ defmodule Snodo.Extensions.Events do
   alias Snodo.Extension.Method
   alias Snodo.Extensions.Events.Catalog
   alias Snodo.Extensions.Events.Poll
+  alias Snodo.Extensions.Events.Push
   alias Snodo.JSONValue
   alias Snodo.Pagination
 
@@ -24,8 +25,9 @@ defmodule Snodo.Extensions.Events do
   Builds an entry for `Snodo.Server.Runtime`.
 
   Each entry in `:events` is a descriptor paired with callbacks. A poll
-  callback receives the validated request and `Snodo.Context`. The required
-  authorization callback decides access for the requested arguments before
+  callback receives the validated request and `Snodo.Context`. A push source
+  is a `{module, options}` pair implementing `Snodo.Extensions.Events.PushSource`.
+  The required authorization callback decides access for the requested arguments before
   the source runs. An optional visibility callback filters the catalog.
 
   `:page_size` and `:max_events` default to 100. `:validator` defaults to
@@ -79,6 +81,12 @@ defmodule Snodo.Extensions.Events do
         name: "events/poll",
         operation: :poll,
         client_capability: :optional
+      ),
+      Method.new!(
+        protocol_version: @version,
+        name: "events/stream",
+        operation: :push,
+        client_capability: :optional
       )
     ]
   end
@@ -89,6 +97,7 @@ defmodule Snodo.Extensions.Events do
   @impl true
   def validate_operation(:list, _params, _context), do: :ok
   def validate_operation(:poll, params, _context), do: Poll.validate_request(params)
+  def validate_operation(:push, params, _context), do: Push.validate_request(params)
 
   @impl true
   def dispatch(:list, params, context) do
@@ -99,6 +108,11 @@ defmodule Snodo.Extensions.Events do
   def dispatch(:poll, params, context) do
     %{catalog: catalog, max_events: max_events, validator: validator} = options(context)
     Poll.run(catalog, params, context, max_events, validator)
+  end
+
+  def dispatch(:push, params, context) do
+    %{catalog: catalog, validator: validator} = options(context)
+    Push.run(catalog, params, context, validator)
   end
 
   @impl true
@@ -116,10 +130,12 @@ defmodule Snodo.Extensions.Events do
   end
 
   @impl true
-  def transport_policy(%Snodo.Envelope{method: "events/poll"}, policy) do
+  def transport_policy(%Snodo.Envelope{method: method}, policy)
+      when method in ["events/poll", "events/stream"] do
     %{
       policy
-      | stream_mode: :json,
+      | stream_mode: if(method == "events/stream", do: :sse, else: :json),
+        stream_keepalive?: method != "events/stream",
         required_headers: Enum.uniq(["mcp-name" | policy.required_headers]),
         mirrored_headers:
           Map.put(policy.mirrored_headers, "mcp-name", %{

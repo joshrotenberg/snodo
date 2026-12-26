@@ -47,8 +47,8 @@ defmodule Snodo.Transport.Plug.Stream do
     do: conn |> Conn.merge_resp_headers(response.headers) |> Conn.send_chunked(response.status)
 
   @impl true
-  def init({subscription, owner, lease, {executor, pool, limit}}) do
-    case acquire_slot(executor, pool, limit) do
+  def init({subscription, owner, lease, slot}) do
+    case acquire_slot(slot, subscription) do
       {:ok, executor_pid} ->
         executor_monitor = Process.monitor(executor_pid)
         lease_monitor = Process.monitor(lease)
@@ -209,7 +209,11 @@ defmodule Snodo.Transport.Plug.Stream do
   defp chunk(conn, message),
     do: Conn.chunk(conn, ["event: message\r\ndata: ", JSON.encode!(message), "\r\n\r\n"])
 
-  defp acquire_slot(executor, pool, limit) do
+  defp acquire_slot(_slot, %Subscription{slot_reservation: {executor, _reference}})
+       when is_pid(executor),
+       do: {:ok, executor}
+
+  defp acquire_slot({executor, pool, limit}, _subscription) do
     Executor.acquire_slot_with_executor(executor, pool, limit)
   catch
     :exit, _reason -> {:error, :unavailable}

@@ -333,7 +333,15 @@ defmodule Snodo.Transport.Plug do
     lease = Lease.start(owner)
     sink = Progress.sink(owner)
     prepared = install_progress(prepared, sink)
-    prepared = put_in(prepared.transport.metadata[:subscription_owner], lease)
+
+    prepared =
+      update_in(prepared.transport.metadata, fn metadata ->
+        Map.merge(metadata, %{
+          subscription_owner: lease,
+          subscription_slot: subscription_slot(opts)
+        })
+      end)
+
     key = request_key(conn, opts, prepared, prepared.raw["id"])
     tracked = tracked_request(prepared)
 
@@ -394,10 +402,10 @@ defmodule Snodo.Transport.Plug do
 
   # Runs in the executor task. The stream process holds the slot, so the
   # executor returns it when the stream ends for any reason.
-  defp open_stream(response, owner, lease, prepared, opts) do
-    slot = {opts.executor, __MODULE__, opts.max_subscriptions}
+  defp subscription_slot(opts), do: {opts.executor, __MODULE__, opts.max_subscriptions}
 
-    case Stream.open(response, owner, lease, slot) do
+  defp open_stream(response, owner, lease, prepared, opts) do
+    case Stream.open(response, owner, lease, subscription_slot(opts)) do
       {:stream, _response, _stream} = stream ->
         stream
 
@@ -539,6 +547,9 @@ defmodule Snodo.Transport.Plug do
     |> Conn.send_chunked(200)
   end
 
+  defp wait_time(_state, _opts, %{policy: %{stream_mode: :sse, stream_keepalive?: false}}),
+    do: :infinity
+
   defp wait_time(%{conn: %{state: :chunked}}, opts, _prepared), do: keepalive_interval(opts)
   defp wait_time(_state, _opts, %{policy: %{stream_mode: :json}}), do: :infinity
   defp wait_time(_state, opts, _prepared), do: opts.disconnect_probe_ms
@@ -618,7 +629,13 @@ defmodule Snodo.Transport.Plug do
   end
 
   defp send_response(conn, {:stream, response, stream}, opts) do
-    Stream.serve(conn, response, stream, opts.subscription_keepalive_ms) |> Conn.halt()
+    keepalive_ms =
+      case response.keepalive_ms do
+        :infinity -> :infinity
+        _default -> opts.subscription_keepalive_ms
+      end
+
+    Stream.serve(conn, response, stream, keepalive_ms) |> Conn.halt()
   end
 
   defp sse(json), do: ["event: message\r\ndata: ", json, "\r\n\r\n"]

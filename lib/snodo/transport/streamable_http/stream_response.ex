@@ -4,6 +4,7 @@ defmodule Snodo.Transport.StreamableHTTP.StreamResponse do
 
   Embedding HTTP stacks write the headers and acknowledgement, then use the
   contained `Snodo.Subscription` lifecycle API to pull and shape events.
+  A `keepalive_ms` of `:infinity` leaves heartbeat messages to the source.
   """
 
   alias Snodo.Subscription
@@ -12,7 +13,7 @@ defmodule Snodo.Transport.StreamableHTTP.StreamResponse do
   @type t :: %__MODULE__{
           status: pos_integer(),
           headers: headers(),
-          keepalive_ms: pos_integer(),
+          keepalive_ms: pos_integer() | :infinity,
           subscription: Subscription.t()
         }
 

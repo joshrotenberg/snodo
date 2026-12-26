@@ -4,7 +4,9 @@ defmodule Snodo.Transport.Policy do
 
   `stream_mode: :json` sends the final HTTP status with the JSON response.
   `:sse` permits a subscription stream. The default `:none` allows
-  request-bound progress on an ordinary response.
+  request-bound progress on an ordinary response. An SSE route that produces
+  its own heartbeat messages can set `stream_keepalive?: false` to defer
+  opening the response until admission completes and suppress SSE comments.
   """
 
   @type t :: %__MODULE__{
@@ -13,6 +15,7 @@ defmodule Snodo.Transport.Policy do
           allow_session_id?: boolean(),
           allow_batching?: boolean(),
           stream_mode: :none | :sse | :json,
+          stream_keepalive?: boolean(),
           request_content_types: [String.t()],
           required_accept_types: [String.t()],
           required_headers: [String.t()],
@@ -31,6 +34,7 @@ defmodule Snodo.Transport.Policy do
             allow_session_id?: true,
             allow_batching?: false,
             stream_mode: :none,
+            stream_keepalive?: true,
             request_content_types: ["application/json"],
             required_accept_types: ["application/json", "text/event-stream"],
             required_headers: [],

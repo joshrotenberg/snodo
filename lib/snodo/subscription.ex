@@ -17,6 +17,7 @@ defmodule Snodo.Subscription do
   alias Snodo.Error
   alias Snodo.Extension.Registry, as: ExtensionRegistry
   alias Snodo.JSONValue
+  alias Snodo.Server.Executor
   alias Snodo.Subscription.Event
   alias Snodo.Subscription.Filter
   alias Snodo.Subscription.Source
@@ -34,6 +35,7 @@ defmodule Snodo.Subscription do
           handle: term(),
           guard: pid(),
           framing: {module(), map()} | nil,
+          slot_reservation: {pid(), reference()} | nil,
           accepted_filter: map(),
           extension_registry: ExtensionRegistry.t(),
           extension_filters: %{optional(String.t()) => map()}
@@ -58,6 +60,7 @@ defmodule Snodo.Subscription do
     :handle,
     :guard,
     :framing,
+    :slot_reservation,
     :accepted_filter,
     :extension_registry,
     :extension_filters
@@ -314,7 +317,10 @@ defmodule Snodo.Subscription do
 
   @doc "Closes the application-owned source handle once with an explicit reason."
   @spec close(t(), Source.close_reason()) :: :ok
-  def close(%__MODULE__{guard: guard}, reason), do: close_guard(guard, reason)
+  def close(%__MODULE__{guard: guard, slot_reservation: reservation}, reason) do
+    :ok = close_guard(guard, reason)
+    Executor.release_reservation(reservation)
+  end
 
   defp close_guard(guard, reason) do
     monitor = Process.monitor(guard)

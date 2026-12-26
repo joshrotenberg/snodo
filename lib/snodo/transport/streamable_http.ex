@@ -262,7 +262,11 @@ defmodule Snodo.Transport.StreamableHTTP do
         |> keep_session(prepared, response)
 
       {_phase, {:stream, subscription}} when prepared.policy.stream_mode == :sse ->
-        %StreamResponse{subscription: subscription}
+        response = %StreamResponse{subscription: subscription}
+
+        if prepared.policy.stream_keepalive?,
+          do: response,
+          else: %{response | keepalive_ms: :infinity}
 
       {_phase, {:stream, subscription}} ->
         :ok = Snodo.Subscription.close(subscription, {:error, :stream_not_allowed})

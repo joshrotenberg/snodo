@@ -366,8 +366,8 @@ Examples 07, 08, 09, 17, and 26 run from `extensions/tasks`; example 10 from
 
 ## Events
 
-The `snodo_events` development package serves Events discovery and poll
-delivery (SEP-3415) for 2026-07-28. Use it as a Mix path dependency and
+The `snodo_events` development package serves Events discovery, polling, and
+push delivery (SEP-3415) for 2026-07-28. Use it as a Mix path dependency and
 configure the application's event source and authorization callbacks.
 The [package README](https://github.com/joshrotenberg/snodo/blob/main/extensions/events/README.md)
 describes the callback contract and limits.

@@ -575,7 +575,15 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
     sink = Progress.sink(self())
     prepared = install_progress(prepared, sink)
     subscription_owner = if prepared.policy.stream_mode == :sse, do: RequestOwner.start(self())
-    prepared = put_in(prepared.transport.metadata[:subscription_owner], subscription_owner)
+
+    prepared =
+      update_in(prepared.transport.metadata, fn metadata ->
+        Map.merge(metadata, %{
+          subscription_owner: subscription_owner,
+          subscription_slot: subscription_slot(opts)
+        })
+      end)
+
     opts = Map.merge(opts, %{progress: Progress.state(sink), progress_started?: false})
 
     work = fn cancellation ->
@@ -671,6 +679,12 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
   defp with_auth(prepared, auth, _gate), do: put_in(prepared.transport.metadata[:auth], auth)
 
   defp install_progress(%{policy: %{stream_mode: :json}} = prepared, _sink), do: prepared
+
+  defp install_progress(
+         %{policy: %{stream_mode: :sse, stream_keepalive?: false}} = prepared,
+         _sink
+       ),
+       do: prepared
 
   defp install_progress(prepared, sink),
     do: put_in(prepared.transport.metadata[:progress_sink], sink)
@@ -800,9 +814,12 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
   defp execution_response({:completed, %Response{} = response}, _prepared, _opts), do: response
 
   defp execution_response({:completed, %StreamResponse{} = response}, prepared, opts) do
-    case acquire_subscription_slot(opts) do
+    case acquire_subscription_slot(opts, response.subscription) do
       :ok ->
-        %{response | keepalive_ms: opts.subscription_keepalive_ms}
+        case response.keepalive_ms do
+          :infinity -> response
+          _default -> %{response | keepalive_ms: opts.subscription_keepalive_ms}
+        end
 
       {:error, :exhausted} ->
         :ok = Subscription.close(response.subscription, {:error, :overloaded})
@@ -1505,9 +1522,16 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
   # The connection process holds the slot, so the executor returns it when the
   # connection ends, whether the stream completed, the client left, or the
   # process crashed.
-  defp acquire_subscription_slot(opts) do
-    pool = {__MODULE__, opts.server_ref}
-    Executor.acquire_slot(opts.executor, pool, opts.max_subscriptions)
+  defp subscription_slot(opts),
+    do: {opts.executor, {__MODULE__, opts.server_ref}, opts.max_subscriptions}
+
+  defp acquire_subscription_slot(_opts, %Subscription{slot_reservation: {executor, _reference}})
+       when is_pid(executor),
+       do: :ok
+
+  defp acquire_subscription_slot(opts, _subscription) do
+    {executor, pool, limit} = subscription_slot(opts)
+    Executor.acquire_slot(executor, pool, limit)
   catch
     :exit, reason -> {:error, {:executor_unavailable, reason}}
   end
