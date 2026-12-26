@@ -1,6 +1,6 @@
 # Extensions
 
-An extension adds negotiated behavior without changing the core protocol
+An extension adds capabilities without changing the core protocol
 profile. It implements `Snodo.Extension`, declares exact-versioned
 `Snodo.Extension.Method` values, and is installed on the server:
 
@@ -13,10 +13,13 @@ use Snodo.Server,
 
 Runtime construction rejects duplicate extension IDs, methods that collide with
 any core method (including unsupported and MRTR-only ones), and collisions
-between extensions. An installed route runs only when both peers advertise the
-extension and its callback accepts the negotiation. An advertised, compatible
-extension may also wrap core dispatch and contribute HTTP policy through generic
-hooks.
+between extensions. By default, an installed route runs when both peers
+advertise the extension and its callback accepts the negotiation. A method
+declared with `client_capability: :optional` also accepts a request that omits
+the client declaration when the server advertises the extension. When a
+client declares the extension, the server applies `negotiate/2` as usual.
+An advertised, compatible extension may also wrap core dispatch and
+contribute HTTP policy through generic hooks.
 
 When the server starts without `capabilities:`, it advertises installed
 modules under `capabilities["extensions"]` and activates compatible hooks,
@@ -277,11 +280,10 @@ resources, so register the skill files as shown above.
 A server that passes explicit `capabilities:` can call `capabilities/1`,
 which adds `"resources"` and the extension's declaration to the map.
 
-As with every extension module, the three methods are answered only when the
-client declares `io.modelcontextprotocol/skills` in its capabilities; a client
-that does not gets -32021 with the extension in `requiredCapabilities`. The
-skill files remain ordinary resources that any client can read. The
-extension routes are 2026-07-28 only.
+The three Skills methods require `io.modelcontextprotocol/skills` in the
+client's capabilities. An omitted declaration returns -32021 with the
+extension in `requiredCapabilities`. Any client can read the skill files as
+ordinary resources. The extension routes are specific to 2026-07-28.
 
 ### Frontmatter
 

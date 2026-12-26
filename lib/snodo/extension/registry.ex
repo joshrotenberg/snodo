@@ -5,8 +5,9 @@ defmodule Snodo.Extension.Registry do
   Registration rejects collisions against the complete core catalog for an
   exact protocol revision, including unsupported and MRTR-only method names.
   Installation, advertisement, and peer negotiation are separate. Extension
-  routes require negotiation; advertised compatible middleware can observe an
-  unnegotiated request and enforce policy before core execution.
+  routes require negotiation by default. A method can accept an omitted
+  client declaration when the server advertises the extension. Advertised
+  compatible middleware can enforce policy before core execution.
   """
 
   alias Snodo.Context
@@ -488,7 +489,8 @@ defmodule Snodo.Extension.Registry do
   end
 
   defp resolve_route(registry, route, envelope, context) do
-    if Map.has_key?(context.extensions, route.extension_id) do
+    if Map.has_key?(context.extensions, route.extension_id) or
+         admits_undeclared_client?(route, context) do
       case Inspector.inspect_method(route.method.rule, envelope, :client_to_server) do
         :ok -> {:ok, route}
         {:error, %Error{} = error} -> {:error, error}
@@ -496,6 +498,12 @@ defmodule Snodo.Extension.Registry do
     else
       missing_capability_error(registry, route, envelope.method, context)
     end
+  end
+
+  defp admits_undeclared_client?(%Route{method: method, extension_id: id}, context) do
+    method.client_capability == :optional and
+      advertised?(context.server_capabilities, id) and
+      not advertised?(context.client_capabilities, id)
   end
 
   defp missing_capability_error(registry, route, method, context) do
