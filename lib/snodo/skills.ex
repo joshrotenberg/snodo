@@ -138,10 +138,9 @@ defmodule Snodo.Skills do
 
   ## Negotiation
 
-  Like every `Snodo.Extension`, the three methods are answered only for a
-  request whose client declares `io.modelcontextprotocol/skills` in its
-  capabilities. A client that does not gets -32021 (missing required client
-  capability), with the extension in the error's `requiredCapabilities`. The
+  The three Skills methods require `io.modelcontextprotocol/skills` in the
+  client's capabilities. An omitted declaration returns -32021 with the
+  extension in the error's `requiredCapabilities`. The
   skill files themselves are ordinary resources that any client can read.
   `Snodo.Skills.Client.capabilities/0` returns the declaration for
   `Snodo.Client`.
