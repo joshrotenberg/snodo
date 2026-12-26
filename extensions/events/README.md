@@ -159,8 +159,34 @@ and swept at one-minute intervals. Clients recreate subscriptions by
 refreshing after a store restart. The sender tracks the cursor separately
 with `Watermark`.
 
-The application owns callback verification and HTTP delivery.
-The MCP extension currently advertises poll and push sources.
+`Snodo.Extensions.Events.Webhook.Admission` combines event authorization
+with a server-configured allowlist of approved `{principal, url}` pairs.
+Use it when an operator has confirmed that the exact callback URL accepts
+deliveries for that principal:
+
+```elixir
+alias Snodo.Extensions.Events.Webhook.Admission
+
+admission =
+  Admission.new!(store,
+    get_principal: &MyAuth.authenticated_principal/1,
+    authorize: &MyEvents.authorize_subscription/3,
+    allowlist: [{principal, verified_url}]
+  )
+
+{:ok, action, record} = Admission.subscribe(admission, subscribe_params, context)
+```
+
+The resolver reads a trusted identity from the request context. The
+authorization callback validates the event and arguments. Admission
+requires an exact HTTPS URL match for both creation and refresh,
+including the path and query. Unapproved callbacks return `-32027`.
+Unauthenticated or unauthorized calls return `-32024`.
+`Admission.unsubscribe/3` only removes the authenticated principal's
+matching lease and returns `-32023` when it is absent.
+
+The application owns source lifecycle and HTTP delivery. The MCP
+extension currently advertises poll and push sources.
 
 ## Limits and errors
 
