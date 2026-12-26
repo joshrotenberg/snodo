@@ -93,10 +93,19 @@ clients cancel by closing their request stream. Stdio clients send
 for an Events webhook sender. It accepts an occurrence or one of the
 verification, gap, and termination control envelopes.
 
-For replayable events, supply the delivery watermark as the cursor. The
-sender computes this position from acknowledgements and abandoned attempts
-so the receiver can persist it and resume without skipping pending events.
-The builder preserves the cursor in the supplied payload.
+For replayable events, supply the delivery watermark as the cursor.
+`Snodo.Extensions.Events.Webhook.Watermark` tracks this position for one
+live subscription. Register each delivery in upstream order, then record
+the cursor after the complete batch with `Watermark.advance/2`. Call
+`Watermark.settle/2` when a delivery is acknowledged or permanently
+abandoned. Use `Watermark.cursor/1` for refresh responses and in new
+messages. The builder preserves that cursor in the supplied payload.
+
+The tracker retains up to 256 delivery entries, including completions
+waiting behind an earlier pending event. At capacity `track/1` returns
+`{:error, :delivery_limit}`. Dispatch and settle admitted deliveries
+while registering a large batch so the tracked prefix can free capacity.
+Record the batch cursor after registering its last occurrence.
 [SEP-3415 webhook event delivery](https://modelcontextprotocol.io/seps/3415-events-extension#webhook-event-delivery)
 
 ```elixir
