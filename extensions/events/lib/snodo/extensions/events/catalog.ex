@@ -71,20 +71,20 @@ defmodule Snodo.Extensions.Events.Catalog do
           opts}
        )
        when is_binary(name) and byte_size(name) > 0 and is_list(opts) do
-    poll = Keyword.fetch!(opts, :poll)
+    poll = Keyword.get(opts, :poll)
+    push = Keyword.get(opts, :push)
     authorize = Keyword.fetch!(opts, :authorize)
     visible? = Keyword.get(opts, :visible?)
 
     descriptor =
       descriptor
       |> Map.put_new("description", name)
-      |> Map.put("delivery", ["poll"])
+      |> Map.put("delivery", delivery!(poll, push))
 
     validate_descriptor!(descriptor, input, payload)
     parameter_mirrors = parameter_mirrors!(input)
 
-    unless is_function(poll, 2) and is_function(authorize, 2) and
-             (is_nil(visible?) or is_function(visible?, 1)) do
+    unless is_function(authorize, 2) and (is_nil(visible?) or is_function(visible?, 1)) do
       raise ArgumentError, "Invalid Events callbacks"
     end
 
@@ -92,6 +92,7 @@ defmodule Snodo.Extensions.Events.Catalog do
      %{
        descriptor: descriptor,
        poll: poll,
+       push: push,
        authorize: authorize,
        visible?: visible?,
        parameter_mirrors: parameter_mirrors
@@ -99,6 +100,26 @@ defmodule Snodo.Extensions.Events.Catalog do
   end
 
   defp entry!(_definition), do: raise(ArgumentError, "Invalid Events definition")
+
+  defp delivery!(poll, push) do
+    delivery =
+      for {mode, source} <- [{"poll", poll}, {"push", push}], not is_nil(source), do: mode
+
+    if delivery == [] or (not is_nil(poll) and not is_function(poll, 2)) or not valid_push?(push) do
+      raise ArgumentError, "Invalid Events delivery source"
+    end
+
+    delivery
+  end
+
+  defp valid_push?(nil), do: true
+
+  defp valid_push?({module, _options}) when is_atom(module) do
+    Code.ensure_loaded?(module) and function_exported?(module, :open, 3) and
+      function_exported?(module, :next, 2) and function_exported?(module, :close, 3)
+  end
+
+  defp valid_push?(_invalid), do: false
 
   defp validate_descriptor!(descriptor, input, payload) do
     unless JSONValue.valid_utf8?(descriptor) and object_schema?(input) and object_schema?(payload) and

@@ -577,6 +577,7 @@ defmodule Snodo.Transport.Stdio do
         %{
           progress_sink: sink,
           subscription_owner: subscription_owner,
+          subscription_slot: subscription_slot(state),
           log_level: state.log_level
         },
         state,
@@ -854,29 +855,51 @@ defmodule Snodo.Transport.Stdio do
   end
 
   defp start_subscription(state, entry, subscription) do
-    if map_size(state.subscriptions_by_id) >= state.max_subscriptions do
-      :ok = Subscription.close(subscription, {:error, :overloaded})
+    case acquire_subscription_slot(state, subscription) do
+      {:ok, subscription} ->
+        case Subscription.acknowledgement(subscription) do
+          {:ok, acknowledgement} ->
+            start_acknowledged_subscription(state, subscription, acknowledgement)
 
-      write_rejection(
-        state.writer,
-        state.runtime,
-        entry.message,
-        entry.transport,
-        Error.internal("Server subscription capacity exhausted")
-      )
+          {:error, error} ->
+            :ok = Subscription.close(subscription, {:error, error})
+            write_response(state.writer, Subscription.failure(subscription, error))
+            maybe_stop(state)
+        end
 
-      maybe_stop(state)
-    else
-      case Subscription.acknowledgement(subscription) do
-        {:ok, acknowledgement} ->
-          start_acknowledged_subscription(state, subscription, acknowledgement)
+      {:error, reason} ->
+        :ok = Subscription.close(subscription, {:error, reason})
 
-        {:error, error} ->
-          :ok = Subscription.close(subscription, {:error, error})
-          write_response(state.writer, Subscription.failure(subscription, error))
-          maybe_stop(state)
-      end
+        write_rejection(
+          state.writer,
+          state.runtime,
+          entry.message,
+          entry.transport,
+          Error.internal("Server subscription capacity exhausted")
+        )
+
+        maybe_stop(state)
     end
+  end
+
+  defp subscription_slot(state),
+    do: {state.executor, {__MODULE__, state.connection_ref}, state.max_subscriptions}
+
+  defp acquire_subscription_slot(
+         _state,
+         %Subscription{slot_reservation: {executor, _reference}} = subscription
+       )
+       when is_pid(executor),
+       do: {:ok, subscription}
+
+  defp acquire_subscription_slot(state, subscription) do
+    {executor, pool, limit} = subscription_slot(state)
+
+    with {:ok, reservation} <- Executor.reserve_slot(executor, pool, limit, subscription.guard) do
+      {:ok, %{subscription | slot_reservation: reservation}}
+    end
+  catch
+    :exit, reason -> {:error, {:executor_unavailable, reason}}
   end
 
   defp start_acknowledged_subscription(state, subscription, acknowledgement) do

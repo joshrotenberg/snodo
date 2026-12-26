@@ -121,6 +121,16 @@ defmodule Snodo.Server.Executor do
   @spec acquire_slot_with_executor(server(), term(), pos_integer(), pid()) ::
           {:ok, pid()} | {:error, :exhausted}
   def acquire_slot_with_executor(server, pool, limit, owner \\ self()) do
+    case reserve_slot(server, pool, limit, owner) do
+      {:ok, {executor, _reference}} -> {:ok, executor}
+      {:error, :exhausted} = error -> error
+    end
+  end
+
+  @doc false
+  @spec reserve_slot(server(), term(), pos_integer(), pid()) ::
+          {:ok, {pid(), reference()}} | {:error, :exhausted}
+  def reserve_slot(server, pool, limit, owner) do
     unless is_integer(limit) and limit > 0 do
       raise ArgumentError, "slot limit must be a positive integer"
     end
@@ -130,6 +140,16 @@ defmodule Snodo.Server.Executor do
     end
 
     GenServer.call(server, {:acquire_slot, pool, limit, owner})
+  end
+
+  @doc false
+  @spec release_reservation({pid(), reference()} | nil) :: :ok
+  def release_reservation(nil), do: :ok
+
+  def release_reservation({executor, reference}) do
+    GenServer.call(executor, {:release_slot, reference})
+  catch
+    :exit, _reason -> :ok
   end
 
   @doc "Returns the current bounded-execution counters and limits."
@@ -245,7 +265,16 @@ defmodule Snodo.Server.Executor do
           slot_counts: Map.put(state.slot_counts, pool, taken + 1)
       }
 
-      {:reply, {:ok, self()}, state}
+      {:reply, {:ok, {self(), monitor}}, state}
+    end
+  end
+
+  def handle_call({:release_slot, monitor}, _from, state) do
+    if Map.has_key?(state.slots, monitor) do
+      Process.demonitor(monitor, [:flush])
+      {:reply, :ok, release_slot(state, monitor)}
+    else
+      {:reply, :ok, state}
     end
   end
 
