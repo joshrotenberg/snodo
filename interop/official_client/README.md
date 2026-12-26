@@ -62,7 +62,9 @@ their output as `official-client-acceptance`, including on check failures.
   Unicode `Mcp-Param-Region` headers and send separate requests to verify that
   delayed header and authorization refusals use JSON responses. The fixture
   advances its watermark while idle so Plug can detect a cancelled response
-  on its next write.
+  on its next write. The SDK's standalone receiver verifier also checks
+  signed event and control bodies, retries, secret rotation, and rejection
+  when the signed body bytes change.
 
 Successful checks print JSON summaries. An assertion or process error fails the
 command; the workflow does not suppress failures. MRTR fixtures bind HTTP to
@@ -83,6 +85,7 @@ npm run check:oauth -- --embedded
 npm run check:events -- --stdio
 npm run check:events -- --http
 npm run check:events -- --plug
+npm run check:events -- --webhook
 ```
 
 `SNODO_ELIXIR` selects the Elixir executable. A wrapper script should `exec`

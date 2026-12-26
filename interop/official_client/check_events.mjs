@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { EventEmitter, on, once } from "node:events";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
+import { EventsClientExtension, verifyWebhookRequest } from "@modelcontextprotocol/client/ext/events";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -271,13 +272,65 @@ async function http(name) {
   });
 }
 
-const args = process.argv.slice(2);
-const modes = ["stdio", "http", "plug"];
-assert.ok(args.length === 0 || (args.length === 1 && modes.some((mode) => args[0] === `--${mode}`)),
-  "usage: npm run check:events -- [--stdio|--http|--plug]");
-const selected = args.length === 0 ? modes : [args[0].slice(2)];
-const checks = [];
-for (const mode of selected) {
-  checks.push(await (mode === "stdio" ? stdio() : http(mode)));
+async function webhook() {
+  const { stdout } = await promisify(execFile)(elixir, [fixture, "--webhook"], {
+    cwd: project, env, timeout: 10_000,
+  });
+  const sample = JSON.parse(stdout);
+  const { event, retry, gap, terminated, verification } = sample.attempts;
+  const request = (attempt) => new Request("https://receiver.example.invalid/events", attempt);
+  const known = (secret) => ({
+    forSubscription: (id) => id === sample.subscription_id ? [secret] : undefined,
+    pending: () => [],
+  });
+
+  const delivered = await verifyWebhookRequest(request(event), known(sample.current));
+  assert.equal(delivered.kind, "event");
+  assert.equal(delivered.subscriptionId, sample.subscription_id);
+  assert.equal(delivered.webhookId, event.headers["webhook-id"]);
+  assert.equal(delivered.event.eventId, "webhook-event");
+  assert.deepEqual(delivered.event.data, { region });
+
+  // The same signed attempt verifies with either key during rotation.
+  assert.equal((await verifyWebhookRequest(request(event), known(sample.previous))).kind, "event");
+
+  assert.equal(retry.body, event.body);
+  assert.equal(retry.headers["webhook-id"], event.headers["webhook-id"]);
+  assert.notEqual(retry.headers["webhook-timestamp"], event.headers["webhook-timestamp"]);
+  assert.notEqual(retry.headers["webhook-signature"], event.headers["webhook-signature"]);
+  assert.equal((await verifyWebhookRequest(request(retry), known(sample.current))).kind, "event");
+
+  const verifiedGap = await verifyWebhookRequest(request(gap), known(sample.current));
+  assert.equal(verifiedGap.kind, "gap");
+  assert.equal(verifiedGap.cursor, "new-position");
+
+  const verifiedTermination = await verifyWebhookRequest(request(terminated), known(sample.current));
+  assert.equal(verifiedTermination.kind, "terminated");
+  assert.equal(verifiedTermination.error.code ?? verifiedTermination.error.protocolError?.code, -32024);
+
+  const challenge = await verifyWebhookRequest(request(verification), {
+    forSubscription: () => undefined,
+    pending: () => [sample.current],
+  });
+  assert.equal(challenge.kind, "verification");
+  assert.deepEqual(await challenge.response.json(), { challenge: "fixture-nonce" });
+
+  const modified = { ...event, body: event.body + " " };
+  const refused = await verifyWebhookRequest(request(modified), known(sample.current));
+  assert.equal(refused.kind, "rejected");
+  assert.equal(refused.response.status, 401);
+
+  return { event: delivered.kind, retry: true, rotation: true, gap: true, terminated: true, verification: true };
 }
-process.stdout.write(JSON.stringify({ events: checks }) + "\n");
+
+const args = process.argv.slice(2);
+const modes = ["stdio", "http", "plug", "webhook"];
+assert.ok(args.length === 0 || (args.length === 1 && modes.some((mode) => args[0] === `--${mode}`)),
+  "usage: npm run check:events -- [--stdio|--http|--plug|--webhook]");
+const selected = args.length === 0 ? modes : [args[0].slice(2)];
+const results = { events: [] };
+for (const mode of selected) {
+  if (mode === "webhook") results.webhookMessages = await webhook();
+  else results.events.push(await (mode === "stdio" ? stdio() : http(mode)));
+}
+process.stdout.write(JSON.stringify(results) + "\n");

@@ -32,6 +32,8 @@ end
 defmodule EventsFixture do
   @moduledoc false
 
+  alias Snodo.Extensions.Events.Webhook.Message
+
   @behaviour Snodo.Extensions.Events.PushSource
 
   def extension do
@@ -42,6 +44,57 @@ defmodule EventsFixture do
         {descriptor("health.changed"), [authorize: &authorize/2, poll: &poll/2]}
       ]
     )
+  end
+
+  def webhook_messages do
+    subscription_id = "sub_fixture"
+    current = "whsec_" <> Base.encode64(:binary.copy(<<12>>, 32))
+    previous = "whsec_" <> Base.encode64(:binary.copy(<<19>>, 32))
+    timestamp = System.system_time(:second)
+
+    messages =
+      for {type, body} <- [
+            {"event",
+             occurrence("webhook-event", "Région 1") |> Map.put("name", "counter.changed")},
+            {"verification", %{"type" => "verification", "challenge" => "fixture-nonce"}},
+            {"gap", %{"type" => "gap", "cursor" => "new-position"}},
+            {"terminated",
+             %{
+               "type" => "terminated",
+               "error" => %{"code" => -32_024, "message" => "Access revoked"}
+             }}
+          ],
+          into: %{} do
+        {:ok, message} = Message.new(subscription_id, body)
+        {type, message}
+      end
+
+    attempts =
+      Map.new(messages, fn {type, message} ->
+        {type, sign(message, current, previous, timestamp)}
+      end)
+
+    %{
+      subscription_id: subscription_id,
+      current: current,
+      previous: previous,
+      attempts:
+        Map.put(attempts, "retry", sign(messages["event"], current, previous, timestamp + 1))
+    }
+  end
+
+  defp sign(message, current, previous, timestamp) do
+    {:ok, attempt} =
+      Message.sign(message, current,
+        previous_secret: previous,
+        timestamp: timestamp
+      )
+
+    %{
+      method: Atom.to_string(attempt.method) |> String.upcase(),
+      headers: Map.new(attempt.headers),
+      body: attempt.body
+    }
   end
 
   defp descriptor(name) do
@@ -150,6 +203,9 @@ runtime =
   )
 
 case System.argv() do
+  ["--webhook"] ->
+    IO.puts(JSON.encode!(EventsFixture.webhook_messages()))
+
   ["--stdio"] ->
     :ok = Snodo.Transport.Stdio.serve(runtime, max_subscriptions: 1)
 

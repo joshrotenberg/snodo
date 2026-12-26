@@ -87,6 +87,35 @@ to 1,000–30,000 ms.
 clients cancel by closing their request stream. Stdio clients send
 `notifications/cancelled` with the stream's request ID.
 
+## Signed webhook messages
+
+`Snodo.Extensions.Events.Webhook.Message` builds the POST body and headers
+for an Events webhook sender. It accepts an occurrence or one of the
+verification, gap, and termination control envelopes.
+
+For replayable events, supply the delivery watermark as the cursor. The
+sender computes this position from acknowledgements and abandoned attempts
+so the receiver can persist it and resume without skipping pending events.
+The builder preserves the cursor in the supplied payload.
+[SEP-3415 webhook event delivery](https://modelcontextprotocol.io/seps/3415-events-extension#webhook-event-delivery)
+
+```elixir
+alias Snodo.Extensions.Events.Webhook.Message
+
+{:ok, message} = Message.new(subscription_id, %{"type" => "gap", "cursor" => "current"})
+{:ok, attempt} = Message.sign(message, delivery_secret)
+```
+
+Send `attempt.body` with `attempt.headers` without rewriting the JSON.
+Reuse the message and call `sign/2` again for each retry. The message ID
+and body stay fixed, and each signing attempt reads the current timestamp.
+During secret rotation pass `previous_secret: old_secret` to `sign/3` for
+a second signature. The encoded body limit is 256 KiB.
+[SEP-3415 signature scheme](https://modelcontextprotocol.io/seps/3415-events-extension#webhook-security)
+
+The application chooses the verified callback URL and owns HTTP delivery.
+The MCP extension currently advertises poll and push sources.
+
 ## Limits and errors
 
 The catalog page size defaults to 100. A listing cursor expires when the
