@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.5.1](https://github.com/joshrotenberg/snodo/compare/v0.5.0...v0.5.1) (2026-12-26)
+
+
+### Features
+
+* **events:** add discovery and polling ([5d190cb](https://github.com/joshrotenberg/snodo/commit/5d190cb0a25a7d90cb13245ef628de061b6531af))
+* **events:** validate HTTP argument headers ([49c5684](https://github.com/joshrotenberg/snodo/commit/49c5684f6442ed7ba1754db4975b67d7c9312b99))
+* **extensions:** allow routes with an optional client declaration ([4847425](https://github.com/joshrotenberg/snodo/commit/4847425cb316d63c8fba899a35aa9cb8f5419773))
+* **oauth:** an embeddable OAuth 2.1 authorization server ([0e8389b](https://github.com/joshrotenberg/snodo/commit/0e8389b10b5fbe4049652e0e15af86bdb51858e7))
+* **transport:** replay standalone HTTP events after reconnect ([daa0075](https://github.com/joshrotenberg/snodo/commit/daa0075e5c784d85aa50c629ab18d7565973ade6))
+
+
+### Bug Fixes
+
+* **deps:** update audited Hex dependencies ([110cb32](https://github.com/joshrotenberg/snodo/commit/110cb3244ca5c0689a073e8b3b9c08b3591faeed))
+* **protocol:** accept legacy HTTP requests without a version header ([674fd1a](https://github.com/joshrotenberg/snodo/commit/674fd1aaf9e94eddee532a42e7b47618725ab948))
+* **protocol:** support Unicode literals in resource template paths ([0c98550](https://github.com/joshrotenberg/snodo/commit/0c9855019dcd2e0792d3189929ad2c8141d718f2))
+
 ## [0.5.0](https://github.com/joshrotenberg/snodo/compare/v0.4.4...v0.5.0) (2026-11-21)
 
 
