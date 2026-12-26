@@ -65,6 +65,13 @@ An unknown or hidden event returns `-32023`. Authorization refusal returns
 `-32024`. Invalid request arguments return `-32602`.
 
 Streamable HTTP requires a matching `Mcp-Name` on polls and returns
-HTTP 400 with `-32020` when it is missing or mismatched. Use object input
-schemas without `x-mcp-header` annotations with this development version.
+HTTP 400 with `-32020` when it is missing or mismatched. For a visible event,
+an `x-mcp-header` annotation in its `inputSchema` requires a matching
+`Mcp-Param-*` header for the corresponding argument. Clients omit the header
+for absent or null values and may omit it for integers outside JavaScript's
+safe range. The event's schema still applies to the argument. A malformed
+header or a missing or mismatched required mirror returns HTTP 400 with
+`-32020`. Polls use a JSON
+response so the transport can send that status after the visibility check.
+Stdio and direct requests use the arguments in the request body.
 Polling uses a replay source with string cursors.

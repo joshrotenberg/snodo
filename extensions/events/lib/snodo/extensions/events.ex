@@ -119,7 +119,8 @@ defmodule Snodo.Extensions.Events do
   def transport_policy(%Snodo.Envelope{method: "events/poll"}, policy) do
     %{
       policy
-      | required_headers: Enum.uniq(["mcp-name" | policy.required_headers]),
+      | stream_mode: :json,
+        required_headers: Enum.uniq(["mcp-name" | policy.required_headers]),
         mirrored_headers:
           Map.put(policy.mirrored_headers, "mcp-name", %{
             path: ["params", "name"],

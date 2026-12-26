@@ -457,6 +457,30 @@ defmodule Snodo.Transport.StreamableHTTP do
     end
   end
 
+  @doc """
+  Checks HTTP argument header mirrors for an extension-owned component.
+
+  Pass the mirror map derived from the component's input schema after
+  confirming its visibility to the caller. A mismatch returns a transport
+  error with code -32020. Other transports return `:ok`.
+  """
+  @spec validate_parameter_headers(TransportContext.t(), map(), %{
+          optional(String.t()) => Policy.mirror()
+        }) ::
+          :ok | {:error, Error.t()}
+  def validate_parameter_headers(
+        %TransportContext{transport: :streamable_http, request_headers: headers},
+        arguments,
+        mirrors
+      ) do
+    case validate_mirrors(headers, %{"params" => %{"arguments" => arguments}}, mirrors, nil) do
+      :ok -> :ok
+      {:http_error, _status, error, _id} -> {:error, error}
+    end
+  end
+
+  def validate_parameter_headers(%TransportContext{}, _arguments, _mirrors), do: :ok
+
   defp validate_http_method(_runtime, %Request{method: "POST"}, _sessions), do: :ok
 
   # GET and DELETE exist only for sessions, so a request naming a version
@@ -854,6 +878,18 @@ defmodule Snodo.Transport.StreamableHTTP do
     compare_mirror(expected, values, encoding, name, id)
   end
 
+  # An optional argument needs no header, but a supplied parameter header
+  # still needs a valid encoding.
+  defp compare_mirror(
+         nil,
+         [_first | _rest] = values,
+         :base64_sentinel,
+         "mcp-param-" <> _ = name,
+         id
+       ) do
+    compare_present_mirror(nil, values, :base64_sentinel, name, id)
+  end
+
   # The dialect owns required request-body fields and reports their protocol
   # error before a mirror can be meaningfully compared.
   defp compare_mirror(nil, _values, _encoding, _name, _id), do: :ok
@@ -867,10 +903,13 @@ defmodule Snodo.Transport.StreamableHTTP do
       else: missing_or_repeated_header(name, id)
   end
 
-  defp compare_mirror(expected, [header], encoding, name, id) do
+  defp compare_mirror(expected, values, encoding, name, id),
+    do: compare_present_mirror(expected, values, encoding, name, id)
+
+  defp compare_present_mirror(expected, [header], encoding, name, id) do
     case decode_header_value(header, encoding) do
       {:ok, decoded} ->
-        if ParamHeaders.matches?(decoded, expected),
+        if is_nil(expected) or ParamHeaders.matches?(decoded, expected),
           do: :ok,
           else: header_error("#{name} does not match the request body", id)
 
@@ -879,7 +918,7 @@ defmodule Snodo.Transport.StreamableHTTP do
     end
   end
 
-  defp compare_mirror(_expected, _values, _encoding, name, id),
+  defp compare_present_mirror(_expected, _values, _encoding, name, id),
     do: missing_or_repeated_header(name, id)
 
   defp missing_or_repeated_header(name, id) do

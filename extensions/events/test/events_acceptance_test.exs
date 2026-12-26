@@ -3,6 +3,7 @@ defmodule Snodo.Extensions.EventsAcceptanceTest do
 
   alias Snodo.Extensions.Events
   alias Snodo.Protocol.V2026_07_28
+  alias Snodo.Router
   alias Snodo.Server
   alias Snodo.Transport.Context, as: TransportContext
   alias Snodo.Transport.StreamableHTTP
@@ -14,6 +15,18 @@ defmodule Snodo.Extensions.EventsAcceptanceTest do
     "timestamp" => "2026-12-26T12:00:00Z",
     "data" => %{"count" => 1}
   }
+
+  defmodule CounterTool do
+    use Snodo.Tool, name: "counter", description: "Count in a tool region"
+
+    input_schema(%{
+      "type" => "object",
+      "properties" => %{"region" => %{"type" => "string", "x-mcp-header" => "Tool-Region"}}
+    })
+
+    @impl true
+    def call(_arguments, _context), do: {:ok, Snodo.Result.text("tool")}
+  end
 
   defmodule DslCallbacks do
     def authorize(_arguments, _context), do: :ok
@@ -271,15 +284,131 @@ defmodule Snodo.Extensions.EventsAcceptanceTest do
     end
   end
 
-  test "rejects input schema annotations until event parameter headers are supported" do
-    {descriptor, callbacks} = definition("counter")
+  test "HTTP polls validate event arguments against the matching parameter header" do
+    receiver = self()
+
+    source = fn request, _context ->
+      send(receiver, {:polled, request["arguments"]})
+      {:ok, %{"events" => [], "cursor" => "head"}}
+    end
+
+    runtime = runtime(events: [annotated_definition("counter", poll: source)])
+    arguments = %{"region" => "Région 1"}
+    params = %{"name" => "counter", "arguments" => arguments}
+    name_header = {"mcp-name", "counter"}
+    encoded = "=?base64?" <> Base.encode64(arguments["region"]) <> "?="
+
+    for headers <- [
+          [name_header],
+          [name_header, {"mcp-param-region", "wrong"}],
+          [name_header, {"mcp-param-region", encoded}, {"Mcp-Param-Region", encoded}]
+        ] do
+      assert %{status: 400, body: body} = http_poll(runtime, headers, params)
+      assert %{"error" => %{"code" => -32_020}} = JSON.decode!(body)
+    end
+
+    refute_received {:polled, _}
+
+    assert %{status: 200, body: body} =
+             http_poll(runtime, [name_header, {"Mcp-Param-Region", encoded}], params)
+
+    assert %{"result" => %{"events" => [], "cursor" => "head"}} = JSON.decode!(body)
+    assert_received {:polled, ^arguments}
+
+    assert %{"result" => %{"cursor" => "head"}} = dispatch(runtime, "events/poll", params)
+    assert_received {:polled, ^arguments}
+  end
+
+  test "HTTP header failures preserve the caller's catalog visibility" do
+    visible? = fn context -> context.auth == %{tenant: "west"} end
+    runtime = runtime(events: [annotated_definition("private", visible?: visible?)])
+    arguments = %{"region" => "west"}
+
+    assert %{status: 200, body: hidden} =
+             http_poll(
+               runtime,
+               [{"mcp-name", "private"}, {"mcp-param-region", "wrong"}],
+               %{
+                 "name" => "private",
+                 "arguments" => arguments
+               },
+               %{tenant: "east"}
+             )
+
+    assert %{status: 200, body: missing} =
+             http_poll(
+               runtime,
+               [{"mcp-name", "missing"}, {"mcp-param-region", "wrong"}],
+               %{
+                 "name" => "missing",
+                 "arguments" => arguments
+               },
+               %{tenant: "east"}
+             )
+
+    assert hidden == missing
+    assert %{"error" => %{"code" => -32_023}} = JSON.decode!(hidden)
+
+    assert %{status: 400, body: visible} =
+             http_poll(
+               runtime,
+               [{"mcp-name", "private"}, {"mcp-param-region", "wrong"}],
+               %{
+                 "name" => "private",
+                 "arguments" => arguments
+               },
+               %{tenant: "west"}
+             )
+
+    assert %{"error" => %{"code" => -32_020}} = JSON.decode!(visible)
+  end
+
+  test "omitted optional arguments permit omission and validate a supplied mirror's encoding" do
+    runtime = runtime(events: [annotated_definition("counter")])
+    name_header = {"mcp-name", "counter"}
+
+    assert %{status: 200, body: body} = http_poll(runtime, [name_header])
+    assert %{"result" => %{"cursor" => "head"}} = JSON.decode!(body)
+
+    assert %{status: 400, body: body} =
+             http_poll(runtime, [name_header, {"mcp-param-region", "=?base64?%?="}])
+
+    assert %{"error" => %{"code" => -32_020}} = JSON.decode!(body)
+  end
+
+  test "an event and a tool with the same name use their own parameter annotations" do
+    router = Router.new() |> Router.register_tool(CounterTool)
+    runtime = runtime([events: [annotated_definition("counter")]], router)
+    params = %{"name" => "counter", "arguments" => %{"region" => "west"}}
+    event_headers = [{"mcp-name", "counter"}, {"mcp-param-region", "west"}]
+    tool_headers = [{"mcp-name", "counter"}, {"mcp-param-tool-region", "west"}]
+
+    assert %{status: 200, body: event} = http_poll(runtime, event_headers, params)
+    assert %{"result" => %{"cursor" => "head"}} = JSON.decode!(event)
+
+    assert %{status: 200, body: tool} = http_request(runtime, "tools/call", params, tool_headers)
+    assert %{"result" => %{"content" => [%{"text" => "tool"}]}} = JSON.decode!(tool)
+
+    assert %{status: 400} = http_poll(runtime, tool_headers, params)
+    assert %{status: 400} = http_request(runtime, "tools/call", params, event_headers)
+  end
+
+  test "rejects invalid input schema annotations when constructing the event catalog" do
+    {descriptor, callbacks} = annotated_definition("counter")
 
     descriptor =
-      put_in(descriptor, ["inputSchema", "properties", "region", "x-mcp-header"], "Region")
+      put_in(descriptor, ["inputSchema", "properties", "region", "x-mcp-header"], "Bad Region")
 
     assert_raise ArgumentError, ~r/x-mcp-header/, fn ->
       Events.extension(events: [{descriptor, callbacks}])
     end
+  end
+
+  defp annotated_definition(name, overrides \\ []) do
+    {descriptor, callbacks} = definition(name, overrides)
+
+    {put_in(descriptor, ["inputSchema", "properties", "region", "x-mcp-header"], "Region"),
+     callbacks}
   end
 
   defp definition(name, overrides \\ []) do
@@ -293,9 +422,9 @@ defmodule Snodo.Extensions.EventsAcceptanceTest do
     {descriptor, Keyword.merge(callbacks, overrides)}
   end
 
-  defp runtime(opts) do
+  defp runtime(opts, router \\ Router.new()) do
     Server.Runtime.new(
-      router: Snodo.Router.new(),
+      router: router,
       protocols: [V2026_07_28],
       server_info: %{"name" => "events", "version" => "1"},
       extensions: [Events.extension(opts)]
@@ -320,17 +449,30 @@ defmodule Snodo.Extensions.EventsAcceptanceTest do
     response
   end
 
-  defp http_poll(runtime, headers) do
-    StreamableHTTP.handle(runtime, %StreamableHTTP.Request{
+  defp http_poll(runtime, headers, params \\ %{"name" => "counter"}, auth \\ nil) do
+    http_request(runtime, "events/poll", params, headers, auth)
+  end
+
+  defp http_request(runtime, method, params, headers, auth \\ nil) do
+    request = %StreamableHTTP.Request{
       method: "POST",
       path: "/mcp",
       headers: [
         {"accept", "application/json, text/event-stream"},
         {"content-type", "application/json"},
-        {"mcp-method", "events/poll"},
+        {"mcp-method", method},
         {"mcp-protocol-version", "2026-07-28"} | headers
       ],
-      body: JSON.encode!(request("events/poll", %{"name" => "counter"}))
-    })
+      body: JSON.encode!(request(method, params))
+    }
+
+    case StreamableHTTP.prepare(runtime, request) do
+      {:ok, prepared} ->
+        if method == "events/poll", do: assert(prepared.policy.stream_mode == :json)
+        StreamableHTTP.execute(runtime, put_in(prepared.transport.metadata[:auth], auth))
+
+      {:response, response} ->
+        response
+    end
   end
 end

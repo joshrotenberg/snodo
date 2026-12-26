@@ -1,12 +1,18 @@
 defmodule Snodo.Transport.Policy do
-  @moduledoc "Transport-neutral requirements declared by a protocol dialect."
+  @moduledoc """
+  Transport requirements declared by a protocol dialect or extension.
+
+  `stream_mode: :json` sends the final HTTP status with the JSON response.
+  `:sse` permits a subscription stream. The default `:none` allows
+  request-bound progress on an ordinary response.
+  """
 
   @type t :: %__MODULE__{
           allowed_methods: [String.t()],
           require_protocol_header?: boolean(),
           allow_session_id?: boolean(),
           allow_batching?: boolean(),
-          stream_mode: :none | :sse,
+          stream_mode: :none | :sse | :json,
           request_content_types: [String.t()],
           required_accept_types: [String.t()],
           required_headers: [String.t()],

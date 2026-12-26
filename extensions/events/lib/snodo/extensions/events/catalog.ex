@@ -81,13 +81,21 @@ defmodule Snodo.Extensions.Events.Catalog do
       |> Map.put("delivery", ["poll"])
 
     validate_descriptor!(descriptor, input, payload)
+    parameter_mirrors = parameter_mirrors!(input)
 
     unless is_function(poll, 2) and is_function(authorize, 2) and
              (is_nil(visible?) or is_function(visible?, 1)) do
       raise ArgumentError, "Invalid Events callbacks"
     end
 
-    {name, %{descriptor: descriptor, poll: poll, authorize: authorize, visible?: visible?}}
+    {name,
+     %{
+       descriptor: descriptor,
+       poll: poll,
+       authorize: authorize,
+       visible?: visible?,
+       parameter_mirrors: parameter_mirrors
+     }}
   end
 
   defp entry!(_definition), do: raise(ArgumentError, "Invalid Events definition")
@@ -97,9 +105,12 @@ defmodule Snodo.Extensions.Events.Catalog do
              is_binary(descriptor["description"]) and optional_object?(descriptor, "_meta") do
       raise ArgumentError, "Invalid Events descriptor"
     end
+  end
 
-    unless ParamHeaders.annotations(input) == {:ok, []} do
-      raise ArgumentError, "Events input schemas cannot declare x-mcp-header in this version"
+  defp parameter_mirrors!(input) do
+    case ParamHeaders.annotations(input) do
+      {:ok, annotations} -> ParamHeaders.mirrors(annotations)
+      {:error, reason} -> raise ArgumentError, "Invalid Events x-mcp-header annotation: #{reason}"
     end
   end
 

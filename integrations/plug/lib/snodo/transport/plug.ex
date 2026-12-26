@@ -24,7 +24,9 @@ defmodule Snodo.Transport.Plug do
   rules require, a request still running after `:disconnect_probe_ms` (default
   5,000) turns its response into an event stream and sends a keepalive comment
   every interval; a failed write cancels the work, and the result arrives as
-  the stream's final event. `:infinity` keeps plain JSON responses. A finite
+  the stream's final event. `:infinity` keeps plain JSON responses. Routes
+  that require a JSON response hold their HTTP status until execution finishes
+  and use the request deadline in place of disconnect probes. A finite
   executor enforces `:request_timeout` (default 30,000 ms) from admission
   through queue wait and execution, including with an injected executor.
 
@@ -472,7 +474,7 @@ defmodule Snodo.Transport.Plug do
       {:"$gen_call", from, {:mcp_stream_message, ^progress_reference, message}} ->
         send_stream_message(state, opts, prepared, from, message)
     after
-      wait_time(state, opts) -> tick(state, opts, prepared)
+      wait_time(state, opts, prepared) -> tick(state, opts, prepared)
     end
   end
 
@@ -537,8 +539,9 @@ defmodule Snodo.Transport.Plug do
     |> Conn.send_chunked(200)
   end
 
-  defp wait_time(%{conn: %{state: :chunked}}, opts), do: keepalive_interval(opts)
-  defp wait_time(_state, opts), do: opts.disconnect_probe_ms
+  defp wait_time(%{conn: %{state: :chunked}}, opts, _prepared), do: keepalive_interval(opts)
+  defp wait_time(_state, _opts, %{policy: %{stream_mode: :json}}), do: :infinity
+  defp wait_time(_state, opts, _prepared), do: opts.disconnect_probe_ms
 
   defp keepalive_interval(%{disconnect_probe_ms: :infinity} = opts),
     do: opts.subscription_keepalive_ms
