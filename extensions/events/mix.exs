@@ -26,6 +26,8 @@ defmodule Snodo.Extensions.Events.MixProject do
     ]
   end
 
+  def application, do: [extra_applications: [:crypto]]
+
   def cli do
     [preferred_envs: [quality: :test, "quality.types": :dev]]
   end
