@@ -21,3 +21,5 @@ The [guides](../../guides) describe the current library.
 - [Embedded OAuth authorization server](2026-12-21-embedded-oauth-authorization-server.md)
   records the move to offering an embedded issuer and how applications own
   login, consent, and storage.
+- [Events discovery and polling](2026-12-26-events-discovery-and-polling.md)
+  revisits SEP-3415 after the TypeScript SDK implementation shipped.
