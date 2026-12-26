@@ -357,4 +357,6 @@ Examples 07, 08, 09, 17, and 26 run from `extensions/tasks`; example 10 from
 
 ## Events
 
-snodo does not implement the Events extension (SEP-3415) yet. See the [Events extension decision](https://github.com/joshrotenberg/snodo/blob/main/docs/history/2026-11-19-events-extension.md).
+Support for the Events extension (SEP-3415) is planned. The
+[Events discovery and polling decision](https://github.com/joshrotenberg/snodo/blob/main/docs/history/2026-12-26-events-discovery-and-polling.md)
+records the SDK reference and the planned first phase.
