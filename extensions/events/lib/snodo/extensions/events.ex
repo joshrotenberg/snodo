@@ -14,7 +14,7 @@ defmodule Snodo.Extensions.Events do
   alias Snodo.Extension.Method
   alias Snodo.Extensions.Events.Catalog
   alias Snodo.Extensions.Events.Poll
-  alias Snodo.Extensions.Events.Wire
+  alias Snodo.JSONValue
   alias Snodo.Pagination
 
   @version "2026-07-28"
@@ -108,7 +108,7 @@ defmodule Snodo.Extensions.Events do
   def shape_error(error, _context) do
     shaped = Error.to_json_rpc(error)
 
-    if Wire.valid?(shaped) do
+    if JSONValue.valid_utf8?(shaped) do
       shaped
     else
       Error.to_json_rpc(Error.internal("Invalid Events error"))

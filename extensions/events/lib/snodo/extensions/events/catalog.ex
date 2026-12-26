@@ -2,7 +2,7 @@ defmodule Snodo.Extensions.Events.Catalog do
   @moduledoc false
 
   alias Snodo.Error
-  alias Snodo.Extensions.Events.Wire
+  alias Snodo.JSONValue
   alias Snodo.Pagination
   alias Snodo.Result
   alias Snodo.Transport.ParamHeaders
@@ -101,7 +101,7 @@ defmodule Snodo.Extensions.Events.Catalog do
   defp entry!(_definition), do: raise(ArgumentError, "Invalid Events definition")
 
   defp validate_descriptor!(descriptor, input, payload) do
-    unless Wire.valid?(descriptor) and object_schema?(input) and object_schema?(payload) and
+    unless JSONValue.valid_utf8?(descriptor) and object_schema?(input) and object_schema?(payload) and
              is_binary(descriptor["description"]) and optional_object?(descriptor, "_meta") do
       raise ArgumentError, "Invalid Events descriptor"
     end

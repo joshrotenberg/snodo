@@ -34,6 +34,11 @@ defmodule Snodo.Extension do
   transport policy for an extension-owned route. The callback is considered
   only for an exact-version-compatible route advertised by the server.
 
+  A stateless extension route can open a stream with
+  `Snodo.Subscription.open_request/3` and return `Snodo.Result.subscription/1`
+  from `dispatch/3`. The transport owns delivery, bounded pulling, and cleanup.
+  Select `stream_mode: :sse` in the HTTP transport policy for the route.
+
   Extensions may optionally contribute fields to `subscriptions/listen` with
   `subscription_filter/2` and shape matching source events with
   `shape_subscription_event/3`. The framework invokes these callbacks only for

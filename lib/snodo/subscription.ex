@@ -23,6 +23,8 @@ defmodule Snodo.Subscription do
   alias Snodo.Subscription.Source.Config
   alias Snodo.Transport.Context, as: TransportContext
 
+  @subscription_id_key "io.modelcontextprotocol/subscriptionId"
+
   @type id :: integer() | String.t()
   @type t :: %__MODULE__{
           id: id(),
@@ -31,6 +33,7 @@ defmodule Snodo.Subscription do
           source: Config.t(),
           handle: term(),
           guard: pid(),
+          framing: {module(), map()} | nil,
           accepted_filter: map(),
           extension_registry: ExtensionRegistry.t(),
           extension_filters: %{optional(String.t()) => map()}
@@ -54,6 +57,7 @@ defmodule Snodo.Subscription do
     :source,
     :handle,
     :guard,
+    :framing,
     :accepted_filter,
     :extension_registry,
     :extension_filters
@@ -110,7 +114,7 @@ defmodule Snodo.Subscription do
          {:ok, supported_filter} <- merge_supported_filters(core_filter, extension_filter),
          supported_filter = detach(supported_filter),
          {:ok, accepted_filter, handle} <- source_open(source, supported_filter, context) do
-      guard = spawn(fn -> guard_source(source, handle, owner) end)
+      guard = start_guard(source, handle, owner)
 
       case validate_accepted_filter(accepted_filter, supported_filter) do
         :ok ->
@@ -139,14 +143,75 @@ defmodule Snodo.Subscription do
     end
   end
 
+  @doc """
+  Opens an extension-owned request stream on a stateless protocol.
+
+  Return it from an extension handler with `Snodo.Result.subscription/1`.
+  The server transport supplies the stream owner in the request context.
+  The source receives an empty core notification filter and the complete
+  request context. Its handle is passed to the `Snodo.Subscription.Framing`
+  callbacks. An HTTP route that serves a stream selects `stream_mode: :sse`.
+  """
+  @spec open_request(Source.config(), module(), Context.t()) :: {:ok, t()} | {:error, Error.t()}
+  def open_request(
+        source,
+        framing,
+        %Context{request_id: id, transport: %{metadata: %{subscription_owner: owner}}} = context
+      )
+      when is_pid(owner) and (is_integer(id) or is_binary(id)) do
+    with :ok <- request_framing(context.protocol, framing),
+         {:ok, subscription} <-
+           open(Source.normalize!(source), %{}, context, ExtensionRegistry.empty(), owner) do
+      initialize_framing(subscription, framing)
+    end
+  end
+
+  def open_request(_source, _framing, %Context{}),
+    do: {:error, Error.invalid_params("Request streams require a serving transport")}
+
+  defp request_framing(protocol, framing) do
+    cond do
+      protocol.era() != :stateless ->
+        {:error, Error.invalid_params("Request streams require a stateless protocol")}
+
+      is_atom(framing) and Code.ensure_loaded?(framing) and
+        function_exported?(framing, :acknowledgement, 2) and
+          function_exported?(framing, :notification, 3) ->
+        :ok
+
+      true ->
+        {:error, Error.internal("Invalid request stream formatter")}
+    end
+  end
+
+  defp initialize_framing(subscription, formatter) do
+    case frame(subscription, formatter, :acknowledgement, []) do
+      {:ok, acknowledgement} ->
+        {:ok, %{subscription | framing: {formatter, detach(acknowledgement)}}}
+
+      {:error, %Error{} = error} ->
+        :ok = close(subscription, {:error, error})
+        {:error, error}
+    end
+  end
+
   @doc "Returns the first required acknowledgement notification."
   @spec acknowledgement(t()) :: {:ok, map()} | {:error, Error.t()}
+  def acknowledgement(%__MODULE__{framing: {_formatter, acknowledgement}}),
+    do: {:ok, acknowledgement}
+
   def acknowledgement(%__MODULE__{} = subscription) do
     shape(subscription, :shape_subscription_ack, [subscription.accepted_filter])
   end
 
   @doc "Shapes one requested source event or drops an event outside the accepted filter."
   @spec notification(t(), Event.t()) :: {:ok, map()} | :drop | {:error, Error.t()}
+  def notification(%__MODULE__{framing: {formatter, _ack}} = subscription, %Event{} = event) do
+    with :ok <- event_error(Event.validate(event)) do
+      frame(subscription, formatter, :notification, [event])
+    end
+  end
+
   def notification(%__MODULE__{} = subscription, %Event{kind: :extension} = event) do
     with :ok <- event_error(Event.validate(event)),
          {:ok, owned_filter} <- Map.fetch(subscription.extension_filters, event.extension_id),
@@ -180,6 +245,15 @@ defmodule Snodo.Subscription do
 
   @doc "Returns the final successful JSON-RPC response for graceful completion."
   @spec completion(t()) :: {:ok, map()} | {:error, Error.t()}
+  def completion(%__MODULE__{framing: framing, id: id}) when not is_nil(framing) do
+    {:ok,
+     %{
+       "jsonrpc" => "2.0",
+       "id" => id,
+       "result" => %{"resultType" => "complete", "_meta" => %{@subscription_id_key => id}}
+     }}
+  end
+
   def completion(%__MODULE__{} = subscription) do
     shape(subscription, :shape_subscription_result, [])
   end
@@ -208,7 +282,14 @@ defmodule Snodo.Subscription do
   @spec start_worker(t(), pid()) :: {pid(), reference()}
   def start_worker(%__MODULE__{} = subscription, owner) when is_pid(owner) do
     transfer_guard(subscription.guard, owner)
-    spawn_monitor(fn -> run_worker(subscription, owner) end)
+    spawn_monitor(fn -> run_worker(subscription, owner, &source_next/1) end)
+  end
+
+  @doc false
+  @spec start_notification_worker(t(), pid()) :: {pid(), reference()}
+  def start_notification_worker(%__MODULE__{} = subscription, owner) when is_pid(owner) do
+    transfer_guard(subscription.guard, owner)
+    spawn_monitor(fn -> run_worker(subscription, owner, &next_notification/1) end)
   end
 
   @doc false
@@ -248,10 +329,10 @@ defmodule Snodo.Subscription do
   # calls it while the worker watches the owner. The guard alone closes the
   # source, so an owner exit between close/2 and stop_worker/2 cannot close it
   # a second time.
-  defp run_worker(subscription, owner) do
+  defp run_worker(subscription, owner, next) do
     owner_monitor = Process.monitor(owner)
     worker = self()
-    puller = spawn_link(fn -> pull_loop(subscription, owner, worker) end)
+    puller = spawn_link(fn -> pull_loop(subscription, owner, worker, next) end)
     watch_owner(owner_monitor, puller)
   end
 
@@ -266,9 +347,20 @@ defmodule Snodo.Subscription do
     end
   end
 
-  defp guard_source(source, handle, owner) do
-    owner_monitor = if is_pid(owner), do: Process.monitor(owner), else: nil
-    watch_guard(source, handle, owner_monitor)
+  defp start_guard(source, handle, owner) do
+    opener = self()
+    ready = make_ref()
+
+    guard =
+      spawn(fn ->
+        owner_monitor = if is_pid(owner), do: Process.monitor(owner), else: nil
+        send(opener, {:subscription_guard_ready, ready})
+        watch_guard(source, handle, owner_monitor)
+      end)
+
+    receive do
+      {:subscription_guard_ready, ^ready} -> guard
+    end
   end
 
   defp watch_guard(source, handle, owner_monitor) do
@@ -280,6 +372,9 @@ defmodule Snodo.Subscription do
         watch_guard(source, handle, new_monitor)
 
       {:subscription_guard_close, reason} ->
+        :ok = safe_close(source, handle, reason)
+
+      {:DOWN, ^owner_monitor, :process, _owner, {:cancelled, _} = reason} ->
         :ok = safe_close(source, handle, reason)
 
       {:DOWN, ^owner_monitor, :process, _owner, reason} ->
@@ -304,12 +399,16 @@ defmodule Snodo.Subscription do
     end
   end
 
-  defp pull_loop(subscription, owner, worker) do
+  defp pull_loop(subscription, owner, worker, next) do
     receive do
       :mcp_subscription_continue ->
-        send(owner, {:mcp_subscription, worker, source_next(subscription)})
-        pull_loop(subscription, owner, worker)
+        send(owner, {:mcp_subscription, worker, next.(subscription)})
+        pull_loop(subscription, owner, worker, next)
     end
+  end
+
+  defp next_notification(subscription) do
+    with {:ok, event} <- source_next(subscription), do: notification(subscription, event)
   end
 
   defp source_open(%Config{module: module, options: options}, filter, context) do
@@ -498,6 +597,38 @@ defmodule Snodo.Subscription do
   rescue
     exception ->
       {:error, Error.internal("Protocol failed to shape a subscription message", exception)}
+  end
+
+  defp frame(subscription, formatter, callback, args) do
+    result =
+      apply(formatter, callback, args ++ [subscription.handle, subscription.context])
+
+    case result do
+      {method, params} when is_binary(method) and method != "" and is_map(params) ->
+        request_notification(subscription.id, method, params)
+
+      :drop when callback == :notification ->
+        :drop
+
+      {:error, %Error{} = error} ->
+        {:error, error}
+
+      _invalid ->
+        {:error, Error.internal("Invalid request stream notification")}
+    end
+  catch
+    kind, reason -> {:error, Error.internal("Request stream formatter failed", {kind, reason})}
+  end
+
+  defp request_notification(id, method, params) do
+    with metadata when is_map(metadata) <- Map.get(params, "_meta", %{}),
+         params = Map.put(params, "_meta", Map.put(metadata, @subscription_id_key, id)),
+         frame = %{"jsonrpc" => "2.0", "method" => method, "params" => params},
+         true <- JSONValue.valid_utf8?(frame) do
+      {:ok, frame}
+    else
+      _invalid -> {:error, Error.internal("Invalid request stream notification")}
+    end
   end
 
   defp event_error(:ok), do: :ok

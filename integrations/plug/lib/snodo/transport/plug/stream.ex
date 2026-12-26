@@ -52,7 +52,7 @@ defmodule Snodo.Transport.Plug.Stream do
       {:ok, executor_pid} ->
         executor_monitor = Process.monitor(executor_pid)
         lease_monitor = Process.monitor(lease)
-        {worker, worker_monitor} = Subscription.start_worker(subscription, self())
+        {worker, worker_monitor} = Subscription.start_notification_worker(subscription, self())
 
         {:ok,
          %{
@@ -157,18 +157,12 @@ defmodule Snodo.Transport.Plug.Stream do
     end
   end
 
-  defp stream_outcome({:ok, event}, conn, stream, monitor, subscription, keepalive_ms) do
-    case Subscription.notification(subscription, event) do
-      {:ok, message} ->
-        continue(conn, stream, monitor, subscription, keepalive_ms, message)
+  defp stream_outcome({:ok, message}, conn, stream, monitor, subscription, keepalive_ms),
+    do: continue(conn, stream, monitor, subscription, keepalive_ms, message)
 
-      :drop ->
-        GenServer.cast(stream, :continue)
-        loop(conn, stream, monitor, subscription, keepalive_ms)
-
-      {:error, reason} ->
-        finish(conn, stream, subscription, {:error, reason})
-    end
+  defp stream_outcome(:drop, conn, stream, monitor, subscription, keepalive_ms) do
+    GenServer.cast(stream, :continue)
+    loop(conn, stream, monitor, subscription, keepalive_ms)
   end
 
   defp stream_outcome(:closed, conn, stream, _monitor, subscription, _keepalive_ms),

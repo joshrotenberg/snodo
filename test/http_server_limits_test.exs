@@ -274,35 +274,40 @@ defmodule Snodo.Transport.StreamableHTTP.ServerLimitsTest do
     :gen_tcp.close(socket)
   end
 
-  test "an open stream does not retain a large unused request param" do
-    hub = start_supervised!(Hub)
-    runtime = subscription_runtime(Hub.source(hub))
-    {:ok, server} = start_supervised({HTTPServer, runtime: runtime, port: 0})
-    {_ip, port, _path} = HTTPServer.address(server)
-    executor = :sys.get_state(server).executor
+  for connection_header <- ["close", "keep-alive"] do
+    test "an open stream does not retain a large unused request param (#{connection_header})" do
+      hub = start_supervised!(Hub)
+      runtime = subscription_runtime(Hub.source(hub))
+      {:ok, server} = start_supervised({HTTPServer, runtime: runtime, port: 0})
+      {_ip, port, _path} = HTTPServer.address(server)
+      executor = :sys.get_state(server).executor
 
-    raw =
-      TestFixtures.request("large", "subscriptions/listen", %{
-        "notifications" => %{
-          "toolsListChanged" => true,
-          "resourceSubscriptions" => ["test://resource/" <> String.duplicate("a", 100)]
-        },
-        "padding" => String.duplicate("x", 1_900_000)
-      })
+      raw =
+        TestFixtures.request("large", "subscriptions/listen", %{
+          "notifications" => %{
+            "toolsListChanged" => true,
+            "resourceSubscriptions" => ["test://resource/" <> String.duplicate("a", 100)]
+          },
+          "padding" => String.duplicate("x", 1_900_000)
+        })
 
-    socket = connect(port)
-    :ok = :gen_tcp.send(socket, request_parts(raw))
-    _acknowledgement = recv_until(socket, "notifications/subscriptions/acknowledged")
+      socket = connect(port)
+      connection_header = unquote(connection_header)
+      next = TestFixtures.request("pipelined", "server/discover")
+      pipeline = if connection_header == "keep-alive", do: request_parts(next), else: []
+      :ok = :gen_tcp.send(socket, [request_parts(raw, connection_header), pipeline])
+      _acknowledgement = recv_until(socket, "notifications/subscriptions/acknowledged")
 
-    [connection] = slot_holders(executor)
-    worker = subscription_worker(connection)
-    puller = SubscriptionWorker.puller(worker)
+      [connection] = slot_holders(executor)
+      worker = subscription_worker(connection)
+      puller = SubscriptionWorker.puller(worker)
 
-    for pid <- [connection, worker, puller, hub] do
-      assert large_binaries(pid) == []
+      for pid <- [connection, worker, puller, hub] do
+        assert large_binaries(pid) == []
+      end
+
+      :gen_tcp.close(socket)
     end
-
-    :gen_tcp.close(socket)
   end
 
   defp start_http(options) do
