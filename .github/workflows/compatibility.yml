@@ -135,10 +135,15 @@ jobs:
         run: |
           mix deps.get
           mix compile --warnings-as-errors
+      - name: Build snodo_events and snodo_plug for Events acceptance
+        run: |
+          for dir in extensions/events integrations/plug; do
+            (cd "$dir" && mix deps.get && mix compile --warnings-as-errors)
+          done
       - name: Install pinned official client
         working-directory: interop/official_client
         run: npm ci --ignore-scripts
-      - name: Run baseline, MRTR, progress, and OAuth resource server acceptance
+      - name: Run official TypeScript client acceptance
         working-directory: interop/official_client
         shell: bash
         run: npm run check 2>&1 | tee official-client.log

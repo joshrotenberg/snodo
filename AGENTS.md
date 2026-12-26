@@ -53,7 +53,11 @@ Run all of these before every push. CI runs the same commands.
 mix quality                                    # format, compile with warnings as errors, credo --strict, tests, contract, examples, every sibling
 mix quality.types                              # Dialyzer across all ten packages
 MIX_ENV=dev mix docs --warnings-as-errors      # documentation build
-mix compile && (cd integrations/oauth && mix compile) && (cd interop/official_client && npm run check)   # official TypeScript client: baseline, MRTR, progress, OAuth resource server
+MIX_ENV=dev mix compile &&
+  (cd integrations/oauth && MIX_ENV=dev mix compile) &&
+  (cd extensions/events && MIX_ENV=dev mix compile) &&
+  (cd integrations/plug && MIX_ENV=dev mix compile) &&
+  (cd interop/official_client && npm run check)  # official TypeScript client
 mix compile && (cd interop/official_python && uv run --frozen python check.py) # official Python client
 ```
 

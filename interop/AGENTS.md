@@ -7,14 +7,16 @@ Three independent checks against pinned third-party code. Each directory has a R
 The unmodified official TypeScript client (`@modelcontextprotocol/client`, version pinned in `official_client/package.json`) against snodo servers over stdio and HTTP. It is part of the gates in the root `AGENTS.md`.
 
 ```sh
-mix compile
-(cd integrations/oauth && mix compile)
+MIX_ENV=dev mix compile
+(cd integrations/oauth && MIX_ENV=dev mix compile)
+(cd extensions/events && MIX_ENV=dev mix compile)
+(cd integrations/plug && MIX_ENV=dev mix compile)
 cd interop/official_client
 npm ci --ignore-scripts
-npm run check             # check.mjs, check_mrtr.mjs, check_progress.mjs, check_oauth.mjs
+npm run check             # baseline, MRTR, progress, OAuth, and Events
 ```
 
-The `*_fixture.exs` files are the servers under test. A change to wire shapes, transports, MRTR, progress, or the snodo_oauth resource server should keep all four scripts passing. `oauth_fixture.exs` loads the code compiled in `integrations/oauth` (`MIX_BUILD_PATH` or `SNODO_OAUTH_BUILD` override the build directory). `check_hexpm.mjs` exercises a separate consumer and is not part of `npm run check`.
+The `*_fixture.exs` files are the servers under test. A change to wire shapes, transports, MRTR, progress, OAuth, or Events should keep the acceptance checks passing. `oauth_fixture.exs` loads the code compiled in `integrations/oauth` (`MIX_BUILD_PATH` or `SNODO_OAUTH_BUILD` override the build directory). `check_hexpm.mjs` exercises a separate consumer and is not part of `npm run check`.
 
 ## official_python
 
