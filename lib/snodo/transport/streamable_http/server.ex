@@ -546,8 +546,11 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
       {:response, response} ->
         response
 
-      {:standalone, session} ->
-        {:standalone, session}
+      {:standalone, _session} = stream ->
+        stream
+
+      {:standalone, _session, _cursor} = stream ->
+        stream
 
       {:ok, prepared} ->
         execute_prepared(socket, request, prepared, auth, opts)
@@ -1166,20 +1169,25 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
   end
 
   defp maybe_send_response(socket, {:standalone, session}, opts, _keep?) do
-    serve_standalone(socket, session, opts)
+    serve_standalone(socket, session, :legacy, opts)
+  end
+
+  defp maybe_send_response(socket, {:standalone, session, cursor}, opts, _keep?) do
+    serve_standalone(socket, session, cursor, opts)
   end
 
   defp maybe_send_response(_socket, _cancelled, _opts, _keep?), do: :ok
 
   # The session's standalone stream: list changes and resource updates, one
   # event at a time, each acknowledged to the session once written.
-  defp serve_standalone(socket, %Session{pid: pid}, opts) do
-    case Session.attach_stream(pid, self()) do
-      :ok ->
+  defp serve_standalone(socket, %Session{pid: pid}, cursor, opts) do
+    case StreamableHTTP.attach_standalone(pid, cursor) do
+      {:ok, frames} ->
         monitor = Process.monitor(pid)
 
         with :ok <- maybe_start_progress(socket, false),
-             :ok <- arm_socket(socket) do
+             :ok <- arm_socket(socket),
+             :ok <- send_replay(socket, frames) do
           stream_standalone(socket, pid, monitor, opts)
         end
 
@@ -1192,7 +1200,21 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
 
       {:error, :closed} ->
         send_response(socket, basic_error(404, "Session not found", -32_001), false)
+
+      {:error, :cursor_unavailable} ->
+        response = basic_error(410, "Event cursor unavailable")
+        response = update_in(response.headers, &[{"cache-control", "no-store"} | &1])
+        send_response(socket, response, false)
     end
+  end
+
+  defp send_replay(socket, frames) do
+    Enum.reduce_while(frames, :ok, fn frame, :ok ->
+      case :gen_tcp.send(socket, StreamableHTTP.replay_frame(frame)) do
+        :ok -> {:cont, :ok}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
   end
 
   defp stream_standalone(socket, pid, monitor, opts) do
@@ -1201,8 +1223,11 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
     receive do
       {:mcp_session_message, ^pid, ref, message} ->
         result = send_sse_message(socket, message)
-        send(pid, {:mcp_session_written, ref, result})
-        if result == :ok, do: stream_standalone(socket, pid, monitor, opts), else: :ok
+        standalone_written(result, socket, pid, ref, monitor, opts)
+
+      {:mcp_session_event, ^pid, ref, frame} ->
+        result = :gen_tcp.send(socket, StreamableHTTP.replay_frame(frame))
+        standalone_written(result, socket, pid, ref, monitor, opts)
 
       {:DOWN, ^monitor, :process, ^pid, _reason} ->
         :ok
@@ -1225,6 +1250,11 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
           {:error, _reason} -> :ok
         end
     end
+  end
+
+  defp standalone_written(result, socket, pid, ref, monitor, opts) do
+    send(pid, {:mcp_session_written, ref, result})
+    if result == :ok, do: stream_standalone(socket, pid, monitor, opts), else: :ok
   end
 
   defp serve_subscription(
@@ -1428,6 +1458,7 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
   defp reason_phrase(411), do: "Length Required"
   defp reason_phrase(413), do: "Content Too Large"
   defp reason_phrase(409), do: "Conflict"
+  defp reason_phrase(410), do: "Gone"
   defp reason_phrase(415), do: "Unsupported Media Type"
   defp reason_phrase(431), do: "Request Header Fields Too Large"
   defp reason_phrase(500), do: "Internal Server Error"
