@@ -214,7 +214,10 @@ defmodule Snodo.Transport.Plug do
         send_response(conn, response, opts)
 
       {:standalone, session} ->
-        serve_standalone(conn, session, opts)
+        serve_standalone(conn, session, :legacy, opts)
+
+      {:standalone, session, cursor} ->
+        serve_standalone(conn, session, cursor, opts)
 
       {:ok, prepared} ->
         prepared = put_in(prepared.transport.metadata[:auth], auth)
@@ -231,13 +234,16 @@ defmodule Snodo.Transport.Plug do
 
   # The session's standalone stream: list changes and resource updates, each
   # acknowledged to the session once written.
-  defp serve_standalone(conn, %Session{pid: pid}, opts) do
-    case Session.attach_stream(pid, self()) do
-      :ok ->
+  defp serve_standalone(conn, %Session{pid: pid}, cursor, opts) do
+    case StreamableHTTP.attach_standalone(pid, cursor) do
+      {:ok, frames} ->
         monitor = Process.monitor(pid)
 
         try do
-          conn |> progress_connection() |> stream_standalone(pid, monitor, opts) |> Conn.halt()
+          case conn |> progress_connection() |> write_replay(frames) do
+            {:ok, conn} -> conn |> stream_standalone(pid, monitor, opts) |> Conn.halt()
+            {:error, conn} -> Conn.halt(conn)
+          end
         after
           Process.demonitor(monitor, [:flush])
         end
@@ -247,21 +253,30 @@ defmodule Snodo.Transport.Plug do
 
       {:error, :closed} ->
         send_resp_error(conn, 404, -32_001, "Session not found")
+
+      {:error, :cursor_unavailable} ->
+        conn
+        |> Conn.put_resp_header("cache-control", "no-store")
+        |> send_resp_error(410, -32_600, "Event cursor unavailable")
     end
+  end
+
+  defp write_replay(conn, frames) do
+    Enum.reduce_while(frames, {:ok, conn}, fn frame, {:ok, conn} ->
+      case Conn.chunk(conn, StreamableHTTP.replay_frame(frame)) do
+        {:ok, conn} -> {:cont, {:ok, conn}}
+        {:error, _reason} -> {:halt, {:error, conn}}
+      end
+    end)
   end
 
   defp stream_standalone(conn, pid, monitor, opts) do
     receive do
       {:mcp_session_message, ^pid, ref, message} ->
-        case Conn.chunk(conn, sse(JSON.encode!(message))) do
-          {:ok, conn} ->
-            send(pid, {:mcp_session_written, ref, :ok})
-            stream_standalone(conn, pid, monitor, opts)
+        write_standalone(conn, sse(JSON.encode!(message)), pid, ref, monitor, opts)
 
-          {:error, reason} ->
-            send(pid, {:mcp_session_written, ref, {:error, reason}})
-            conn
-        end
+      {:mcp_session_event, ^pid, ref, frame} ->
+        write_standalone(conn, StreamableHTTP.replay_frame(frame), pid, ref, monitor, opts)
 
       {:DOWN, ^monitor, :process, ^pid, _reason} ->
         conn
@@ -273,6 +288,18 @@ defmodule Snodo.Transport.Plug do
           {:ok, conn} -> stream_standalone(conn, pid, monitor, opts)
           {:error, _reason} -> conn
         end
+    end
+  end
+
+  defp write_standalone(conn, frame, pid, ref, monitor, opts) do
+    case Conn.chunk(conn, frame) do
+      {:ok, conn} ->
+        send(pid, {:mcp_session_written, ref, :ok})
+        stream_standalone(conn, pid, monitor, opts)
+
+      {:error, reason} ->
+        send(pid, {:mcp_session_written, ref, {:error, reason}})
+        conn
     end
   end
 

@@ -62,12 +62,12 @@ defmodule Snodo.Transport.PlugSessionTest do
     end
   end
 
-  setup do
+  setup tags do
     hub = start_supervised!(Hub)
     executor = :"plug_session_executor_#{System.unique_integer([:positive])}"
     manager = :"plug_session_manager_#{System.unique_integer([:positive])}"
     start_supervised!({Executor, name: executor})
-    start_supervised!({Manager, name: manager})
+    start_supervised!({Manager, name: manager, event_replay: Map.get(tags, :event_replay, false)})
 
     runtime =
       Snodo.Server.Runtime.new(
@@ -135,6 +135,47 @@ defmodule Snodo.Transport.PlugSessionTest do
     assert {404, _headers, _body} = request(port, "DELETE", session_headers(id), "")
     assert Manager.count(manager) == 0
     :gen_tcp.close(stream)
+  end
+
+  @tag event_replay: [max_events: 1]
+  test "the Plug resumes a standalone GET stream and rejects an evicted cursor", %{
+    hub: hub,
+    port: port,
+    manager: manager
+  } do
+    {200, response_headers, _body} = request(port, "POST", initialize_headers(), initialize())
+    id = header(response_headers, "mcp-session-id")
+    headers = stream_headers(id)
+
+    {socket, buffer} = open_replay_stream(port, headers)
+    {{initial, nil}, _buffer} = next_replay_event(socket, buffer)
+    disconnect_replay_stream(socket, manager, id)
+    {:ok, _report} = Hub.notify_tools_list_changed(hub)
+
+    {socket, buffer} = open_replay_stream(port, headers ++ [{"last-event-id", initial}])
+
+    {{first, %{"method" => "notifications/tools/list_changed"}}, buffer} =
+      next_replay_event(socket, buffer)
+
+    {:ok, _report} = Hub.notify_tools_list_changed(hub)
+
+    {{second, %{"method" => "notifications/tools/list_changed"}}, _buffer} =
+      next_replay_event(socket, buffer)
+
+    assert second != first
+
+    disconnect_replay_stream(socket, manager, id)
+
+    assert {410, response_headers, _} =
+             replay_refusal(port, headers ++ [{"last-event-id", initial}])
+
+    assert header(response_headers, "cache-control") == "no-store"
+
+    {200, other_headers, _body} = request(port, "POST", initialize_headers(), initialize())
+    other_id = header(other_headers, "mcp-session-id")
+
+    assert {410, _, _} =
+             request(port, "GET", stream_headers(other_id) ++ [{"last-event-id", second}], "")
   end
 
   test "a cancellation on one session does not reach another session of the same user", %{
@@ -232,6 +273,60 @@ defmodule Snodo.Transport.PlugSessionTest do
     :ok = :gen_tcp.send(socket, encoded("GET", stream_headers(id), ""))
     assert recv_until(socket, "\r\n\r\n", "") =~ "HTTP/1.1 200"
     socket
+  end
+
+  defp next_replay_event(socket, buffer) do
+    case Regex.run(~r/id: ([^\r]+)\r\n(?:event: message\r\n)?data: ?([^\r]*)\r\n\r\n/, buffer,
+           return: :index
+         ) do
+      [{start, length}, {id_start, id_length}, {data_start, data_length}] ->
+        id = binary_part(buffer, id_start, id_length)
+        data = binary_part(buffer, data_start, data_length)
+        rest = binary_part(buffer, start + length, byte_size(buffer) - start - length)
+        {{id, if(data == "", do: nil, else: JSON.decode!(data))}, rest}
+
+      nil ->
+        case :gen_tcp.recv(socket, 0, 2_000) do
+          {:ok, chunk} ->
+            next_replay_event(socket, buffer <> chunk)
+
+          {:error, reason} ->
+            flunk("stream ended before the next replay event: #{inspect(reason)}")
+        end
+    end
+  end
+
+  defp open_replay_stream(port, headers, attempts \\ 50) do
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
+    :ok = :gen_tcp.send(socket, encoded("GET", headers, ""))
+    head = recv_until(socket, "\r\n\r\n", "")
+
+    cond do
+      head =~ "HTTP/1.1 200" ->
+        {socket, head}
+
+      head =~ "HTTP/1.1 409" and attempts > 0 ->
+        :gen_tcp.close(socket)
+        open_replay_stream(port, headers, attempts - 1)
+
+      true ->
+        flunk("the standalone replay stream could not be opened: #{inspect(head)}")
+    end
+  end
+
+  defp replay_refusal(port, headers, attempts \\ 50) do
+    case request(port, "GET", headers, "") do
+      {409, _, _} when attempts > 0 -> replay_refusal(port, headers, attempts - 1)
+      response -> response
+    end
+  end
+
+  defp disconnect_replay_stream(socket, manager, id) do
+    {:ok, session} = Manager.admit(manager, id, nil)
+    %{stream: %{pid: stream}} = :sys.get_state(session.pid)
+    monitor = Process.monitor(stream)
+    :gen_tcp.close(socket)
+    assert_receive {:DOWN, ^monitor, :process, ^stream, _reason}, 2_000
   end
 
   defp request(port, method, headers, body) do
