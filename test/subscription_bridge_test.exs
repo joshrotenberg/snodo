@@ -144,14 +144,18 @@ defmodule Snodo.SubscriptionBridgeTest do
     bridge_monitor = Process.monitor(bridge)
     old_worker = worker(bridge)
     worker_monitor = Process.monitor(old_worker)
+    # The scope can exit before the monitor reaches the worker.
+    _state = :sys.get_state(old_worker)
     Process.exit(scope, :kill)
-    assert_receive {:DOWN, ^worker_monitor, :process, ^old_worker, :shutdown}
+
+    # Scope loss passes through the watcher and the bridge supervisor.
+    assert_receive {:DOWN, ^worker_monitor, :process, ^old_worker, :shutdown}, 5_000
 
     publication = Task.async(fn -> Bridge.publish(bridge, Event.tools_list_changed()) end)
     ref = publication.ref
     assert_receive {^ref, {:error, :unavailable}}
     assert_receive {:DOWN, ^ref, :process, _caller, :normal}
-    assert_receive {:DOWN, ^bridge_monitor, :process, ^bridge, :shutdown}
+    assert_receive {:DOWN, ^bridge_monitor, :process, ^bridge, :shutdown}, 5_000
 
     context = %Snodo.Context{
       protocol_version: "2026-07-28",
