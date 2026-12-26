@@ -29,7 +29,8 @@ defmodule Snodo.Session do
   list changes the server advertises and the resources the client subscribes
   to with `resources/subscribe`, and sends each event on the standalone
   stream: the `GET` stream over HTTP, or the connection over stdio. An event
-  that arrives while no standalone stream is open is dropped.
+  that arrives while no standalone stream is open is dropped unless replay
+  was enabled and a resumable GET stream has already opened.
 
   A transport passes this snapshot to the dialect. On a process-backed
   session it becomes `Snodo.Context.session`. The in-process client uses a
@@ -40,6 +41,7 @@ defmodule Snodo.Session do
   use GenServer, restart: :temporary
 
   alias Snodo.Context
+  alias Snodo.Session.Replay
   alias Snodo.Subscription
   alias Snodo.Transport.Context, as: TransportContext
 
@@ -51,7 +53,8 @@ defmodule Snodo.Session do
     :client_info,
     :log_level,
     client_capabilities: %{},
-    ready?: false
+    ready?: false,
+    event_replay?: false
   ]
 
   @type t :: %__MODULE__{
@@ -61,7 +64,8 @@ defmodule Snodo.Session do
           client_info: map() | nil,
           client_capabilities: map(),
           log_level: Snodo.Logging.level() | nil,
-          ready?: boolean()
+          ready?: boolean(),
+          event_replay?: boolean()
         }
 
   @id_bytes 24
@@ -117,6 +121,24 @@ defmodule Snodo.Session do
   """
   @spec attach_stream(pid(), pid()) :: :ok | {:error, :conflict | :closed}
   def attach_stream(pid, stream), do: call(pid, {:attach_stream, stream}, {:error, :closed})
+
+  @doc """
+  Attaches a resumable HTTP GET stream and returns the initial frames to write.
+
+  Pass `nil` for a new stream or the client's last event ID to resume one.
+  Write the returned `{id, json}` frames in order before reading live
+  messages. An empty payload carries the starting cursor. Each live
+  message arrives as `{:mcp_session_event, session_pid, ref, frame}` and
+  needs the same acknowledgement as in `attach_stream/2`.
+
+  Returns `{:error, :cursor_unavailable}` if replay is disabled or the
+  cursor is outside the retained stream. Conflict and closure have the
+  same meaning as in `attach_stream/2`.
+  """
+  @spec attach_stream(pid(), pid(), String.t() | nil) ::
+          {:ok, [{String.t(), binary()}]} | {:error, :conflict | :closed | :cursor_unavailable}
+  def attach_stream(pid, stream, cursor),
+    do: call(pid, {:attach_replay_stream, stream, cursor}, {:error, :closed})
 
   @doc false
   # Allocates the ID of a server-to-client request whose answer goes to the
@@ -180,6 +202,9 @@ defmodule Snodo.Session do
       ready?: false,
       stream: nil,
       writing: nil,
+      event_replay: Keyword.get(opts, :event_replay),
+      replay: nil,
+      replay_timer: nil,
       outgoing: %{},
       next_id: 1,
       tracked: %{},
@@ -284,7 +309,21 @@ defmodule Snodo.Session do
 
   def handle_call({:attach_stream, stream}, _from, state) do
     state = %{state | stream: %{pid: stream, monitor: Process.monitor(stream)}}
-    {:reply, :ok, state}
+    {:reply, :ok, set_replay(state, nil)}
+  end
+
+  def handle_call({:attach_replay_stream, _stream, _cursor}, _from, %{stream: %{}} = state),
+    do: {:reply, {:error, :conflict}, state}
+
+  def handle_call({:attach_replay_stream, stream, cursor}, _from, state) do
+    with true <- replay_enabled?(state),
+         {:ok, replay, frames} <- open_replay(state, cursor) do
+      state = %{state | stream: %{pid: stream, monitor: Process.monitor(stream)}}
+      {:reply, {:ok, frames}, set_replay(state, replay)}
+    else
+      {:error, replay} -> {:reply, {:error, :cursor_unavailable}, set_replay(state, replay)}
+      _unavailable -> {:reply, {:error, :cursor_unavailable}, state}
+    end
   end
 
   def handle_call(:open_request, {caller, _tag}, state) do
@@ -340,6 +379,11 @@ defmodule Snodo.Session do
 
   def handle_info({:mcp_session_idle, _stale}, state), do: {:noreply, state}
 
+  def handle_info({:mcp_replay_expiry, token}, %{replay_timer: {_timer, _expiry, token}} = state) do
+    replay = Replay.prune(state.replay, System.monotonic_time(:millisecond))
+    {:noreply, set_replay(%{state | replay_timer: nil}, replay)}
+  end
+
   def handle_info({:mcp_session_written, ref, result}, %{writing: ref} = state) do
     state = %{state | writing: nil}
 
@@ -392,12 +436,18 @@ defmodule Snodo.Session do
       client_info: state.client_info,
       client_capabilities: state.client_capabilities,
       log_level: state.log_level,
-      ready?: state.ready?
+      ready?: state.ready?,
+      event_replay?: replay_enabled?(state)
     }
   end
 
+  # Detaching grants demand only for a write that was holding it. Otherwise
+  # the worker already has a pending pull.
+  defp handle_down(%{stream: %{monitor: monitor}, writing: nil} = state, monitor),
+    do: detach_stream(state)
+
   defp handle_down(%{stream: %{monitor: monitor}} = state, monitor),
-    do: state |> Map.put(:stream, nil) |> Map.put(:writing, nil) |> continue_subscription()
+    do: state |> detach_stream() |> continue_subscription()
 
   defp handle_down(%{subscription: %{monitor: monitor} = entry} = state, monitor) do
     close_subscription(%{entry | worker: nil}, {:error, :worker_down})
@@ -571,11 +621,75 @@ defmodule Snodo.Session do
   defp handle_event(state, :closed), do: stop_subscription(state, :complete)
   defp handle_event(state, {:error, reason}), do: stop_subscription(state, {:error, reason})
 
+  defp replay_enabled?(state),
+    do: state.version == "2025-11-25" and not is_nil(state.event_replay)
+
+  defp open_replay(state, nil) do
+    {replay, frame} = Replay.start(state.event_replay, System.monotonic_time(:millisecond))
+    {:ok, replay, [frame]}
+  end
+
+  defp open_replay(%{replay: nil}, _cursor), do: :error
+
+  defp open_replay(state, cursor),
+    do: Replay.after_cursor(state.replay, cursor, System.monotonic_time(:millisecond))
+
+  defp set_replay(state, replay) do
+    state = %{state | replay: replay}
+    expiry = Replay.next_expiry(replay)
+
+    case state.replay_timer do
+      {_timer, ^expiry, _token} ->
+        state
+
+      nil ->
+        %{state | replay_timer: schedule_replay_expiry(expiry)}
+
+      {timer, _old_expiry, _token} ->
+        _remaining = Process.cancel_timer(timer)
+        %{state | replay_timer: schedule_replay_expiry(expiry)}
+    end
+  end
+
+  defp schedule_replay_expiry(nil), do: nil
+
+  defp schedule_replay_expiry(expiry) do
+    token = make_ref()
+    delay = max(expiry - System.monotonic_time(:millisecond), 0)
+    timer = Process.send_after(self(), {:mcp_replay_expiry, token}, min(delay, 4_294_967_295))
+    {timer, expiry, token}
+  end
+
+  defp write_standalone(%{replay: %Replay{} = replay} = state, notification) do
+    case encode_replay_notification(notification) do
+      {:ok, json} ->
+        {replay, frame} = Replay.append(replay, json, System.monotonic_time(:millisecond))
+        state |> set_replay(replay) |> deliver_replay_frame(frame)
+
+      :error ->
+        stop_subscription(state, {:error, :invalid_event})
+    end
+  end
+
   defp write_standalone(%{stream: nil} = state, _notification), do: continue_subscription(state)
 
   defp write_standalone(%{stream: %{pid: pid}} = state, notification) do
     ref = make_ref()
     send(pid, {:mcp_session_message, self(), ref, notification})
+    %{state | writing: ref}
+  end
+
+  defp encode_replay_notification(notification) do
+    {:ok, JSON.encode!(notification)}
+  rescue
+    _error in [ArgumentError, ErlangError, Protocol.UndefinedError] -> :error
+  end
+
+  defp deliver_replay_frame(%{stream: nil} = state, _frame), do: continue_subscription(state)
+
+  defp deliver_replay_frame(%{stream: %{pid: pid}} = state, frame) do
+    ref = make_ref()
+    send(pid, {:mcp_session_event, self(), ref, frame})
     %{state | writing: ref}
   end
 

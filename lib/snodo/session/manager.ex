@@ -27,6 +27,10 @@ defmodule Snodo.Session.Manager do
       response, or an open stream before it ends, default 1,800,000 (30
       minutes). A request for an ended session gets 404, and the client
       initializes again. `:infinity` keeps sessions until `DELETE` or shutdown.
+    * `:event_replay` - bounded replay for 2025-11-25 HTTP GET streams,
+      disabled by default. Pass `true` for 64 events, 262,144 bytes of JSON
+      payloads, and 60,000 ms of retention per session, or a keyword list
+      with `:max_events`, `:max_bytes`, and `:ttl_ms` to override those limits.
     * `:registry` - a `Snodo.Session.Registry` module or `{module, options}`.
       Defaults to `Snodo.Session.Registry.Local`.
     * `:principal` - a function of one argument that maps a request's auth
@@ -45,12 +49,13 @@ defmodule Snodo.Session.Manager do
 
   alias Snodo.Session
   alias Snodo.Session.Registry
+  alias Snodo.Session.Replay
 
   @default_max_sessions 1_024
   @default_idle_timeout 1_800_000
 
   @enforce_keys [:supervisor, :registry, :idle_timeout, :max_sessions, :principal]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [event_replay: nil]
 
   @typedoc "The configuration of a running manager, as `config/1` returns it."
   @type t :: %__MODULE__{
@@ -58,13 +63,16 @@ defmodule Snodo.Session.Manager do
           registry: {module(), term()},
           idle_timeout: pos_integer() | :infinity,
           max_sessions: pos_integer(),
-          principal: (term() -> term())
+          principal: (term() -> term()),
+          event_replay:
+            %{max_events: pos_integer(), max_bytes: pos_integer(), ttl_ms: pos_integer()} | nil
         }
 
   @doc "Starts a manager. See the module documentation for the options."
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) when is_list(opts) do
     validate!(opts)
+    opts = Keyword.update(opts, :event_replay, nil, &Replay.options!/1)
     GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
   end
 
@@ -106,6 +114,7 @@ defmodule Snodo.Session.Manager do
        principal: config.principal.(auth),
        registry: config.registry,
        idle_timeout: config.idle_timeout,
+       event_replay: config.event_replay,
        owner: self()}
 
     case DynamicSupervisor.start_child(config.supervisor, spec) do
@@ -158,7 +167,8 @@ defmodule Snodo.Session.Manager do
         registry: {module, options},
         idle_timeout: Keyword.get(opts, :idle_timeout, @default_idle_timeout),
         max_sessions: Keyword.get(opts, :max_sessions, @default_max_sessions),
-        principal: Keyword.get(opts, :principal, &default_principal/1)
+        principal: Keyword.get(opts, :principal, &default_principal/1),
+        event_replay: Keyword.get(opts, :event_replay)
       }
 
       {:ok, %{config: config, registry: registry_pid}}
