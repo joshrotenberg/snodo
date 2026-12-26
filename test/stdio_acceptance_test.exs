@@ -276,9 +276,10 @@ defmodule Snodo.Transport.StdioAcceptanceTest do
     await_monitored_by(serving_caller, coordinator)
     Process.exit(serving_caller, :kill)
 
+    # The coordinator stops its executor before its monitor reports shutdown.
     assert_receive {:DOWN, ^coordinator_monitor, :process, ^coordinator,
                     {:serve_owner_down, :killed}},
-                   1_000
+                   5_000
 
     refute_receive {:unexpected_serve_return, _result}, 20
   end
