@@ -13,18 +13,22 @@ defmodule Snodo.Extension do
   and skips `server_settings/1`. To keep a module installed but inert, omit
   its ID from that map's `"extensions"` entries.
 
-  Extension-owned routes deliberately cover top-level client-to-server
-  requests only. An optional `around_dispatch/4` callback can wrap core
+  Extension-owned routes cover top-level client-to-server requests. A
+  `Snodo.Extension.Method` can opt into `client_capability: :optional` to
+  accept an omitted client declaration when the server advertises the
+  extension. `Snodo.Context.extensions` records the result of successful
+  negotiation.
+
+  An optional `around_dispatch/4` callback can wrap core
   protocol execution for an advertised, exact-version-compatible extension.
   Its continuation accepts a request context, allowing middleware to pass a
   derived immutable context to the next extension and ultimately the core
   handler. Middleware also runs before peer negotiation succeeds, and can
   inspect `Snodo.Context.extensions` to distinguish negotiated requests.
 
-  An optional `missing_capability_error/2` callback can customize the error for
-  an extension-owned method when the server advertised the extension but the
-  client did not. Extensions without the callback retain method-not-found
-  behavior.
+  For methods that require a client declaration, `missing_capability_error/2`
+  can customize the error when the server advertised the extension and the
+  client omitted it. The default is method not found.
 
   An optional `transport_policy/2` callback can adapt the selected protocol's
   transport policy for an extension-owned route. The callback is considered
