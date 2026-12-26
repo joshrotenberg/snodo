@@ -1,0 +1,134 @@
+defmodule Snodo.Extensions.Events do
+  @moduledoc """
+  Poll delivery for the MCP Events extension on protocol 2026-07-28.
+
+  Install the entry returned by `extension/1` on a runtime. The catalog
+  advertises event types, and the application owns their data, authorization
+  and cursor semantics. See the package README for the source contract.
+  """
+
+  @behaviour Snodo.Extension
+
+  alias Snodo.Context
+  alias Snodo.Error
+  alias Snodo.Extension.Method
+  alias Snodo.Extensions.Events.Catalog
+  alias Snodo.Extensions.Events.Poll
+  alias Snodo.Extensions.Events.Wire
+  alias Snodo.Pagination
+
+  @version "2026-07-28"
+  @id "io.modelcontextprotocol/events"
+
+  @doc """
+  Builds an entry for `Snodo.Server.Runtime`.
+
+  Each entry in `:events` is a descriptor paired with callbacks. A poll
+  callback receives the validated request and `Snodo.Context`. The required
+  authorization callback decides access for the requested arguments before
+  the source runs. An optional visibility callback filters the catalog.
+
+  `:page_size` and `:max_events` default to 100. `:validator` defaults to
+  `Snodo.Schema.Validator.Basic`.
+  """
+  @spec extension(keyword()) :: {module(), map()}
+  def extension(opts) do
+    max_events = Keyword.get(opts, :max_events, 100)
+    validator = Keyword.get(opts, :validator, Snodo.Schema.Validator.Basic)
+
+    unless is_integer(max_events) and max_events > 0 do
+      raise ArgumentError, "Events max_events must be a positive integer"
+    end
+
+    unless is_atom(validator) and Code.ensure_loaded?(validator) and
+             function_exported?(validator, :validate, 2) do
+      raise ArgumentError, "Events validator must export validate/2"
+    end
+
+    {__MODULE__,
+     %{
+       catalog: opts |> Keyword.fetch!(:events) |> Catalog.new(),
+       pagination: Pagination.new(page_size: Keyword.get(opts, :page_size, 100)),
+       max_events: max_events,
+       validator: validator
+     }}
+  end
+
+  @impl true
+  def id, do: @id
+
+  @impl true
+  def server_settings(%{catalog: _catalog}), do: %{}
+
+  def server_settings(_options) do
+    raise ArgumentError, "Install Events with Snodo.Extensions.Events.extension/1"
+  end
+
+  @impl true
+  def methods do
+    [
+      Method.new!(
+        protocol_version: @version,
+        name: "events/list",
+        operation: :list,
+        params: :optional,
+        client_capability: :optional
+      ),
+      Method.new!(
+        protocol_version: @version,
+        name: "events/poll",
+        operation: :poll,
+        client_capability: :optional
+      )
+    ]
+  end
+
+  @impl true
+  def negotiate(_client, server), do: {:ok, server}
+
+  @impl true
+  def validate_operation(:list, _params, _context), do: :ok
+  def validate_operation(:poll, params, _context), do: Poll.validate_request(params)
+
+  @impl true
+  def dispatch(:list, params, context) do
+    %{catalog: catalog, pagination: pagination} = options(context)
+    Catalog.list(catalog, params, context, pagination)
+  end
+
+  def dispatch(:poll, params, context) do
+    %{catalog: catalog, max_events: max_events, validator: validator} = options(context)
+    Poll.run(catalog, params, context, max_events, validator)
+  end
+
+  @impl true
+  def shape_result(_operation, result, _context), do: result.value
+
+  @impl true
+  def shape_error(error, _context) do
+    shaped = Error.to_json_rpc(error)
+
+    if Wire.valid?(shaped) do
+      shaped
+    else
+      Error.to_json_rpc(Error.internal("Invalid Events error"))
+    end
+  end
+
+  @impl true
+  def transport_policy(%Snodo.Envelope{method: "events/poll"}, policy) do
+    %{
+      policy
+      | required_headers: Enum.uniq(["mcp-name" | policy.required_headers]),
+        mirrored_headers:
+          Map.put(policy.mirrored_headers, "mcp-name", %{
+            path: ["params", "name"],
+            encoding: :base64_sentinel
+          })
+    }
+  end
+
+  def transport_policy(_envelope, policy), do: policy
+
+  defp options(%Context{extension_options: options}), do: Map.fetch!(options, @id)
+end
