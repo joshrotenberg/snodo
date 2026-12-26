@@ -39,6 +39,13 @@ lookup, authorization, and argument checks as a direct call.
 
 See `examples/06_custom_extension.exs`.
 
+For extension methods that define a long-lived response stream, open the
+application source with `Snodo.Subscription.open_request/3` and return it
+with `Snodo.Result.subscription/1`. The formatter supplies the acknowledgement
+and notification bodies. The transport writes them with the parent request
+ID and closes the source on completion, cancellation, or disconnect. For
+Streamable HTTP, select `stream_mode: :sse` in `transport_policy/2`.
+
 ## Extension maturity
 
 [SEP-3392](https://modelcontextprotocol.io/seps/3392-extension-lifecycle) defines

@@ -3,7 +3,7 @@ defmodule Snodo.Extensions.Events.Poll do
 
   alias Snodo.Error
   alias Snodo.Extensions.Events.Catalog
-  alias Snodo.Extensions.Events.Wire
+  alias Snodo.JSONValue
   alias Snodo.Result
   alias Snodo.Transport.StreamableHTTP
 
@@ -141,7 +141,7 @@ defmodule Snodo.Extensions.Events.Poll do
        )
        when is_binary(id) and byte_size(id) > 0 and is_binary(timestamp) and is_map(data) do
     with {:ok, datetime, _offset} <- DateTime.from_iso8601(timestamp),
-         true <- is_map(Map.get(event, "_meta", %{})) and Wire.valid?(event),
+         true <- is_map(Map.get(event, "_meta", %{})) and JSONValue.valid_utf8?(event),
          :ok <- validator.validate(data, schema) do
       {:ok, DateTime.to_unix(datetime, :millisecond)}
     else

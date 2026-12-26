@@ -124,6 +124,7 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
   alias Snodo.Session
   alias Snodo.Session.Manager, as: SessionManager
   alias Snodo.Subscription
+  alias Snodo.Subscription.RequestOwner
   alias Snodo.Transport.StreamableHTTP
   alias Snodo.Transport.StreamableHTTP.Card
   alias Snodo.Transport.StreamableHTTP.Request
@@ -509,6 +510,18 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
         {:response, response} -> {response, nil}
       end
 
+    case response do
+      {:subscription_stream, stream_response, worker, response_started?} ->
+        # A stream ends the connection. Drop any pipelined bytes that might
+        # still reference the request body before serving it.
+        serve_subscription(socket, stream_response, worker, opts.server_ref, response_started?)
+
+      response ->
+        continue_requests(socket, peer, opts, count, response, next)
+    end
+  end
+
+  defp continue_requests(socket, peer, opts, count, response, next) do
     keep? =
       match?({:keep, _leftover}, next) and
         match?(%Response{status: status} when status in [200, 202], response) and
@@ -561,7 +574,8 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
     prepared = with_auth(prepared, auth, opts.request_gate)
     sink = Progress.sink(self())
     prepared = install_progress(prepared, sink)
-    prepared = put_in(prepared.transport.metadata[:subscription_owner], self())
+    subscription_owner = if prepared.policy.stream_mode == :sse, do: RequestOwner.start(self())
+    prepared = put_in(prepared.transport.metadata[:subscription_owner], subscription_owner)
     opts = Map.merge(opts, %{progress: Progress.state(sink), progress_started?: false})
 
     work = fn cancellation ->
@@ -610,6 +624,7 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
           )
       end
     after
+      RequestOwner.stop(subscription_owner)
       Progress.close(sink)
       untrack_request(tracked, opts.cancel_ref)
     end
@@ -771,6 +786,13 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
   defp finish_execution(socket, %Response{body: body}, %{progress_started?: true}) do
     _send_result = :gen_tcp.send(socket, ["data: ", body, "\r\n\r\n"])
     nil
+  end
+
+  defp finish_execution(_socket, %StreamResponse{} = response, opts) do
+    # The worker takes ownership before the pending request ends. The socket
+    # will serve it after the execution stack releases the request body.
+    worker = Subscription.start_notification_worker(response.subscription, self())
+    {:subscription_stream, response, worker, opts.progress_started?}
   end
 
   defp finish_execution(_socket, response, _opts), do: response
@@ -1169,10 +1191,6 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
   defp maybe_send_response(socket, %Response{} = response, _opts, keep?),
     do: send_response(socket, response, keep?)
 
-  defp maybe_send_response(socket, %StreamResponse{} = response, opts, _keep?) do
-    serve_subscription(socket, response, opts.server_ref)
-  end
-
   defp maybe_send_response(socket, {:standalone, session}, opts, _keep?) do
     serve_standalone(socket, session, :legacy, opts)
   end
@@ -1265,15 +1283,13 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
   defp serve_subscription(
          socket,
          %StreamResponse{subscription: subscription} = response,
-         server_ref
+         {worker, monitor},
+         server_ref,
+         response_started?
        ) do
-    # The guard already watches this process before the handoff. Start the
-    # worker before the first write, which can block for the socket's send timeout.
-    {worker, monitor} = Subscription.start_worker(subscription, self())
-
     case Subscription.acknowledgement(subscription) do
       {:ok, acknowledgement} ->
-        with :ok <- send_stream_headers(socket, response),
+        with :ok <- start_subscription_response(socket, response, response_started?),
              :ok <- send_sse_message(socket, acknowledgement),
              :ok <- arm_socket(socket) do
           :ok = Subscription.continue(worker)
@@ -1292,6 +1308,11 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
         stop_subscription(subscription, worker, monitor, {:error, reason})
     end
   end
+
+  defp start_subscription_response(_socket, _response, true), do: :ok
+
+  defp start_subscription_response(socket, response, false),
+    do: send_stream_headers(socket, response)
 
   defp stream_subscription(socket, subscription, worker, monitor, stream) do
     server_ref = stream.server_ref
@@ -1323,26 +1344,13 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
     end
   end
 
-  defp handle_stream_outcome(
-         socket,
-         subscription,
-         worker,
-         monitor,
-         stream,
-         {:ok, event}
-       ) do
-    case Subscription.notification(subscription, event) do
-      {:ok, notification} ->
-        result = send_sse_message(socket, notification)
-        continue_source(result, socket, subscription, worker, monitor, stream)
+  defp handle_stream_outcome(socket, subscription, worker, monitor, stream, {:ok, notification}) do
+    result = send_sse_message(socket, notification)
+    continue_source(result, socket, subscription, worker, monitor, stream)
+  end
 
-      :drop ->
-        continue_source(:ok, socket, subscription, worker, monitor, stream)
-
-      {:error, error} ->
-        _send_result = send_sse_message(socket, Subscription.failure(subscription, error))
-        stop_subscription(subscription, worker, monitor, {:error, error})
-    end
+  defp handle_stream_outcome(socket, subscription, worker, monitor, stream, :drop) do
+    continue_source(:ok, socket, subscription, worker, monitor, stream)
   end
 
   defp handle_stream_outcome(

@@ -103,6 +103,7 @@ defmodule Snodo.Transport.Stdio do
   alias Snodo.Session
   alias Snodo.Session.Exchange
   alias Snodo.Subscription
+  alias Snodo.Subscription.RequestOwner
   alias Snodo.Transport.Context, as: TransportContext
   alias Snodo.Transport.Stdio.Framing
   alias Snodo.Transport.Stdio.LoggerRedirect
@@ -358,7 +359,11 @@ defmodule Snodo.Transport.Stdio do
           |> Map.put(:executions_by_ref, executions_by_ref)
           |> delete_execution_id(entry.id, reference)
 
-        handle_execution_outcome(state, entry, outcome)
+        try do
+          handle_execution_outcome(state, entry, outcome)
+        after
+          RequestOwner.stop(entry.subscription_owner)
+        end
     end
   end
 
@@ -450,6 +455,7 @@ defmodule Snodo.Transport.Stdio do
   def terminate(_reason, state) do
     Enum.each(state.executions_by_ref, fn {_reference, entry} ->
       Progress.close(entry.progress.sink)
+      RequestOwner.stop(entry.subscription_owner)
     end)
 
     Enum.each(state.executions_by_ref, fn {_reference, entry} ->
@@ -475,6 +481,7 @@ defmodule Snodo.Transport.Stdio do
   defp fail_pending_executions(state, reason) do
     Enum.each(state.executions_by_ref, fn {_reference, entry} ->
       :ok = Progress.close(entry.progress.sink)
+      RequestOwner.stop(entry.subscription_owner)
 
       write_execution_outcome(
         state.writer,
@@ -563,10 +570,15 @@ defmodule Snodo.Transport.Stdio do
     runtime = state.runtime
     output = state.output
     sink = Progress.sink(self())
+    subscription_owner = if not is_nil(id), do: RequestOwner.start(self())
 
     metadata =
       put_session(
-        %{progress_sink: sink, subscription_owner: self(), log_level: state.log_level},
+        %{
+          progress_sink: sink,
+          subscription_owner: subscription_owner,
+          log_level: state.log_level
+        },
         state,
         message
       )
@@ -593,7 +605,8 @@ defmodule Snodo.Transport.Stdio do
             key: key,
             message: message,
             transport: transport,
-            progress: Progress.state(sink)
+            progress: Progress.state(sink),
+            subscription_owner: subscription_owner
           }
 
           Map.put(executions, reference, entry)
@@ -601,6 +614,8 @@ defmodule Snodo.Transport.Stdio do
         |> maybe_put_execution_id(id, reference)
 
       {:error, :overloaded} ->
+        RequestOwner.stop(subscription_owner)
+
         write_rejection(
           state.writer,
           runtime,
@@ -612,6 +627,8 @@ defmodule Snodo.Transport.Stdio do
         state
 
       {:error, :duplicate_key} ->
+        RequestOwner.stop(subscription_owner)
+
         write_rejection(
           state.writer,
           runtime,
@@ -623,6 +640,8 @@ defmodule Snodo.Transport.Stdio do
         state
 
       {:error, {:executor_unavailable, reason}} ->
+        RequestOwner.stop(subscription_owner)
+
         write_rejection(
           state.writer,
           runtime,
@@ -655,8 +674,12 @@ defmodule Snodo.Transport.Stdio do
       :error ->
         with {:ok, reference} <- Map.fetch(state.executions_by_id, request_id),
              {:ok, %{key: key} = entry} <- Map.fetch(state.executions_by_ref, reference),
-             :ok <- cancel_execution(state.executor, key, reason) do
+             outcome when outcome in [:ok, {:error, :not_found}] <-
+               cancel_execution(state.executor, key, reason) do
+          # A completed execution's result may still be in our mailbox.
+          # Close its pending owner before discarding that result.
           :ok = Progress.close(entry.progress.sink)
+          RequestOwner.stop(entry.subscription_owner, {:cancelled, reason})
 
           state
           |> Map.update!(:executions_by_ref, &Map.delete(&1, reference))
@@ -857,9 +880,9 @@ defmodule Snodo.Transport.Stdio do
   end
 
   defp start_acknowledged_subscription(state, subscription, acknowledgement) do
-    # The guard already watches the coordinator before this handoff. Start the
-    # worker before the acknowledgement write, which can wait up to `:write_timeout`.
-    {worker, monitor} = Subscription.start_worker(subscription, self())
+    # Transfer ownership before writing the acknowledgement, which can wait up
+    # to `:write_timeout`.
+    {worker, monitor} = Subscription.start_notification_worker(subscription, self())
 
     case write_progress(state.writer, acknowledgement) do
       :ok ->
@@ -881,26 +904,17 @@ defmodule Snodo.Transport.Stdio do
     end
   end
 
-  defp handle_subscription_outcome(state, id, {:ok, event}) do
-    %{subscription: subscription, worker: worker} = Map.fetch!(state.subscriptions_by_id, id)
+  defp handle_subscription_outcome(state, id, {:ok, notification}) do
+    %{worker: worker} = Map.fetch!(state.subscriptions_by_id, id)
+    write_response(state.writer, notification)
+    :ok = Subscription.continue(worker)
+    {:noreply, state}
+  end
 
-    case Subscription.notification(subscription, event) do
-      {:ok, notification} ->
-        write_response(state.writer, notification)
-        :ok = Subscription.continue(worker)
-        {:noreply, state}
-
-      :drop ->
-        :ok = Subscription.continue(worker)
-        {:noreply, state}
-
-      {:error, error} ->
-        write_response(state.writer, Subscription.failure(subscription, error))
-
-        state
-        |> remove_subscription(id, {:error, error})
-        |> maybe_stop()
-    end
+  defp handle_subscription_outcome(state, id, :drop) do
+    %{worker: worker} = Map.fetch!(state.subscriptions_by_id, id)
+    :ok = Subscription.continue(worker)
+    {:noreply, state}
   end
 
   defp handle_subscription_outcome(state, id, :closed) do

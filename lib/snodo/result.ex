@@ -232,7 +232,7 @@ defmodule Snodo.Result do
     %__MODULE__{kind: :input_required, value: value, metadata: Keyword.get(opts, :metadata, %{})}
   end
 
-  @doc false
+  @doc "Returns a subscription opened for this request, including an extension request stream."
   @spec subscription(Snodo.Subscription.t()) :: t()
   def subscription(%Snodo.Subscription{} = subscription) do
     %__MODULE__{kind: :subscription, value: subscription}

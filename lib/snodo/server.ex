@@ -641,6 +641,23 @@ defmodule Snodo.Server do
     end
   end
 
+  defp shape_route_result(
+         _runtime,
+         _protocol,
+         {:extension, _route},
+         %Result{kind: :subscription, value: %Subscription{framing: framing} = stream},
+         context
+       )
+       when not is_nil(framing) do
+    if stream.id == context.request_id do
+      {:ok, {:subscription, stream}}
+    else
+      error = Error.internal("Request stream has the wrong request ID")
+      :ok = Subscription.close(stream, {:error, error})
+      {:error, error}
+    end
+  end
+
   defp shape_route_result(runtime, _protocol, {:extension, route}, result, context) do
     ExtensionRegistry.shape_result(runtime.extension_registry, route, result, context)
   end

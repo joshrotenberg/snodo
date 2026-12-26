@@ -76,6 +76,19 @@ defmodule Snodo.JSONValue do
 
   def valid?(_value), do: false
 
+  @doc "Checks JSON shape and UTF-8 encoding of keys and string values."
+  @spec valid_utf8?(term()) :: boolean()
+  def valid_utf8?(value) when is_binary(value), do: String.valid?(value)
+  def valid_utf8?(value) when is_list(value), do: Enum.all?(value, &valid_utf8?/1)
+
+  def valid_utf8?(value) when is_map(value) and not is_struct(value) do
+    Enum.all?(value, fn {key, nested} ->
+      is_binary(key) and String.valid?(key) and valid_utf8?(nested)
+    end)
+  end
+
+  def valid_utf8?(value), do: valid?(value)
+
   @doc """
   Converts an Elixir term into a JSON value, raising when it cannot.
 
