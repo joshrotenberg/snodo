@@ -78,6 +78,10 @@ defmodule Snodo.Extensions.Events.Webhook.Message do
     end
   end
 
+  @doc false
+  @spec valid_secret?(term()) :: boolean()
+  def valid_secret?(secret), do: match?({:ok, _key}, decode_secret(secret))
+
   defp validate_subscription_id(id) when is_binary(id) do
     if Regex.match?(~r/\A[!-~]+\z/, id), do: :ok, else: {:error, :invalid_subscription_id}
   end
