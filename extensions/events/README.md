@@ -122,7 +122,44 @@ During secret rotation pass `previous_secret: old_secret` to `sign/3` for
 a second signature. The encoded body limit is 256 KiB.
 [SEP-3415 signature scheme](https://modelcontextprotocol.io/seps/3415-events-extension#webhook-security)
 
-The application chooses the verified callback URL and owns HTTP delivery.
+### Verified webhook subscriptions
+
+`Snodo.Extensions.Events.Webhook.SubscriptionKey` derives a stable ID
+from the authenticated principal, exact HTTPS URL, event name, and
+canonical JSON arguments. The encoded key limit is 16 KiB.
+Numeric arguments must be within ±(2^53 - 1), the interoperable
+JSON range. Otherwise the key returns `{:error, :invalid_key}`.
+Identity compares decoded values, so fractional literals that decode to
+the same binary64 number share an identity.
+
+`Snodo.Extensions.Events.Webhook.SubscriptionStore` holds finite leases
+in memory. Start it under supervision. Authenticate and authorize the
+caller and verify the callback before calling `put_verified/4`.
+
+```elixir
+alias Snodo.Extensions.Events.Webhook.{SubscriptionKey, SubscriptionStore}
+
+{:ok, key} = SubscriptionKey.new(principal, verified_url, event_name, arguments)
+{:ok, _action, record} = SubscriptionStore.put_verified(store, key, secret, ttl_ms)
+```
+
+The store grants one hour when the TTL is omitted or nil and clamps
+explicit suggestions to one minute through one hour. The returned
+`refresh_before` is the grant. Creation and refresh use the same scoped
+key. A refresh with a changed secret retains the previous one for five
+minutes or until the lease expires. Call `SubscriptionStore.sign/3`
+with the record held when the delivery was queued and the same message
+on each attempt. It uses the live lease's latest secrets and rejects
+attempts for an expired or replaced lease.
+
+The default capacity is 1,024 live subscriptions. Set `:limit` when
+starting the store to change it. A new subscription at capacity
+returns `{:error, :subscription_limit}`. Expired records are inaccessible
+and swept at one-minute intervals. Clients recreate subscriptions by
+refreshing after a store restart. The sender tracks the cursor separately
+with `Watermark`.
+
+The application owns callback verification and HTTP delivery.
 The MCP extension currently advertises poll and push sources.
 
 ## Limits and errors
