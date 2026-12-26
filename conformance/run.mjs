@@ -76,14 +76,17 @@ const { leg } = lane;
 const revision = lane.revision ?? lane.specVersion;
 const requirementSet = lane.revision ? requirementSets[lane.revision] : null;
 const artifact = leg === "server" ? /^server-(.+)-\d{4}-\d{2}-\d{2}T/ : /^(.+)-\d{4}-\d{2}-\d{2}T/;
-const pinned = "0.2.0-alpha.12";
+const runnerName = "@modelcontextprotocol/conformance";
 // MCP_CONFORMANCE_RUNNER points the scheduled canary at another runner build
 // (the alpha dist-tag or upstream main). The pinned lane never sets it.
 const canary = process.env.MCP_CONFORMANCE_RUNNER !== undefined;
 const runnerPackage = path.resolve(process.env.MCP_CONFORMANCE_RUNNER ??
-  path.join(here, "node_modules/@modelcontextprotocol/conformance"));
+  path.join(here, "node_modules", runnerName));
 const runnerVersion = JSON.parse(await readFile(path.join(runnerPackage, "package.json"))).version;
-if (!canary) assert.equal(runnerVersion, pinned);
+if (!canary) {
+  const { dependencies } = JSON.parse(await readFile(path.join(here, "package.json"), "utf8"));
+  assert.equal(runnerVersion, dependencies[runnerName], "installed runner differs from the package.json pin");
+}
 let manifest = null;
 let requirementsSha256 = null;
 if (requirementSet) {
