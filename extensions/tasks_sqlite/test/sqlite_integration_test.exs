@@ -422,8 +422,21 @@ defmodule Snodo.Extensions.Tasks.SQLite.IntegrationTest do
   test "a burst of Store writers through one Repo commits without busy-waiting", %{
     database: database
   } do
-    with_gate_repo(database, 1, 5, fn ->
+    pool_size = 5
+
+    with_gate_repo(database, 1, pool_size, fn ->
       store = gate_store(timeout: 30_000)
+
+      # Pool connections start asynchronously. Check them all out together so
+      # both timings measure writers against an already connected pool.
+      no_op = fn -> :ok end
+      expected = List.duplicate(:ok, pool_size)
+
+      assert ^expected =
+               checked_out_race(List.duplicate(no_op, pool_size),
+                 repo: GateRepo,
+                 ready_timeout: @race_await_ms
+               )
 
       {sequential, sequential_ms} =
         timed(fn ->
@@ -1258,12 +1271,14 @@ defmodule Snodo.Extensions.Tasks.SQLite.IntegrationTest do
     gate = make_ref()
     parent = self()
     retry_busy? = Keyword.get(opts, :retry_busy, true)
+    repo = Keyword.get(opts, :repo, LiveRepo)
+    ready_timeout = Keyword.get(opts, :ready_timeout, 2_000)
 
-    tasks = Enum.map(functions, &start_checked_out_racer(&1, parent, gate, retry_busy?))
+    tasks = Enum.map(functions, &start_checked_out_racer(repo, &1, parent, gate, retry_busy?))
 
     ready =
       Enum.map(tasks, fn _task ->
-        assert_receive {:sqlite_race_ready, ^gate, process}, 2_000
+        assert_receive {:sqlite_race_ready, ^gate, process}, ready_timeout
         process
       end)
 
@@ -1271,10 +1286,10 @@ defmodule Snodo.Extensions.Tasks.SQLite.IntegrationTest do
     Enum.map(tasks, &Task.await(&1, @race_await_ms))
   end
 
-  defp start_checked_out_racer(function, parent, gate, retry_busy?) do
+  defp start_checked_out_racer(repo, function, parent, gate, retry_busy?) do
     Task.async(fn ->
       result =
-        LiveRepo.checkout(
+        repo.checkout(
           fn ->
             send(parent, {:sqlite_race_ready, gate, self()})
 
