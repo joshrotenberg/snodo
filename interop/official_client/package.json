@@ -2,11 +2,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "npm run check:baseline && npm run check:mrtr && npm run check:progress && npm run check:oauth",
+    "check": "npm run check:baseline && npm run check:mrtr && npm run check:progress && npm run check:oauth && npm run check:events",
     "check:baseline": "node check.mjs",
     "check:mrtr": "node check_mrtr.mjs",
     "check:progress": "node check_progress.mjs",
     "check:oauth": "node check_oauth.mjs",
+    "check:events": "node check_events.mjs",
     "check:hexpm": "node check_hexpm.mjs"
   },
   "dependencies": {

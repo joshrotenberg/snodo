@@ -10,14 +10,16 @@ From the repository root:
 ```sh
 ERL_FLAGS='+S 4:4' MIX_ENV=dev mix deps.get
 ERL_FLAGS='+S 4:4' MIX_ENV=dev mix compile --warnings-as-errors
-(cd integrations/oauth && mix deps.get && mix compile --warnings-as-errors)
+(cd integrations/oauth && MIX_ENV=dev mix deps.get && MIX_ENV=dev mix compile --warnings-as-errors)
+(cd extensions/events && MIX_ENV=dev mix deps.get && MIX_ENV=dev mix compile --warnings-as-errors)
+(cd integrations/plug && MIX_ENV=dev mix deps.get && MIX_ENV=dev mix compile --warnings-as-errors)
 npm --prefix interop/official_client ci --ignore-scripts
 ERL_FLAGS='+S 4:4' npm --prefix interop/official_client run check
 ```
 
 The client requires Node.js 20 or newer. CI pins
 [Node.js 24.21.0 LTS](https://nodejs.org/en/blog/release/v24.21.0), Elixir 1.20, and
-OTP 29. The compatibility workflow runs both checks as a failing gate and uploads
+OTP 29. The compatibility workflow runs these checks as a gate and uploads
 their output as `official-client-acceptance`, including on check failures.
 
 `npm run check` runs these checks in order:
@@ -52,6 +54,15 @@ their output as `official-client-acceptance`, including on check failures.
   on a real MCP tool call. A second registration reaches the configured
   capacity, and the SDK reports HTTP 503 with `temporarily_unavailable`.
   [TypeScript SDK 2.6.0 OAuth flow](https://github.com/modelcontextprotocol/typescript-sdk/blob/v2.6.0/docs/clients/oauth.md#finish-the-flow-from-the-callback).
+- `check:events` uses the SDK's `EventsClientExtension` for catalog discovery,
+  poll and push delivery, cursor reset, and cancellation over stdio, native
+  HTTP, and Plug on Bandit. It verifies that a replacement stream can use the
+  released subscription slot and that exceeding capacity returns the SDK's
+  `resourceExhausted` error. The HTTP checks observe the SDK's `Mcp-Name` and
+  Unicode `Mcp-Param-Region` headers and send separate requests to verify that
+  delayed header and authorization refusals use JSON responses. The fixture
+  advances its watermark while idle so Plug can detect a cancelled response
+  on its next write.
 
 Successful checks print JSON summaries. An assertion or process error fails the
 command; the workflow does not suppress failures. MRTR fixtures bind HTTP to
@@ -69,6 +80,9 @@ npm run check:mrtr -- --http
 npm run check:oauth -- --native
 npm run check:oauth -- --plug
 npm run check:oauth -- --embedded
+npm run check:events -- --stdio
+npm run check:events -- --http
+npm run check:events -- --plug
 ```
 
 `SNODO_ELIXIR` selects the Elixir executable. A wrapper script should `exec`
@@ -76,7 +90,10 @@ Elixir so the fixture timeout can stop it. `SNODO_EBIN` overrides the default
 `_build/dev/lib/snodo/ebin` directory. The OAuth fixture loads every
 application under `integrations/oauth/_build/dev/lib`, or under
 `$MIX_BUILD_PATH/lib` when `MIX_BUILD_PATH` is set; `SNODO_OAUTH_BUILD` overrides
-that directory.
+that directory. The Events fixture uses
+`extensions/events/_build/dev/lib/snodo_events/ebin` and, for Plug,
+`integrations/plug/_build/dev/lib`. Set `SNODO_EVENTS_EBIN` and
+`SNODO_PLUG_BUILD` to override those paths.
 
 ## Optional target-application acceptance
 
