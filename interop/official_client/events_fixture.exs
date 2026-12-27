@@ -32,9 +32,37 @@ end
 defmodule EventsFixture do
   @moduledoc false
 
-  alias Snodo.Extensions.Events.Webhook.Message
+  alias Snodo.Extensions.Events.Webhook.{Message, SubscriptionKey, SubscriptionStore, Worker}
+  alias Snodo.Transport.StreamableHTTP.Server
 
   @behaviour Snodo.Extensions.Events.PushSource
+
+  @webhook_url "https://receiver.example.invalid/events"
+  @webhook_principal "events-interop"
+  @webhook_region "Région 1"
+  @webhook_event "counter.changed"
+  @default_webhook_ttl_ms 3_600_000
+  @reported_grant_ms 1_500
+
+  defmodule LocalPrincipal do
+    @moduledoc false
+    @behaviour Snodo.Transport.StreamableHTTP.RequestGate
+
+    @impl true
+    def init(opts, _context), do: %{"sub" => Keyword.fetch!(opts, :principal)}
+
+    @impl true
+    def check(_request, principal), do: {:ok, principal}
+  end
+
+  def runtime(extension) do
+    Snodo.Server.Runtime.new(
+      router: Snodo.Router.new(),
+      protocols: [Snodo.Protocol.V2026_07_28],
+      server_info: %{"name" => "events-acceptance", "version" => "1"},
+      extensions: [extension]
+    )
+  end
 
   def extension do
     Snodo.Extensions.Events.extension(
@@ -44,6 +72,106 @@ defmodule EventsFixture do
         {descriptor("health.changed"), [authorize: &authorize/2, poll: &poll/2]}
       ]
     )
+  end
+
+  def webhook_routes(receiver_port) when receiver_port in 1..65_535 do
+    {:ok, _apps} = Application.ensure_all_started(:inets)
+    {:ok, store} = SubscriptionStore.start_link(clock: &webhook_clock/0)
+    {:ok, workers} = DynamicSupervisor.start_link(strategy: :one_for_one)
+    starts = :atomics.new(1, [])
+
+    extension =
+      Snodo.Extensions.Events.extension(
+        events: [{descriptor(@webhook_event), [authorize: &authorize/2, webhook: true]}],
+        webhooks: [
+          store: store,
+          allowlist: [{@webhook_principal, @webhook_url}],
+          get_principal: & &1.auth["sub"],
+          open: fn record, replay, _context ->
+            :atomics.add(starts, 1, 1)
+
+            {:ok, _worker} =
+              DynamicSupervisor.start_child(
+                workers,
+                {Worker,
+                 store: store,
+                 record: record,
+                 cursor: replay["cursor"],
+                 attempt_timeout_ms: 8_000,
+                 authorize: fn _key -> :ok end,
+                 send: fn @webhook_url, attempt -> send_to_receiver(receiver_port, attempt) end}
+              )
+
+            {:ok, false}
+          end
+        ]
+      )
+
+    {:ok, listener} =
+      Server.start_link(
+        runtime: runtime(extension),
+        port: 0,
+        request_gate: {LocalPrincipal, principal: @webhook_principal}
+      )
+
+    IO.puts(JSON.encode!(%{url: Server.url(listener)}))
+
+    {:ok, key} =
+      SubscriptionKey.new(@webhook_principal, @webhook_url, @webhook_event, %{
+        "region" => @webhook_region
+      })
+
+    worker =
+      case IO.read(:stdio, :line) do
+        "emit\n" ->
+          worker = emit_webhook_event(store, key)
+          IO.puts(JSON.encode!(%{webhook_checkpoint: "after"}))
+          IO.read(:stdio, :eof)
+          worker
+
+        :eof ->
+          nil
+      end
+
+    1 = :atomics.get(starts, 1)
+    :not_found = SubscriptionStore.get(store, key)
+    if is_pid(worker), do: false = Process.alive?(worker)
+    :ok = GenServer.stop(listener)
+  end
+
+  # Keep real monotonic lease expiry. Advertise a short wall-clock grant so
+  # the SDK schedules a refresh within the fixture's time budget.
+  defp webhook_clock do
+    wall_time = System.system_time(:millisecond) - @default_webhook_ttl_ms + @reported_grant_ms
+    {System.monotonic_time(:millisecond), wall_time}
+  end
+
+  defp emit_webhook_event(store, key) do
+    {:ok, record} = SubscriptionStore.get(store, key)
+    {:ok, worker} = SubscriptionStore.worker(store, record)
+    event = occurrence("webhook-event", @webhook_region) |> Map.put("name", @webhook_event)
+    :ok = Worker.enqueue(worker, event)
+    :ok = Worker.checkpoint(worker, "after")
+    worker
+  end
+
+  # This fixture adapter routes the fixed approved URL to the test receiver.
+  # Only the port comes from the harness, and the destination is loopback.
+  defp send_to_receiver(port, %{method: :post, headers: headers, body: body}) do
+    url = ~c"http://127.0.0.1:#{port}/events"
+
+    headers =
+      for {name, value} <- headers, name != "content-type" do
+        {String.to_charlist(name), String.to_charlist(value)}
+      end
+
+    options = [autoredirect: false, connect_timeout: 1_000, timeout: 7_000]
+
+    case :httpc.request(:post, {url, headers, ~c"application/json", body}, options, []) do
+      {:ok, {{_version, status, _reason}, _headers, _body}} -> {:ok, status}
+      {:error, :timeout} -> {:error, :timeout}
+      {:error, _reason} -> {:error, :connection_refused}
+    end
   end
 
   def webhook_messages do
@@ -194,17 +322,14 @@ defmodule EventsFixture do
   end
 end
 
-runtime =
-  Snodo.Server.Runtime.new(
-    router: Snodo.Router.new(),
-    protocols: [Snodo.Protocol.V2026_07_28],
-    server_info: %{"name" => "events-acceptance", "version" => "1"},
-    extensions: [EventsFixture.extension()]
-  )
+runtime = EventsFixture.runtime(EventsFixture.extension())
 
 case System.argv() do
   ["--webhook"] ->
     IO.puts(JSON.encode!(EventsFixture.webhook_messages()))
+
+  ["--webhook-routes", port] ->
+    :ok = EventsFixture.webhook_routes(String.to_integer(port))
 
   ["--stdio"] ->
     :ok = Snodo.Transport.Stdio.serve(runtime, max_subscriptions: 1)

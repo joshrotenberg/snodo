@@ -64,7 +64,11 @@ their output as `official-client-acceptance`, including on check failures.
   advances its watermark while idle so Plug can detect a cancelled response
   on its next write. The SDK's standalone receiver verifier also checks
   signed event and control bodies, retries, secret rotation, and rejection
-  when the signed body bytes change.
+  when the signed body bytes change. A separate webhook lifecycle check uses
+  the SDK to subscribe over HTTP and receive a signed event through a
+  loopback receiver. It refreshes once while the acknowledgement is withheld
+  and again after the worker advances its safe cursor. The fixture verifies
+  that unsubscribe removes both the lease and its worker.
 
 Successful checks print JSON summaries. An assertion or process error fails the
 command; the workflow does not suppress failures. MRTR fixtures bind HTTP to
@@ -86,6 +90,7 @@ npm run check:events -- --stdio
 npm run check:events -- --http
 npm run check:events -- --plug
 npm run check:events -- --webhook
+npm run check:events -- --webhook-routes
 ```
 
 `SNODO_ELIXIR` selects the Elixir executable. A wrapper script should `exec`
