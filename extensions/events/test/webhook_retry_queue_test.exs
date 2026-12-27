@@ -26,6 +26,7 @@ defmodule Snodo.Extensions.Events.WebhookRetryQueueTest do
     assert {:ok, queue} = RetryQueue.advance(queue, "after-second")
 
     assert {:ready, first, first_message, queue} = RetryQueue.take_due(queue, 0)
+    assert RetryQueue.deadline(queue, first) == 600_000
     assert {:ready, second, second_message, queue} = RetryQueue.take_due(queue, 0)
     assert %{"eventId" => "first", "cursor" => "before"} = JSON.decode!(first_message.body)
     assert %{"eventId" => "second", "cursor" => "before"} = JSON.decode!(second_message.body)
@@ -39,6 +40,7 @@ defmodule Snodo.Extensions.Events.WebhookRetryQueueTest do
     assert {:ok, {:retry_at, 5_002}, queue} = RetryQueue.complete(queue, first, failed, 2)
     assert {:waiting, 5_002, ^queue} = RetryQueue.take_due(queue, 5_001)
     assert {:ready, retry, ^first_message, queue} = RetryQueue.take_due(queue, 5_002)
+    assert RetryQueue.deadline(queue, retry) == 600_000
     assert retry != first
     assert {:error, :unknown_attempt} = RetryQueue.complete(queue, first, :acknowledged, 5_002)
 

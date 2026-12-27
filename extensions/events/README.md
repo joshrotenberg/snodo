@@ -239,6 +239,42 @@ in its wake-up time and returns an expired worker's attempt reference so
 the owner can cancel it. Late results for an expired reference are ignored.
 [SEP-3415 webhook event delivery](https://modelcontextprotocol.io/seps/3415-events-extension#webhook-event-delivery)
 
+### Supervised delivery worker
+
+`Snodo.Extensions.Events.Webhook.Worker` owns a retry queue for a live
+lease. Start it under supervision with the store, admitted record, initial
+cursor, and the authorization and sender callbacks from `Delivery`.
+
+```elixir
+alias Snodo.Extensions.Events.Webhook.Worker
+
+options = [
+  store: store,
+  record: record,
+  cursor: initial_cursor,
+  authorize: &MyEvents.authorize_webhook_delivery/1,
+  send: &MyWebhookSender.post/2
+]
+
+{:ok, worker} = DynamicSupervisor.start_child(supervisor, {Worker, options})
+:ok = Worker.enqueue(worker, occurrence)
+:ok = Worker.checkpoint(worker, source_cursor)
+```
+
+One worker attaches to a lease on the store's node. It runs one POST at
+a time and defaults to a five-second attempt timeout. Timeouts cancel the
+attempt task and enter the retry schedule. Read the safe resume point with
+`Worker.cursor/1`.
+Set `:observer` to receive attempt decisions for reporting delivery loss.
+Refreshing a lease keeps its worker and queue. Deletion, expiry, or loss
+of the store stops the worker and cancels active work. Unsubscribe waits
+up to five seconds for the worker to stop. If shutdown is unconfirmed,
+the admission error keeps the removed record in its local cause for
+source cleanup. The worker accepts occurrences of the subscribed event
+and bounds each attempt by its remaining retry window. The application
+feeds the source and owns the HTTP sender.
+The sender propagates attempt-task cancellation to its HTTP operation.
+
 ## Limits and errors
 
 The catalog page size defaults to 100. A listing cursor expires when the
