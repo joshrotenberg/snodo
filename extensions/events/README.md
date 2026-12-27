@@ -185,8 +185,35 @@ Unauthenticated or unauthorized calls return `-32024`.
 `Admission.unsubscribe/3` only removes the authenticated principal's
 matching lease and returns `-32023` when it is absent.
 
-The application owns source lifecycle and HTTP delivery. The MCP
-extension currently advertises poll and push sources.
+### Delivery attempts
+
+`Snodo.Extensions.Events.Webhook.Delivery.attempt/4` rechecks access,
+signs through the live lease, and passes the signed POST to an
+application-supplied HTTP sender:
+
+```elixir
+alias Snodo.Extensions.Events.Webhook.Delivery
+
+Delivery.attempt(store, record, message,
+  authorize: &MyEvents.authorize_webhook_delivery/1,
+  send: &MyWebhookSender.post/2
+)
+```
+
+The authorization callback checks the current access and receiver consent
+for the subscription key. The sender connects directly to an IP validated
+for that attempt, preserves the original HTTP Host and TLS server name,
+and follows no redirects. It sends the supplied bytes and bounds connection
+and response time. It returns the final status or a classified connection
+failure. [SEP-3415 delivery profile](https://modelcontextprotocol.io/seps/3415-events-extension#webhook-security)
+
+A 2xx result acknowledges the message. A 410 or 413 abandons it, with
+413 reported as `:payload_too_large`. Settle acknowledged and permanently
+abandoned deliveries in the watermark tracker, and use 413 to mark a gap
+for a replayable event. Keep retryable failures pending within the
+application's retry limit. A sender exception or exit counts as
+`:connection_refused`. The application owns source lifecycle and retry
+scheduling. The MCP extension currently advertises poll and push sources.
 
 ## Limits and errors
 
