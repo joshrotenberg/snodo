@@ -2,15 +2,19 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "npm run check:baseline && npm run check:mrtr && npm run check:progress && npm run check:oauth && npm run check:events",
+    "check": "npm run check:baseline && npm run check:mrtr && npm run check:progress && npm run check:oauth && npm run check:events && npm run check:events-server",
     "check:baseline": "node check.mjs",
     "check:mrtr": "node check_mrtr.mjs",
     "check:progress": "node check_progress.mjs",
     "check:oauth": "node check_oauth.mjs",
     "check:events": "node check_events.mjs",
-    "check:hexpm": "node check_hexpm.mjs"
+    "check:hexpm": "node check_hexpm.mjs",
+    "check:events-server": "node check_events_server.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/client": "2.6.0"
+    "@modelcontextprotocol/client": "2.6.0",
+    "@modelcontextprotocol/node": "2.1.3",
+    "@modelcontextprotocol/server": "2.6.0",
+    "zod": "4.6.7"
   }
 }
