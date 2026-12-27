@@ -81,15 +81,21 @@ defmodule Snodo.Extensions.Events.Webhook.Routes do
         end)
       end)
 
-    with {:ok, {id, refresh_before, cursor, truncated?}} <- result do
-      {:ok,
-       Result.structured(%{
-         "resultType" => "complete",
-         "id" => id,
-         "refreshBefore" => DateTime.to_iso8601(refresh_before),
-         "cursor" => cursor,
-         "truncated" => truncated?
-       })}
+    with {:ok, {id, refresh_before, cursor, truncated?, delivery_status}} <- result do
+      response = %{
+        "resultType" => "complete",
+        "id" => id,
+        "refreshBefore" => DateTime.to_iso8601(refresh_before),
+        "cursor" => cursor,
+        "truncated" => truncated?
+      }
+
+      response =
+        if is_nil(delivery_status),
+          do: response,
+          else: Map.put(response, "deliveryStatus", delivery_status)
+
+      {:ok, Result.structured(response)}
     end
   end
 
@@ -132,8 +138,8 @@ defmodule Snodo.Extensions.Events.Webhook.Routes do
   end
 
   defp refresh(store, record, worker, secret, ttl, outcome) do
-    with {:ok, cursor} <- safe_cursor(worker) do
-      Admission.refresh_lease(store, record, worker, secret, ttl, outcome, cursor)
+    with {:ok, snapshot} <- Admission.store_call(fn -> {:ok, Worker.refresh_snapshot(worker)} end) do
+      Admission.refresh_lease(store, record, worker, secret, ttl, outcome, snapshot)
     end
   end
 

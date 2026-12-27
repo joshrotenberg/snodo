@@ -31,6 +31,9 @@ defmodule Snodo.Extensions.Events.Webhook.Delivery do
              | :store_unavailable
              | :invalid_sender_response}
 
+  @typedoc false
+  @type worker_outcome :: outcome() | {:retry, :redirect}
+
   @doc """
   Delivers one attempt with the required `:authorize` and `:send` callbacks.
 
@@ -47,22 +50,36 @@ defmodule Snodo.Extensions.Events.Webhook.Delivery do
   """
   @spec attempt(GenServer.server(), Record.t(), Message.t(), [option()]) :: outcome()
   def attempt(store, %Record{} = record, %Message{} = message, opts) do
+    deliver(store, record, message, opts, &outcome/1)
+  end
+
+  @doc false
+  @spec attempt_for_worker(GenServer.server(), Record.t(), Message.t(), [option()]) ::
+          worker_outcome()
+  def attempt_for_worker(store, %Record{} = record, %Message{} = message, opts) do
+    deliver(store, record, message, opts, &worker_outcome/1)
+  end
+
+  defp deliver(store, record, message, opts, classify) do
     authorize = Keyword.fetch!(opts, :authorize)
     send = Keyword.fetch!(opts, :send)
 
     with :ok <- authorized(authorize.(record.key)),
          {:ok, signed} <- sign(store, record, message) do
-      send_attempt(send, record.key.url, signed)
+      send_attempt(send, record.key.url, signed, classify)
     end
   end
 
-  defp send_attempt(send, url, signed) do
-    outcome(send.(url, signed))
+  defp send_attempt(send, url, signed, classify) do
+    classify.(send.(url, signed))
   rescue
     _error -> {:retry, :connection_refused}
   catch
     :exit, _reason -> {:retry, :connection_refused}
   end
+
+  defp worker_outcome({:ok, status}) when status in 300..399, do: {:retry, :redirect}
+  defp worker_outcome(result), do: outcome(result)
 
   defp authorized(:ok), do: :ok
   defp authorized(:forbidden), do: {:error, :forbidden}

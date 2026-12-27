@@ -94,6 +94,65 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
     refute Process.alive?(worker)
   end
 
+  test "refresh reports the current delivery failure streak and clears it after success",
+       fixture do
+    observer = self()
+
+    sender = fn @url, request ->
+      %{"eventId" => id} = JSON.decode!(request.body)
+      send(observer, {:status_attempt, id, self()})
+
+      receive do
+        {:outcome, outcome} -> outcome
+      end
+    end
+
+    runtime = runtime(fixture, open: opener(fixture, observer, sender))
+
+    assert %{"result" => %{"id" => id} = initial} = dispatch(runtime, @subscribe, subscribe())
+    refute Map.has_key?(initial, "deliveryStatus")
+    assert_receive {:opened, worker, _replay}
+
+    assert %{
+             "active" => true,
+             "lastDeliveryAt" => nil,
+             "lastError" => nil
+           } = delivery_status(runtime)
+
+    assert :ok = Worker.enqueue(worker, occurrence())
+    assert_receive {:status_attempt, "counter-1", first}
+    send(first, {:outcome, {:ok, 410}})
+    assert_receive {:snodo_webhook_delivery, ^worker, {:abandoned, :gone}}
+
+    assert %{
+             "active" => true,
+             "lastDeliveryAt" => nil,
+             "lastError" => "http_4xx",
+             "failedSince" => failed_since
+           } = delivery_status(runtime)
+
+    assert {:ok, _time, 0} = DateTime.from_iso8601(failed_since)
+    assert :ok = Worker.enqueue(worker, %{occurrence() | "eventId" => "second"})
+    assert_receive {:status_attempt, "second", second}
+    send(second, {:outcome, {:ok, 413}})
+    assert_receive {:snodo_webhook_delivery, ^worker, {:abandoned, :payload_too_large}}
+
+    assert %{"lastError" => "http_4xx", "failedSince" => ^failed_since} =
+             delivery_status(runtime)
+
+    assert :ok = Worker.enqueue(worker, %{occurrence() | "eventId" => "third"})
+    assert_receive {:status_attempt, "third", third}
+    send(third, {:outcome, {:ok, 204}})
+    assert_receive {:snodo_webhook_delivery, ^worker, :acknowledged}
+
+    assert %{"result" => %{"id" => ^id, "deliveryStatus" => status}} =
+             dispatch(runtime, @subscribe, subscribe())
+
+    assert %{"active" => true, "lastDeliveryAt" => delivered_at, "lastError" => nil} = status
+    assert {:ok, _time, 0} = DateTime.from_iso8601(delivered_at)
+    refute Map.has_key?(status, "failedSince")
+  end
+
   test "legacy Events installations leave webhook methods and advertising disabled", fixture do
     runtime = runtime(fixture, webhooks: nil, events: [event(poll: &empty_poll/2, webhook: true)])
 
@@ -253,7 +312,7 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
                secret,
                60_000,
                outcome,
-               nil
+               {nil, nil}
              )
 
     assert {:ok, ^original} = SubscriptionStore.get(fixture.store, key)
@@ -364,7 +423,7 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
     refute_receive {:sent, _body}, 100
     outcome = RouteOutcome.new(5_000)
 
-    assert {:ok, {_id, _expires, "source-start", false}} =
+    assert {:ok, {_id, _expires, "source-start", false, nil}} =
              committed =
              SubscriptionStore.commit_activation(
                fixture.store,
@@ -425,7 +484,7 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
                secret,
                60_000,
                refresh,
-               nil
+               {nil, nil}
              )
 
     assert {:error, :activation_expired} =
@@ -580,7 +639,21 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
 
   defp empty_poll(_request, _context), do: {:ok, %{"events" => [], "cursor" => "head"}}
 
+  defp delivery_status(runtime) do
+    assert %{"result" => %{"deliveryStatus" => status}} =
+             dispatch(runtime, @subscribe, subscribe())
+
+    status
+  end
+
   defp opener(fixture, observer) do
+    opener(fixture, observer, fn @url, request ->
+      send(observer, {:sent, JSON.decode!(request.body)})
+      {:ok, 204}
+    end)
+  end
+
+  defp opener(fixture, observer, sender) do
     fn record, replay, _context ->
       options = [
         store: fixture.store,
@@ -588,10 +661,7 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
         cursor: "source-start",
         observer: observer,
         authorize: fn _ -> :ok end,
-        send: fn @url, request ->
-          send(observer, {:sent, JSON.decode!(request.body)})
-          {:ok, 204}
-        end
+        send: sender
       ]
 
       assert {:ok, worker} = DynamicSupervisor.start_child(fixture.supervisor, {Worker, options})

@@ -133,6 +133,29 @@ defmodule Snodo.Extensions.Events.WebhookWorkerTest do
     assert_receive {:snodo_webhook_delivery, ^worker, {:retry_at, due_at}}
     assert is_integer(due_at)
     assert Worker.cursor(worker) == "before"
+
+    assert {"before",
+            %{
+              "active" => true,
+              "lastDeliveryAt" => nil,
+              "lastError" => "timeout",
+              "failedSince" => failed_since
+            }} = Worker.refresh_snapshot(worker)
+
+    assert {:ok, _time, 0} = DateTime.from_iso8601(failed_since)
+  end
+
+  test "a callback redirect remains retryable without a wire failure category", fixture do
+    worker = start_worker(fixture, controlled_sender(self()))
+    assert :ok = Worker.enqueue(worker, occurrence("redirected"))
+    assert_receive {:post, task, %{"eventId" => "redirected"}}
+    send(task, {:respond, 307})
+    assert_receive {:snodo_webhook_delivery, ^worker, {:retry_at, _due_at}}
+
+    assert {"before", %{"active" => true, "lastDeliveryAt" => nil, "lastError" => nil} = status} =
+             Worker.refresh_snapshot(worker)
+
+    refute Map.has_key?(status, "failedSince")
   end
 
   test "a live lease admits only one worker", fixture do
