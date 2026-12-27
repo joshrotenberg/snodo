@@ -213,7 +213,7 @@ abandoned deliveries in the watermark tracker, and use 413 to mark a gap
 for a replayable event. Keep retryable failures pending within the
 application's retry limit. A sender exception or exit counts as
 `:connection_refused`. The application owns source lifecycle and retry
-scheduling. The MCP extension currently advertises poll and push sources.
+scheduling.
 
 ### Bounded webhook retries
 
@@ -275,6 +275,52 @@ and bounds each attempt by its remaining retry window. The application
 feeds the source and owns the HTTP sender.
 The sender propagates attempt-task cancellation to its HTTP operation.
 
+### Webhook request routes
+
+Enable `events/subscribe` and `events/unsubscribe` by supplying
+`:webhooks` to `Events.extension/1`. Mark each event that supports this
+delivery mode with `webhook: true` in its catalog callbacks. These events
+include `"webhook"` in their advertised delivery modes.
+
+```elixir
+Events.extension(
+  events: [
+    {counter_descriptor, authorize: &MyEvents.authorize_counter/2, webhook: true}
+  ],
+  webhooks: [
+    store: MyApp.WebhookStore,
+    get_principal: &MyAuth.authenticated_principal/1,
+    allowlist: [{principal, verified_url}],
+    open: &MyEvents.open_webhook_source/3
+  ]
+)
+```
+
+The opener receives the admitted lease record, the normalized
+`%{"cursor" => cursor, "maxAgeMs" => max_age_ms}` replay request, and the
+request context. It starts a supervised `Worker` and attaches the source
+before returning `{:ok, truncated?}`. The opener runs in a task with a
+five-second timeout. The worker buffers occurrences until activation succeeds.
+Return an `Snodo.Error` in an `{:error, error}` tuple if startup fails. The
+route removes the failed lease and closes an already attached worker. The
+store also cleans up unfinished startup if the request process terminates.
+The source owner monitors its worker and releases source resources when the
+worker stops.
+
+The store rejects route mutations queued for five seconds or longer.
+Same-subscription operations have a ten-second timeout for lease mutation,
+including time spent waiting for another operation. If the store commits a
+mutation as the route times out, the route returns the committed result
+while that store instance is still running.
+Unsubscribe then allows up to five seconds for the removed worker to stop.
+
+Subscribe validates event visibility, argument schema and headers,
+authorization, and callback consent. A live refresh renews the lease
+and returns the worker's safe cursor. The API that creates a lease also
+manages its refreshes. Unsubscribe uses the authenticated principal and exact
+subscription key, waits for worker shutdown, and returns an empty result. The owner can remove a lease after losing event
+visibility. The route still checks argument mirrors for a known event.
+
 ## Limits and errors
 
 The catalog page size defaults to 100. A listing cursor expires when the
@@ -294,8 +340,9 @@ return `-32025` before opening the source. Each transport also bounds pending
 source opens to its subscription limit plus one. After cancellation the
 extension gives a pending open up to 30 seconds to return a handle for cleanup.
 
-Streamable HTTP requires a matching `Mcp-Name` on poll and push requests
-and returns HTTP 400 with `-32020` when it is missing or mismatched. For a visible event,
+Streamable HTTP requires a matching `Mcp-Name` on poll, push, subscribe,
+and unsubscribe requests and returns HTTP 400 with `-32020` when it is
+missing or mismatched. For a visible event,
 an `x-mcp-header` annotation in its `inputSchema` requires a matching
 `Mcp-Param-*` header for the corresponding argument. Clients omit the header
 for absent or null values and may omit it for integers outside JavaScript's

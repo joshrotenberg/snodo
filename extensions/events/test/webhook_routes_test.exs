@@ -1,0 +1,669 @@
+defmodule Snodo.Extensions.Events.WebhookRoutesTest do
+  use ExUnit.Case, async: true
+
+  alias Snodo.{Error, Router, Server}
+  alias Snodo.Extensions.Events
+  alias Snodo.Extensions.Events.Webhook.{RouteOutcome, SubscriptionKey, SubscriptionStore, Worker}
+  alias Snodo.Protocol.V2026_07_28
+  alias Snodo.Transport.Context, as: TransportContext
+  alias Snodo.Transport.StreamableHTTP
+
+  @name "counter.changed"
+  @url "https://receiver.example/hooks"
+  @region %{"region" => "west"}
+  @subscribe "events/subscribe"
+  @unsubscribe "events/unsubscribe"
+
+  defmodule DslCallbacks do
+    def get_principal(context), do: context.auth["sub"]
+    def authorize(_arguments, _context), do: :ok
+    def open(_record, _replay, _context), do: {:error, Error.internal("Source offline")}
+  end
+
+  defmodule DslServer do
+    use Snodo.Server,
+      name: "events-webhook-dsl",
+      version: "1",
+      extensions: [
+        Events.extension(
+          events: [
+            {%{
+               "name" => "ready",
+               "inputSchema" => %{"type" => "object"},
+               "payloadSchema" => %{"type" => "object"}
+             }, [authorize: &DslCallbacks.authorize/2, webhook: true]}
+          ],
+          webhooks: [
+            store: __MODULE__,
+            get_principal: &DslCallbacks.get_principal/1,
+            open: &DslCallbacks.open/3
+          ]
+        )
+      ]
+  end
+
+  test "installs webhook configuration through the server DSL" do
+    assert %{"result" => %{"events" => [%{"name" => "ready", "delivery" => ["webhook"]}]}} =
+             dispatch(DslServer.runtime(), "events/list")
+  end
+
+  setup do
+    store = start_supervised!(SubscriptionStore)
+    supervisor = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+    %{store: store, supervisor: supervisor}
+  end
+
+  test "advertises webhook, opens once, and refreshes from the worker's safe cursor", fixture do
+    runtime = runtime(fixture)
+
+    assert %{"result" => %{"events" => [%{"name" => @name, "delivery" => ["webhook"]}]}} =
+             dispatch(runtime, "events/list")
+
+    params = Map.merge(subscribe(), %{"cursor" => "old", "maxAgeMs" => 42})
+
+    assert %{
+             "result" => %{
+               "resultType" => "complete",
+               "id" => id,
+               "cursor" => "source-start",
+               "truncated" => true,
+               "refreshBefore" => expires
+             }
+           } =
+             dispatch(runtime, @subscribe, params)
+
+    assert {:ok, _timestamp, 0} = DateTime.from_iso8601(expires)
+    assert_receive {:opened, worker, %{"cursor" => "old", "maxAgeMs" => 42}}
+
+    assert :ok = Worker.enqueue(worker, occurrence())
+    assert :ok = Worker.checkpoint(worker, "after")
+    assert_receive {:sent, %{"cursor" => "source-start", "eventId" => "counter-1"}}
+    assert_receive {:snodo_webhook_delivery, ^worker, :acknowledged}
+
+    assert %{"result" => %{"id" => ^id, "cursor" => "after", "truncated" => false}} =
+             dispatch(runtime, @subscribe, params)
+
+    refute_received {:opened, _, _}
+
+    assert %{"error" => %{"code" => -32_023}} =
+             dispatch(runtime, @unsubscribe, unsubscribe(), "bob")
+
+    assert Process.alive?(worker)
+    assert %{"result" => result} = dispatch(runtime, @unsubscribe, unsubscribe())
+    assert Map.drop(result, ["_meta"]) == %{}
+    refute Process.alive?(worker)
+  end
+
+  test "legacy Events installations leave webhook methods and advertising disabled", fixture do
+    runtime = runtime(fixture, webhooks: nil, events: [event(poll: &empty_poll/2, webhook: true)])
+
+    assert %{"result" => %{"events" => [%{"delivery" => ["poll"]}]}} =
+             dispatch(runtime, "events/list")
+
+    assert %{"error" => %{"code" => -32_601}} = dispatch(runtime, @subscribe, subscribe())
+    assert %{"error" => %{"code" => -32_601}} = dispatch(runtime, @unsubscribe, unsubscribe())
+  end
+
+  test "rejects unauthorized, hidden and non-webhook subscriptions before opening", fixture do
+    runtime = runtime(fixture)
+    assert %{"error" => %{"code" => -32_024}} = dispatch(runtime, @subscribe, subscribe(), nil)
+
+    assert %{"error" => %{"code" => -32_027}} =
+             dispatch(
+               runtime,
+               @subscribe,
+               put_in(subscribe(), ["delivery", "url"], @url <> "/unapproved")
+             )
+
+    hidden = runtime(fixture, events: [event(webhook: true, visible?: fn _ -> false end)])
+    assert %{"error" => %{"code" => -32_023}} = dispatch(hidden, @subscribe, subscribe())
+
+    poll = runtime(fixture, events: [event(poll: &empty_poll/2)])
+
+    assert %{
+             "error" => %{
+               "code" => -32_026,
+               "data" => %{"feature" => "deliveryMode", "value" => "webhook"}
+             }
+           } =
+             dispatch(poll, @subscribe, subscribe())
+
+    refute_received {:opened, _, _}
+  end
+
+  test "HTTP validates event-name and subscription argument headers on both routes", fixture do
+    runtime = runtime(fixture)
+    name = {"mcp-name", @name}
+    region = {"mcp-param-region", "west"}
+
+    for headers <- [
+          [],
+          [{"mcp-name", "wrong"}, region],
+          [name],
+          [name, {"mcp-param-region", "east"}]
+        ] do
+      assert %StreamableHTTP.Response{status: 400, body: body} =
+               http(runtime, @subscribe, subscribe(), headers)
+
+      assert %{"error" => %{"code" => -32_020}} = JSON.decode!(body)
+    end
+
+    assert %StreamableHTTP.Response{status: 200, body: body} =
+             http(runtime, @subscribe, subscribe(), [name, region])
+
+    assert %{"result" => %{"cursor" => "source-start"}} = JSON.decode!(body)
+    assert_receive {:opened, worker, _replay}
+
+    assert %StreamableHTTP.Response{status: 400, body: body} =
+             http(runtime, @unsubscribe, unsubscribe(), [name])
+
+    assert %{"error" => %{"code" => -32_020}} = JSON.decode!(body)
+    assert Process.alive?(worker)
+
+    assert %StreamableHTTP.Response{status: 200, body: body} =
+             http(runtime, @unsubscribe, unsubscribe(), [name, region])
+
+    assert %{"result" => result} = JSON.decode!(body)
+    assert Map.drop(result, ["_meta"]) == %{}
+    refute Process.alive?(worker)
+  end
+
+  test "a hidden event still requires its argument mirrors for owner cleanup", fixture do
+    assert %{"result" => %{}} = dispatch(runtime(fixture), @subscribe, subscribe())
+    assert_receive {:opened, worker, _replay}
+
+    hidden = runtime(fixture, events: [event(webhook: true, visible?: fn _ -> false end)])
+    name = {"mcp-name", @name}
+
+    assert %StreamableHTTP.Response{status: 400, body: body} =
+             http(hidden, @unsubscribe, unsubscribe(), [name])
+
+    assert %{"error" => %{"code" => -32_020}} = JSON.decode!(body)
+    assert Process.alive?(worker)
+
+    assert %StreamableHTTP.Response{status: 200, body: body} =
+             http(hidden, @unsubscribe, unsubscribe(), [name, {"mcp-param-region", "west"}])
+
+    assert %{"result" => %{}} = JSON.decode!(body)
+    refute Process.alive?(worker)
+  end
+
+  test "failed source activation removes the lease", fixture do
+    broken = fn _record, _replay, _context -> {:error, Error.internal("Upstream unavailable")} end
+    runtime = runtime(fixture, open: broken)
+
+    assert %{"error" => %{"code" => -32_603, "message" => "Upstream unavailable"}} =
+             dispatch(runtime, @subscribe, subscribe())
+
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    assert :not_found = SubscriptionStore.get(fixture.store, key)
+    assert %{"error" => %{"code" => -32_023}} = dispatch(runtime, @unsubscribe, unsubscribe())
+  end
+
+  test "an opener that throws after attaching a worker rolls back both", fixture do
+    observer = self()
+    start_source = opener(fixture, observer)
+
+    broken = fn record, replay, context ->
+      start_source.(record, replay, context)
+      assert {:ok, worker} = SubscriptionStore.worker(fixture.store, record)
+      assert :ok = Worker.enqueue(worker, occurrence())
+      send(observer, {:awaiting_failure, self()})
+
+      receive do
+        :fail_open -> throw(:startup_failed)
+      end
+    end
+
+    runtime = runtime(fixture, open: broken)
+    request = Task.async(fn -> dispatch(runtime, @subscribe, subscribe()) end)
+    assert_receive {:opened, worker, _replay}
+    assert_receive {:awaiting_failure, opener}
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    secret = subscribe()["delivery"]["secret"]
+    assert {:error, :routed_lease} = SubscriptionStore.put_verified(fixture.store, key, secret)
+    refute_receive {:sent, _body}, 100
+    send(opener, :fail_open)
+
+    assert %{
+             "error" => %{
+               "code" => -32_603,
+               "message" => "Could not activate Events webhook source"
+             }
+           } = Task.await(request)
+
+    refute Process.alive?(worker)
+    refute_received {:sent, _body}
+    assert :not_found = SubscriptionStore.get(fixture.store, key)
+  end
+
+  test "an expired refresh leaves the live lease and its signing secret unchanged", fixture do
+    assert %{"result" => %{}} = dispatch(runtime(fixture), @subscribe, subscribe())
+    assert_receive {:opened, worker, _replay}
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    assert {:ok, original} = SubscriptionStore.get(fixture.store, key)
+    secret = "whsec_" <> Base.encode64(:binary.copy(<<5>>, 32))
+    outcome = RouteOutcome.new(0)
+
+    assert {:error, :activation_expired} =
+             SubscriptionStore.refresh(
+               fixture.store,
+               original,
+               worker,
+               secret,
+               60_000,
+               outcome,
+               nil
+             )
+
+    assert {:ok, ^original} = SubscriptionStore.get(fixture.store, key)
+    assert Process.alive?(worker)
+  end
+
+  test "a failed safe cursor read leaves the live lease and its signing secret unchanged",
+       fixture do
+    runtime = runtime(fixture)
+    assert %{"result" => %{}} = dispatch(runtime, @subscribe, subscribe())
+    assert_receive {:opened, worker, _replay}
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    assert {:ok, original} = SubscriptionStore.get(fixture.store, key)
+
+    params =
+      subscribe()
+      |> put_in(["delivery", "secret"], "whsec_" <> Base.encode64(:binary.copy(<<5>>, 32)))
+      |> Map.put("ttlMs", 60_000)
+
+    :ok = :sys.suspend(worker)
+
+    try do
+      assert %{"error" => %{"code" => -32_603}} = dispatch(runtime, @subscribe, params)
+      assert {:ok, ^original} = SubscriptionStore.get(fixture.store, key)
+    after
+      :ok = :sys.resume(worker)
+    end
+
+    assert %{"result" => %{"cursor" => "source-start"}} = dispatch(runtime, @subscribe, params)
+    assert {:ok, refreshed} = SubscriptionStore.get(fixture.store, key)
+    assert refreshed.secret == params["delivery"]["secret"]
+  end
+
+  test "a stalled store cannot retain the route lock or admit an abandoned request", fixture do
+    runtime = runtime(fixture)
+    :ok = :sys.suspend(fixture.store)
+
+    try do
+      assert %{
+               "error" => %{
+                 "code" => -32_603,
+                 "message" => "Events webhook subscription unavailable"
+               }
+             } = dispatch(runtime, @subscribe, subscribe())
+    after
+      :ok = :sys.resume(fixture.store)
+    end
+
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    assert :not_found = SubscriptionStore.get(fixture.store, key)
+
+    assert %{"result" => %{"cursor" => "source-start"}} =
+             dispatch(runtime, @subscribe, subscribe())
+
+    assert_receive {:opened, _worker, _replay}
+  end
+
+  test "route admission leaves an existing manually managed lease unchanged", fixture do
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    secret = subscribe()["delivery"]["secret"]
+    assert {:ok, :created, original} = SubscriptionStore.put_verified(fixture.store, key, secret)
+
+    assert %{"error" => %{"code" => -32_603}} =
+             dispatch(runtime(fixture), @subscribe, subscribe())
+
+    assert {:ok, ^original} = SubscriptionStore.get(fixture.store, key)
+    refute_received {:opened, _worker, _replay}
+  end
+
+  test "an abandoned or replaced unsubscribe cannot remove a live lease", fixture do
+    assert %{"result" => %{}} = dispatch(runtime(fixture), @subscribe, subscribe())
+    assert_receive {:opened, worker, _replay}
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    assert {:ok, record} = SubscriptionStore.get(fixture.store, key)
+
+    assert {:error, :activation_expired} =
+             SubscriptionStore.delete_for_route(fixture.store, record, RouteOutcome.new(0))
+
+    assert :not_found =
+             SubscriptionStore.delete_for_route(
+               fixture.store,
+               %{record | lease: make_ref()},
+               RouteOutcome.new(5_000)
+             )
+
+    assert {:ok, ^record} = SubscriptionStore.get(fixture.store, key)
+    assert Process.alive?(worker)
+  end
+
+  test "an expired activation commit cannot release a pending worker", fixture do
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    secret = subscribe()["delivery"]["secret"]
+    assert {:ok, nil, record} = SubscriptionStore.reserve(fixture.store, key, secret, nil)
+    start_source = opener(fixture, self())
+    assert {:ok, false} = start_source.(record, %{}, nil)
+    assert_receive {:opened, worker, _replay}
+    assert :ok = Worker.enqueue(worker, occurrence())
+
+    assert :not_found =
+             SubscriptionStore.commit_activation(
+               fixture.store,
+               record,
+               RouteOutcome.new(0),
+               "source-start",
+               false
+             )
+
+    refute_receive {:sent, _body}, 100
+    outcome = RouteOutcome.new(5_000)
+
+    assert {:ok, {_id, _expires, "source-start", false}} =
+             committed =
+             SubscriptionStore.commit_activation(
+               fixture.store,
+               record,
+               outcome,
+               "source-start",
+               false
+             )
+
+    assert ^committed = RouteOutcome.resolve(outcome, {:error, :route_timeout})
+    assert_receive {:sent, %{"eventId" => "counter-1"}}
+  end
+
+  test "a committed activation is returned when the route task cannot reply", fixture do
+    observer = self()
+
+    :ok =
+      :sys.install(fixture.store, {&suspend_activation_caller/3, observer})
+
+    request = Task.async(fn -> dispatch(runtime(fixture), @subscribe, subscribe()) end)
+    assert_receive {:suspended_activation_caller, _caller}
+
+    assert %{"result" => %{"cursor" => "source-start", "truncated" => false}} =
+             Task.await(request, 12_000)
+
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    assert {:ok, _record} = SubscriptionStore.get(fixture.store, key)
+  end
+
+  test "a route cannot recover an outcome published by a store that exited" do
+    outcome = RouteOutcome.new(5_000)
+
+    {store, monitor} =
+      spawn_monitor(fn -> assert RouteOutcome.commit(outcome, {:ok, :mutation}) end)
+
+    assert_receive {:DOWN, ^monitor, :process, ^store, :normal}
+    assert {:error, :store_unavailable} = RouteOutcome.resolve(outcome, {:error, :timeout})
+  end
+
+  test "a cancelled route cannot rotate the signing secret or remove a lease", fixture do
+    runtime = runtime(fixture)
+    assert %{"result" => %{}} = dispatch(runtime, @subscribe, subscribe())
+    assert_receive {:opened, worker, _replay}
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    assert {:ok, original} = SubscriptionStore.get(fixture.store, key)
+
+    refresh = RouteOutcome.new(5_000)
+    remove = RouteOutcome.new(5_000)
+    assert :timed_out = RouteOutcome.resolve(refresh, :timed_out)
+    assert :timed_out = RouteOutcome.resolve(remove, :timed_out)
+    secret = "whsec_" <> Base.encode64(:binary.copy(<<5>>, 32))
+
+    assert {:error, :activation_expired} =
+             SubscriptionStore.refresh(
+               fixture.store,
+               original,
+               worker,
+               secret,
+               60_000,
+               refresh,
+               nil
+             )
+
+    assert {:error, :activation_expired} =
+             SubscriptionStore.delete_for_route(fixture.store, original, remove)
+
+    assert {:ok, ^original} = SubscriptionStore.get(fixture.store, key)
+    assert Process.alive?(worker)
+  end
+
+  test "a stalled opener cannot hold unsubscribe or a retry indefinitely", fixture do
+    observer = self()
+
+    stalled = fn _record, _replay, _context ->
+      send(observer, :opening)
+
+      receive do
+        :never_sent -> {:ok, false}
+      end
+    end
+
+    runtime = runtime(fixture, open: stalled)
+    request = Task.async(fn -> dispatch(runtime, @subscribe, subscribe()) end)
+    assert_receive :opening
+    cleanup = Task.async(fn -> dispatch(runtime, @unsubscribe, unsubscribe()) end)
+
+    assert %{"error" => %{"code" => -32_603, "message" => "Events webhook source open timed out"}} =
+             Task.await(request, 7_000)
+
+    assert %{"error" => %{"code" => -32_023}} = Task.await(cleanup, 7_000)
+
+    assert %{"result" => %{"cursor" => "source-start"}} =
+             dispatch(runtime(fixture), @subscribe, subscribe())
+  end
+
+  test "activation starts delivery of occurrences buffered by the opener", fixture do
+    start_source = opener(fixture, self())
+
+    open = fn record, replay, context ->
+      result = start_source.(record, replay, context)
+      assert {:ok, worker} = SubscriptionStore.worker(fixture.store, record)
+      assert :ok = Worker.enqueue(worker, occurrence())
+      result
+    end
+
+    assert %{"result" => %{"cursor" => "source-start"}} =
+             dispatch(runtime(fixture, open: open), @subscribe, subscribe())
+
+    assert_receive {:opened, worker, _replay}
+    assert_receive {:sent, %{"eventId" => "counter-1"}}
+    assert_receive {:snodo_webhook_delivery, ^worker, :acknowledged}
+  end
+
+  test "request termination during startup stops its worker and frees the lease", fixture do
+    observer = self()
+    start_source = opener(fixture, observer)
+
+    interrupted = fn record, replay, context ->
+      start_source.(record, replay, context)
+
+      receive do
+        :finish_open -> {:ok, false}
+      end
+    end
+
+    runtime = runtime(fixture, open: interrupted)
+
+    {request, request_monitor} =
+      spawn_monitor(fn -> dispatch(runtime, @subscribe, subscribe()) end)
+
+    assert_receive {:opened, worker, _replay}
+    worker_monitor = Process.monitor(worker)
+
+    Process.exit(request, :kill)
+    assert_receive {:DOWN, ^request_monitor, :process, ^request, :killed}
+    assert_receive {:DOWN, ^worker_monitor, :process, ^worker, :normal}
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    assert :not_found = SubscriptionStore.get(fixture.store, key)
+
+    assert %{"result" => %{"cursor" => "source-start"}} =
+             dispatch(runtime(fixture), @subscribe, subscribe())
+
+    assert_receive {:opened, replacement, _replay}
+    assert Process.alive?(replacement)
+  end
+
+  test "overlapping subscriptions open one source and return the same lease", fixture do
+    observer = self()
+    start_source = opener(fixture, observer)
+
+    blocked = fn record, replay, context ->
+      send(observer, {:opening, self()})
+
+      receive do
+        :open -> start_source.(record, replay, context)
+      end
+    end
+
+    runtime = runtime(fixture, open: blocked)
+    first = Task.async(fn -> dispatch(runtime, @subscribe, subscribe()) end)
+    assert_receive {:opening, opener}
+    second = Task.async(fn -> dispatch(runtime, @subscribe, subscribe()) end)
+    send(opener, :open)
+
+    assert %{"result" => %{"id" => id}} = Task.await(first)
+    assert %{"result" => %{"id" => ^id}} = Task.await(second)
+    assert_receive {:opened, _worker, _replay}
+    refute_received {:opening, _}
+  end
+
+  defp suspend_activation_caller(observer, {:in, {:"$gen_call", {caller, _tag}, request}}, _name)
+       when elem(request, 0) == :commit_activation do
+    :erlang.suspend_process(caller)
+    send(observer, {:suspended_activation_caller, caller})
+    observer
+  end
+
+  defp suspend_activation_caller(observer, _event, _name), do: observer
+
+  defp runtime(fixture, opts \\ []) do
+    webhooks = [
+      store: fixture.store,
+      allowlist: [{"alice", @url}],
+      get_principal: fn context -> context.auth && context.auth["sub"] end,
+      open: Keyword.get(opts, :open, opener(fixture, self()))
+    ]
+
+    settings = [
+      events: Keyword.get(opts, :events, [event(webhook: true)]),
+      webhooks: Keyword.get(opts, :webhooks, webhooks)
+    ]
+
+    Server.Runtime.new(
+      router: Router.new(),
+      protocols: [V2026_07_28],
+      server_info: %{"name" => "events-webhook-routes", "version" => "1"},
+      extensions: [Events.extension(settings)]
+    )
+  end
+
+  defp event(opts) do
+    descriptor = %{
+      "name" => @name,
+      "inputSchema" => %{
+        "type" => "object",
+        "properties" => %{"region" => %{"type" => "string", "x-mcp-header" => "Region"}}
+      },
+      "payloadSchema" => %{"type" => "object"}
+    }
+
+    {descriptor, Keyword.put_new(opts, :authorize, fn _arguments, _context -> :ok end)}
+  end
+
+  defp empty_poll(_request, _context), do: {:ok, %{"events" => [], "cursor" => "head"}}
+
+  defp opener(fixture, observer) do
+    fn record, replay, _context ->
+      options = [
+        store: fixture.store,
+        record: record,
+        cursor: "source-start",
+        observer: observer,
+        authorize: fn _ -> :ok end,
+        send: fn @url, request ->
+          send(observer, {:sent, JSON.decode!(request.body)})
+          {:ok, 204}
+        end
+      ]
+
+      assert {:ok, worker} = DynamicSupervisor.start_child(fixture.supervisor, {Worker, options})
+      send(observer, {:opened, worker, replay})
+      {:ok, replay["cursor"] == "old"}
+    end
+  end
+
+  defp dispatch(runtime, method, params \\ %{}, principal \\ "alice") do
+    assert {:ok, response} =
+             Server.dispatch(runtime, request(method, params), %TransportContext{
+               transport: :direct,
+               metadata: %{auth: auth(principal)}
+             })
+
+    response
+  end
+
+  defp http(runtime, method, params, headers) do
+    http_request = %StreamableHTTP.Request{
+      method: "POST",
+      path: "/mcp",
+      headers: [
+        {"accept", "application/json, text/event-stream"},
+        {"content-type", "application/json"},
+        {"mcp-method", method},
+        {"mcp-protocol-version", "2026-07-28"} | headers
+      ],
+      body: JSON.encode!(request(method, params))
+    }
+
+    case StreamableHTTP.prepare(runtime, http_request) do
+      {:ok, prepared} ->
+        StreamableHTTP.execute(runtime, put_in(prepared.transport.metadata[:auth], auth("alice")))
+
+      {:response, response} ->
+        response
+    end
+  end
+
+  defp auth(nil), do: nil
+  defp auth(principal), do: %{"sub" => principal}
+
+  defp request(method, params) do
+    %{
+      "jsonrpc" => "2.0",
+      "id" => 1,
+      "method" => method,
+      "params" => Map.put(params, "_meta", V2026_07_28.request_metadata(%{}))
+    }
+  end
+
+  defp subscribe do
+    %{
+      "name" => @name,
+      "arguments" => @region,
+      "delivery" => %{
+        "mode" => "webhook",
+        "url" => @url,
+        "secret" => "whsec_" <> Base.encode64(:binary.copy(<<7>>, 32))
+      }
+    }
+  end
+
+  defp unsubscribe, do: %{"name" => @name, "arguments" => @region, "delivery" => %{"url" => @url}}
+
+  defp occurrence do
+    %{
+      "name" => @name,
+      "eventId" => "counter-1",
+      "timestamp" => "2026-12-27T00:00:00Z",
+      "data" => %{}
+    }
+  end
+end

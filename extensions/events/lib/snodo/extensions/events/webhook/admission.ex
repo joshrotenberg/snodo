@@ -67,13 +67,33 @@ defmodule Snodo.Extensions.Events.Webhook.Admission do
   @spec subscribe(t(), map(), Context.t()) ::
           {:ok, :created | :refreshed, Record.t()} | {:error, Error.t()}
   def subscribe(%__MODULE__{} = admission, params, %Context{} = context) do
+    with_subscribe(admission, params, context, &put_lease/4)
+  end
+
+  @doc false
+  def with_subscribe(%__MODULE__{} = admission, params, %Context{} = context, admitted) do
     with {:ok, secret, ttl_ms} <- subscription_params(params),
          {:ok, key} <- scoped_key(admission, params, context),
          :ok <- authorize(admission, key, context),
          :ok <- verify_callback(admission, key) do
-      store_call(fn -> put_verified(admission.store, key, secret, ttl_ms) end)
+      admitted.(admission.store, key, secret, ttl_ms)
     end
   end
+
+  @doc false
+  def put_lease(store, key, secret, ttl_ms),
+    do: persist_lease(fn -> SubscriptionStore.put_verified(store, key, secret, ttl_ms) end)
+
+  @doc false
+  def reserve_lease(store, key, secret, ttl_ms, deadline),
+    do: persist_lease(fn -> SubscriptionStore.reserve(store, key, secret, ttl_ms, deadline) end)
+
+  @doc false
+  def refresh_lease(store, record, worker, secret, ttl, outcome, cursor),
+    do:
+      persist_lease(fn ->
+        SubscriptionStore.refresh(store, record, worker, secret, ttl, outcome, cursor)
+      end)
 
   @doc """
   Removes the caller's matching lease for an `events/unsubscribe` payload.
@@ -85,16 +105,62 @@ defmodule Snodo.Extensions.Events.Webhook.Admission do
   """
   @spec unsubscribe(t(), map(), Context.t()) :: {:ok, Record.t()} | {:error, Error.t()}
   def unsubscribe(%__MODULE__{} = admission, params, %Context{} = context) do
-    with {:ok, key} <- scoped_key(admission, params, context),
-         {:ok, record} <- store_call(fn -> SubscriptionStore.delete(admission.store, key) end) do
-      {:ok, record}
-    else
+    with_unsubscribe(admission, params, context, &remove_lease/2)
+  end
+
+  @doc false
+  def with_unsubscribe(%__MODULE__{} = admission, params, %Context{} = context, admitted) do
+    with {:ok, key} <- scoped_key(admission, params, context) do
+      admitted.(admission.store, key)
+    end
+  end
+
+  @doc false
+  def fetch_lease(store, key) do
+    case store_call(fn -> SubscriptionStore.get(store, key) end) do
+      {:ok, %Record{routed?: true}} = result -> result
+      {:error, %Error{}} = error -> error
+      _missing -> unknown_subscription()
+    end
+  end
+
+  @doc false
+  def remove_lease(store, key), do: delete_lease(fn -> SubscriptionStore.delete(store, key) end)
+
+  @doc false
+  def remove_route_lease(store, record, outcome) do
+    delete_result(
+      store_call(fn -> SubscriptionStore.delete_for_route(store, record, outcome) end)
+    )
+  end
+
+  @doc false
+  def finish_route_removal(worker) do
+    case SubscriptionStore.await_worker(worker) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        {:error, Error.internal("Events webhook worker shutdown could not be confirmed", reason)}
+    end
+  end
+
+  defp delete_lease(delete), do: delete_result(store_call(delete))
+
+  defp delete_result(result) do
+    case result do
+      {:ok, _removed} = deleted ->
+        deleted
+
       :not_found ->
-        extension_error(-32_023, "Unknown Events subscription", %{"kind" => "subscription"})
+        unknown_subscription()
 
       {:error, reason, %Record{} = record} ->
         {:error,
          Error.internal("Events webhook worker shutdown could not be confirmed", {reason, record})}
+
+      {:error, :activation_expired} ->
+        {:error, Error.internal("Events webhook subscription unavailable")}
 
       {:error, %Error{}} = error ->
         error
@@ -153,8 +219,11 @@ defmodule Snodo.Extensions.Events.Webhook.Admission do
     end
   end
 
-  defp put_verified(store, key, secret, ttl_ms) do
-    case SubscriptionStore.put_verified(store, key, secret, ttl_ms) do
+  defp persist_lease(put) do
+    case store_call(put) do
+      {:ok, _result} = success ->
+        success
+
       {:ok, _action, _record} = success ->
         success
 
@@ -163,17 +232,34 @@ defmodule Snodo.Extensions.Events.Webhook.Admission do
           "limit" => "subscriptions"
         })
 
+      {:error, %Error{}} = error ->
+        error
+
+      {:error, reason}
+      when reason in [
+             :activation_expired,
+             :activation_pending,
+             :remote_activation,
+             :manual_lease,
+             :routed_lease
+           ] ->
+        {:error, Error.internal("Events webhook activation unavailable")}
+
       {:error, _reason} ->
         invalid_params()
     end
   end
 
-  defp store_call(call) do
+  @doc false
+  def store_call(call) do
     call.()
   catch
     :exit, {_reason, {GenServer, :call, _args}} ->
       {:error, Error.internal("Events webhook subscription store unavailable")}
   end
+
+  defp unknown_subscription,
+    do: extension_error(-32_023, "Unknown Events subscription", %{"kind" => "subscription"})
 
   defp invalid_params, do: {:error, Error.invalid_params("Invalid Events webhook parameters")}
 

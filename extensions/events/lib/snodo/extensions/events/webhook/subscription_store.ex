@@ -10,7 +10,7 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
 
   use GenServer
 
-  alias Snodo.Extensions.Events.Webhook.{Message, SubscriptionKey}
+  alias Snodo.Extensions.Events.Webhook.{Message, RouteOutcome, SubscriptionKey}
 
   @default_limit 1024
   @min_ttl_ms 60_000
@@ -18,6 +18,7 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
   @rotation_ms 300_000
   @sweep_ms 60_000
   @worker_shutdown_ms 5_000
+  @route_commit_ms 5_000
 
   defmodule Scope do
     @moduledoc false
@@ -31,7 +32,15 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
 
     @derive {Inspect, only: [:key, :refresh_before]}
     @enforce_keys [:key, :secret]
-    defstruct [:key, :secret, :previous_secret, :refresh_before, :deadline, :lease]
+    defstruct [
+      :key,
+      :secret,
+      :previous_secret,
+      :refresh_before,
+      :deadline,
+      :lease,
+      routed?: false
+    ]
 
     @type t :: %__MODULE__{
             key: SubscriptionKey.t(),
@@ -39,7 +48,8 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
             previous_secret: {String.t(), integer()} | nil,
             refresh_before: DateTime.t(),
             deadline: integer(),
-            lease: reference()
+            lease: reference(),
+            routed?: boolean()
           }
   end
 
@@ -61,15 +71,48 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
   to one minute through one hour. A changed secret retains the immediately
   previous secret for five minutes or until the subscription expires.
   Returns `{:error, :subscription_limit}` when admitting a new subscription
-  at capacity. Refreshes reuse their existing slot.
+  at capacity. Refreshes reuse their existing slot. A lease reserved by the
+  Events request routes returns `{:error, :routed_lease}`.
   """
   @spec put_verified(GenServer.server(), SubscriptionKey.t(), String.t(), non_neg_integer() | nil) ::
           {:ok, :created | :refreshed, Record.t()}
-          | {:error, :invalid_secret | :invalid_ttl | :subscription_limit}
+          | {:error, :invalid_secret | :invalid_ttl | :subscription_limit | :routed_lease}
   def put_verified(store, %SubscriptionKey{} = key, secret, ttl_ms \\ nil) do
+    put(store, key, secret, ttl_ms, :immediate)
+  end
+
+  @doc false
+  def reserve(store, %SubscriptionKey{} = key, secret, ttl_ms, deadline \\ route_deadline()) do
+    put(store, key, secret, ttl_ms, {:reserve, min(deadline, route_deadline())})
+  end
+
+  defp put(store, key, secret, ttl_ms, mode) do
     with {:ok, ttl} <- grant_ttl(ttl_ms),
          true <- Message.valid_secret?(secret) do
-      GenServer.call(store, {:put, %Record{key: key, secret: :binary.copy(secret)}, ttl})
+      timeout = if mode == :immediate, do: 5_000, else: :infinity
+
+      GenServer.call(
+        store,
+        {:put, %Record{key: key, secret: :binary.copy(secret)}, ttl, mode},
+        timeout
+      )
+    else
+      false -> {:error, :invalid_secret}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  @doc false
+  def refresh(store, %Record{key: key, lease: lease}, worker, secret, ttl_ms, outcome, cursor) do
+    with {:ok, ttl} <- grant_ttl(ttl_ms),
+         true <- Message.valid_secret?(secret) do
+      deadline = min(outcome.deadline, route_deadline())
+
+      request =
+        {:refresh, scope(key), lease, worker, :binary.copy(secret), ttl, deadline, outcome,
+         cursor}
+
+      GenServer.call(store, request, :infinity)
     else
       false -> {:error, :invalid_secret}
       {:error, _reason} = error -> error
@@ -93,8 +136,37 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
           | :not_found
           | {:error, :worker_shutdown_timeout | :worker_shutdown_unconfirmed, Record.t()}
   def delete(store, %SubscriptionKey{} = key) do
-    with {:ok, record, owner} <- GenServer.call(store, {:delete, scope(key)}) do
-      await_owner(record, owner)
+    delete_current(store, {:delete, scope(key)})
+  end
+
+  @doc false
+  def delete_lease(store, %Record{key: key, lease: lease}) do
+    delete_current(store, {:delete_lease, scope(key), lease})
+  end
+
+  @doc false
+  def delete_for_route(store, %Record{key: key, lease: lease}, outcome) do
+    deadline = min(outcome.deadline, route_deadline())
+    GenServer.call(store, {:delete_for_route, scope(key), lease, deadline, outcome}, :infinity)
+  end
+
+  @doc false
+  def worker(store, %Record{key: key, lease: lease}),
+    do: GenServer.call(store, {:worker, scope(key), lease})
+
+  @doc false
+  def commit_activation(store, %Record{key: key, lease: lease}, outcome, cursor, truncated?) do
+    deadline = min(outcome.deadline, route_deadline())
+    request = {:commit_activation, scope(key), lease, deadline, outcome, cursor, truncated?}
+    GenServer.call(store, request, :infinity)
+  end
+
+  defp delete_current(store, message) do
+    with {:ok, record, owner} <- GenServer.call(store, message) do
+      case await_worker(owner) do
+        :ok -> {:ok, record}
+        {:error, reason} -> {:error, reason, record}
+      end
     end
   end
 
@@ -120,7 +192,7 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
 
   @doc false
   @spec attach(GenServer.server(), Record.t()) ::
-          {:ok, pid()} | :not_found | {:error, :lease_in_use | :remote_worker}
+          {:ok, pid(), boolean()} | :not_found | {:error, :lease_in_use | :remote_worker}
   def attach(store, %Record{key: key, lease: lease}),
     do: GenServer.call(store, {:attach, scope(key), lease})
 
@@ -131,36 +203,60 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
 
     if is_integer(limit) and limit > 0 and is_function(clock, 0) do
       schedule_sweep()
-      {:ok, %{entries: %{}, watchers: %{}, limit: limit, clock: clock}}
+      {:ok, %{entries: %{}, watchers: %{}, pending: %{}, limit: limit, clock: clock}}
     else
       {:stop, :invalid_options}
     end
   end
 
   @impl true
-  def handle_call({:put, %Record{key: key} = record, ttl}, _from, state) do
+  def handle_call({:put, _record, _ttl, {:reserve, _deadline}}, {owner, _tag}, state)
+      when node(owner) != node(),
+      do: {:reply, {:error, :remote_activation}, state}
+
+  def handle_call({:put, %Record{key: key} = record, ttl, mode}, {owner, _tag}, state) do
     {now, wall_time} = state.clock.()
-    {current, state} = current(state, scope(key), now)
+    id = scope(key)
+    {current, state} = current(state, id, now)
 
-    record = %{
-      record
-      | deadline: now + ttl,
-        refresh_before: DateTime.from_unix!(wall_time + ttl, :millisecond)
-    }
+    case check_reservation(state, id, mode, owner, current) do
+      :ok ->
+        routed? = match?({:reserve, _deadline}, mode)
+        worker = if routed?, do: live_worker(state, id)
 
-    case current do
-      %Record{} = existing ->
-        record = %{
-          record
-          | key: existing.key,
-            lease: existing.lease,
-            previous_secret: previous_secret(existing, record.secret, now)
-        }
+        if is_pid(worker) do
+          {:reply, {:ok, worker, current}, state}
+        else
+          record = grant(%{record | routed?: routed?}, ttl, now, wall_time)
 
-        save(state, :refreshed, record, now)
+          state
+          |> save_lease(current, record, now)
+          |> reserve_activation(mode, id, owner)
+        end
 
-      nil ->
-        admit(state, record, now)
+      {:error, _reason} = error ->
+        {:reply, error, state}
+    end
+  end
+
+  def handle_call(
+        {:refresh, id, lease, worker, secret, ttl, deadline, outcome, cursor},
+        {owner, _tag},
+        state
+      ) do
+    {now, wall_time} = state.clock.()
+    {current, state} = current(state, id, now)
+
+    with true <- route_current?(deadline, owner),
+         %Record{lease: ^lease} <- current,
+         ^worker <- live_worker(state, id),
+         record = grant(%{current | secret: secret}, ttl, now, wall_time),
+         result = subscription_reply(record, cursor, false),
+         true <- RouteOutcome.commit(outcome, result) do
+      {:reply, {:ok, :refreshed, _record}, state} = save_lease(state, current, record, now)
+      {:reply, result, state}
+    else
+      _stale -> {:reply, {:error, :activation_expired}, state}
     end
   end
 
@@ -174,19 +270,76 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
   def handle_call({:delete, id}, _from, state) do
     {now, _wall_time} = state.clock.()
     {record, state} = current(state, id, now)
+    delete_entry(state, id, record)
+  end
 
-    if record do
-      owner = Map.get(state.watchers, id, %{})[:owner]
-      {:reply, {:ok, record, owner}, remove(state, id)}
+  def handle_call({:delete_lease, id, lease}, _from, state) do
+    {now, _wall_time} = state.clock.()
+    {record, state} = current(state, id, now)
+
+    case record do
+      %Record{lease: ^lease} -> delete_entry(state, id, record)
+      _other -> {:reply, :not_found, state}
+    end
+  end
+
+  def handle_call({:delete_for_route, id, lease, deadline, outcome}, {owner, _tag}, state) do
+    {now, _wall_time} = state.clock.()
+    {record, state} = current(state, id, now)
+
+    with %Record{lease: ^lease, routed?: true} <- record,
+         true <- route_current?(deadline, owner),
+         result = {:ok, Map.get(state.watchers, id, %{})[:owner]},
+         true <- RouteOutcome.commit(outcome, result) do
+      {:reply, result, remove(state, id)}
     else
-      {:reply, :not_found, state}
+      false -> {:reply, {:error, :activation_expired}, state}
+      _missing -> {:reply, :not_found, state}
+    end
+  end
+
+  def handle_call({:worker, id, lease}, _from, state) do
+    {now, _wall_time} = state.clock.()
+    {record, state} = current(state, id, now)
+
+    with %Record{lease: ^lease} <- record,
+         owner when is_pid(owner) <- live_worker(state, id) do
+      {:reply, {:ok, owner}, state}
+    else
+      _missing -> {:reply, :not_found, state}
+    end
+  end
+
+  def handle_call(
+        {:commit_activation, id, lease, deadline, outcome, cursor, truncated?},
+        {owner, _tag},
+        state
+      ) do
+    {now, _wall_time} = state.clock.()
+    {record, state} = current(state, id, now)
+
+    with true <- route_current?(deadline, owner),
+         %Record{lease: ^lease} <- record,
+         {^owner, _monitor} <- Map.get(state.pending, id),
+         worker when is_pid(worker) <- live_worker(state, id),
+         result = subscription_reply(record, cursor, truncated?),
+         true <- RouteOutcome.commit(outcome, result) do
+      send(worker, {:snodo_webhook_lease_active, self(), lease})
+      {:reply, result, clear_activation(state, id)}
+    else
+      _missing -> {:reply, :not_found, state}
     end
   end
 
   def handle_call({:sign, scope, lease, message}, _from, state) do
     {now, _wall_time} = state.clock.()
     {record, state} = current(state, scope, now)
-    reply = sign_attempt(record, lease, message)
+
+    reply =
+      if Map.has_key?(state.pending, scope),
+        do: :not_found,
+        else: sign_attempt(record, lease, message)
+
     {:reply, reply, state}
   end
 
@@ -232,7 +385,87 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
         {:noreply, %{state | watchers: Map.delete(state.watchers, scope)}}
 
       nil ->
-        {:noreply, state}
+        {:noreply, cancel_activation(state, monitor)}
+    end
+  end
+
+  defp subscription_reply(record, cursor, truncated?),
+    do: {:ok, {record.key.id, record.refresh_before, cursor, truncated?}}
+
+  defp grant(record, ttl, now, wall_time) do
+    %{
+      record
+      | deadline: now + ttl,
+        refresh_before: DateTime.from_unix!(wall_time + ttl, :millisecond)
+    }
+  end
+
+  defp save_lease(state, %Record{} = existing, record, now) do
+    record = %{
+      record
+      | key: existing.key,
+        lease: existing.lease,
+        routed?: existing.routed?,
+        previous_secret: previous_secret(existing, record.secret, now)
+    }
+
+    save(state, :refreshed, record, now)
+  end
+
+  defp save_lease(state, nil, record, now), do: admit(state, record, now)
+
+  defp check_reservation(_state, _id, :immediate, _owner, %Record{routed?: true}),
+    do: {:error, :routed_lease}
+
+  defp check_reservation(_state, _id, :immediate, _owner, _current), do: :ok
+
+  defp check_reservation(state, id, {:reserve, deadline}, owner, current) do
+    cond do
+      not route_current?(deadline, owner) -> {:error, :activation_expired}
+      Map.has_key?(state.pending, id) -> {:error, :activation_pending}
+      match?(%Record{routed?: false}, current) -> {:error, :manual_lease}
+      true -> :ok
+    end
+  end
+
+  # The store decides before mutating. A caller-side timeout could return an
+  # error while its queued request still activates or refreshes a subscription.
+  defp route_deadline, do: System.monotonic_time(:millisecond) + @route_commit_ms
+
+  defp route_current?(deadline, owner),
+    do:
+      node(owner) == node() and System.monotonic_time(:millisecond) < deadline and
+        Process.alive?(owner)
+
+  defp reserve_activation(
+         {:reply, {:ok, _action, record}, state},
+         {:reserve, _deadline},
+         id,
+         owner
+       ) do
+    pending = Map.put(state.pending, id, {owner, Process.monitor(owner)})
+    {:reply, {:ok, nil, record}, %{state | pending: pending}}
+  end
+
+  defp reserve_activation(reply, _mode, _id, _owner), do: reply
+
+  defp cancel_activation(state, monitor) do
+    case Enum.find(state.pending, fn {_id, {_owner, ref}} -> ref == monitor end) do
+      {id, _owner} -> remove(state, id)
+      nil -> state
+    end
+  end
+
+  defp clear_activation(state, id) do
+    {activation, pending} = Map.pop(state.pending, id)
+    if activation, do: Process.demonitor(elem(activation, 1), [:flush])
+    %{state | pending: pending}
+  end
+
+  defp live_worker(state, id) do
+    case Map.get(state.watchers, id) do
+      %{owner: owner} -> if Process.alive?(owner), do: owner
+      nil -> nil
     end
   end
 
@@ -254,6 +487,13 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
     {:reply, {:ok, action, record}, state}
   end
 
+  defp delete_entry(state, id, %Record{} = record) do
+    owner = Map.get(state.watchers, id, %{})[:owner]
+    {:reply, {:ok, record, owner}, remove(state, id)}
+  end
+
+  defp delete_entry(state, _id, nil), do: {:reply, :not_found, state}
+
   defp scope(%SubscriptionKey{} = key) do
     %Scope{id: key.id, principal: key.principal, url: key.url, name: key.name}
   end
@@ -273,11 +513,23 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
   defp current(state, id, now) do
     case Map.get(state.entries, id) do
       %Record{deadline: deadline} = record when deadline > now ->
-        live = drop_previous_secret(record, now)
-        {live, %{state | entries: Map.put(state.entries, id, live)}}
+        if activation_owner_alive?(state, id) do
+          live = drop_previous_secret(record, now)
+          {live, %{state | entries: Map.put(state.entries, id, live)}}
+        else
+          {nil, remove(state, id)}
+        end
 
       _missing_or_expired ->
         {nil, remove(state, id)}
+    end
+  end
+
+  # A new request may reach the store before the previous owner's DOWN arrives.
+  defp activation_owner_alive?(state, id) do
+    case Map.get(state.pending, id) do
+      {owner, _monitor} -> Process.alive?(owner)
+      nil -> true
     end
   end
 
@@ -294,7 +546,7 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
         watch(state, scope, lease, owner, remaining)
 
       %{owner: ^owner} ->
-        {:reply, {:ok, self()}, state}
+        {:reply, {:ok, self(), activation_committed?(state, scope)}, state}
 
       %{owner: existing} = watcher ->
         if Process.alive?(existing) do
@@ -314,8 +566,11 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
       timer: :erlang.start_timer(remaining, self(), {:lease, scope})
     }
 
-    {:reply, {:ok, self()}, %{state | watchers: Map.put(state.watchers, scope, watcher)}}
+    state = %{state | watchers: Map.put(state.watchers, scope, watcher)}
+    {:reply, {:ok, self(), activation_committed?(state, scope)}, state}
   end
+
+  defp activation_committed?(state, scope), do: not Map.has_key?(state.pending, scope)
 
   defp arm(state, _scope, nil, _now), do: state
 
@@ -339,6 +594,7 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
       send(watcher.owner, {:snodo_webhook_lease_closed, self(), watcher.lease})
     end
 
+    state = clear_activation(state, scope)
     %{state | entries: Map.delete(state.entries, scope), watchers: watchers}
   end
 
@@ -347,21 +603,22 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
     Process.demonitor(watcher.monitor, [:flush])
   end
 
-  defp await_owner(record, nil), do: {:ok, record}
+  @doc false
+  def await_worker(nil), do: :ok
 
-  defp await_owner(record, owner) do
+  def await_worker(owner) do
     monitor = Process.monitor(owner)
 
     receive do
       {:DOWN, ^monitor, :process, ^owner, :noconnection} ->
-        {:error, :worker_shutdown_unconfirmed, record}
+        {:error, :worker_shutdown_unconfirmed}
 
       {:DOWN, ^monitor, :process, ^owner, _reason} ->
-        {:ok, record}
+        :ok
     after
       @worker_shutdown_ms ->
         Process.demonitor(monitor, [:flush])
-        {:error, :worker_shutdown_timeout, record}
+        {:error, :worker_shutdown_timeout}
     end
   end
 
