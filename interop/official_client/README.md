@@ -16,7 +16,11 @@ npm --prefix interop/official_client ci --ignore-scripts
 ERL_FLAGS='+S 4:4' npm --prefix interop/official_client run check
 ```
 
-The SDK requires Node.js 20 or newer. CI pins
+The SDK requires Node.js 20 or newer. The interop fixture keeps
+`@hono/node-server` on the 2.1 patch line for Node.js 20 compatibility.
+[Hono Node adapter version requirements](https://github.com/honojs/node-server/releases/tag/v2.2.0)
+
+CI pins
 [Node.js 24.21.0 LTS](https://nodejs.org/en/blog/release/v24.21.0), Elixir 1.20, and
 OTP 29. The compatibility workflow runs these checks as a gate and uploads
 their output as `official-client-acceptance`, including on check failures.
