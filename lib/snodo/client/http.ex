@@ -315,8 +315,8 @@ defmodule Snodo.Client.HTTP do
   # Runs in a process linked to `stream`, a `Snodo.Client.HTTP.Stream`. Sends
   # the request, then feeds every decoded event-stream message to `stream` as
   # `{:mcp_stream_message, message}`, and ends with `{:mcp_stream_end,
-  # outcome}`. The ack deadline is `timeout`; once the first message has
-  # arrived the read waits without limit. `:max_response_bytes` applies to the
+  # outcome}`. The ack deadline is `timeout`. After a valid acknowledgement
+  # the read waits without limit. `:max_response_bytes` applies to the
   # head and to each event.
   @doc false
   @spec read_stream(pid(), state(), [{String.t(), String.t()}], map(), timeout()) :: :ok
@@ -1284,7 +1284,11 @@ defmodule Snodo.Client.HTTP do
   defp handle_event({:ok, message}, %{stream: stream} = conn)
        when is_map(message) and is_pid(stream) do
     send(stream, {:mcp_stream_message, message})
-    {:ok, %{conn | deadline: Deadline.new(timeout: :infinity)}}
+
+    case SubscriptionStream.acknowledged_filter(message) do
+      {:ok, _accepted} -> {:ok, %{conn | deadline: Deadline.new(timeout: :infinity)}}
+      :error -> {:ok, conn}
+    end
   end
 
   defp handle_event({:ok, %{"id" => id} = response}, %{id: expected})
