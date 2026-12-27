@@ -150,3 +150,43 @@ These checks show that the implemented workflows work with those clients. They
 are not general SDK conformance. The test suite covers literal legacy requests,
 shared routing, pagination, rejection cases, mixed-version routing, HTTP
 progress, cross-principal cancellation, and stdio negotiation.
+
+### MCP Inspector CLI
+
+On 2026-12-26, MCP Inspector CLI 2.21.0 (TypeScript SDK 2.6.0) ran on Node.js
+26.15.1 on macOS arm64. The checks used stdio and loopback Streamable HTTP
+with sessions enabled for the initialize-era dialects.
+[Inspector CLI documentation][inspector-cli]
+
+| Snodo fixture configuration | Inspector option | Version on both transports | Methods verified |
+| --- | --- | --- | --- |
+| All three dialects | Default | 2025-11-25 | `tools/list`, `tools/call`, `resources/read` |
+| All three dialects | `--protocol-era auto` | 2026-07-28 | `tools/list`, `tools/call`, `resources/read` |
+| 2025-06-18 only | `--protocol-era legacy` | 2025-06-18 | `tools/call` |
+
+The mixed fixture was adapted from the pinned Python interop fixture to enable
+all three dialects and return the selected version from its echo tool. The CLI's
+`initialize` smoke check and the tool's reported version agreed on both
+transports. The CLI defaults to the legacy era, so use `--protocol-era auto`
+when you want it to try modern discovery first.
+[Inspector protocol-era configuration][inspector-era]
+
+The following command runs the legacy stdio negotiation check from a Snodo
+checkout with the dev build compiled.
+
+```sh
+npm exec --yes --ignore-scripts --package=@modelcontextprotocol/inspector@2.21.0 -- \
+  mcp-inspector --cli elixir "$PWD/interop/official_python/fixture.exs" \
+  --stdio 2025-06-18 --sessions -- --method initialize --protocol-era legacy \
+  --format json --quiet --stored-auth-only
+```
+
+With the Events interop fixture and `--protocol-era modern`, the CLI also
+listed `counter.changed` and `health.changed` on both transports. Polling
+`health.changed` preserved the argument `Région 1` in the event data and
+advanced the cursor from `before` to `after`.
+[Events fixture][inspector-events-fixture]
+
+[inspector-cli]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/clients/cli/README.md
+[inspector-era]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/docs/mcp-server-configuration.md#inspector-specific-per-server-fields
+[inspector-events-fixture]: https://github.com/joshrotenberg/snodo/blob/main/interop/official_client/events_fixture.exs
