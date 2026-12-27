@@ -8,7 +8,11 @@ event data, cursors and access decisions.
 descriptor = %{
   "name" => "counter.changed",
   "description" => "Fires when the counter changes",
-  "inputSchema" => %{"type" => "object"},
+  "inputSchema" => %{
+    "type" => "object",
+    "required" => ["region"],
+    "properties" => %{"region" => %{"type" => "string", "x-mcp-header" => "Region"}}
+  },
   "payloadSchema" => %{"type" => "object", "properties" => %{"count" => %{"type" => "integer"}}}
 }
 
@@ -53,6 +57,29 @@ descriptor needs a poll callback, a push source, or both.
   `"eventId"`, an ISO 8601 `"timestamp"` with an offset, and object-valued
   `"data"`. The extension sets the name from the descriptor. The batch
   may include `"hasMore"`, `"truncated"`, and `"nextPollMs"`.
+
+## Polling from Snodo.Client
+
+For Streamable HTTP, pass the Events extension to supply the `Mcp-Name`
+header. When the descriptor uses `x-mcp-header`, pass its advertised input
+schema so the client also mirrors those arguments into `Mcp-Param-*` headers.
+
+```elixir
+alias Snodo.Client
+alias Snodo.Extensions.Events
+
+{:ok, %{"events" => descriptors}} = Client.request(client, "events/list")
+event = Enum.find(descriptors, &(&1["name"] == "counter.changed"))
+params = %{"name" => event["name"], "arguments" => %{"region" => "Région 1"}}
+
+{:ok, batch} =
+  Client.request(client, "events/poll", params,
+    extension: Events,
+    argument_schema: event["inputSchema"]
+  )
+```
+
+Save `batch["cursor"]` and pass it as `"cursor"` on the next poll.
 
 ## Push sources
 

@@ -1,6 +1,7 @@
 defmodule Snodo.Extensions.EventsAcceptanceTest do
   use ExUnit.Case, async: true
 
+  alias Snodo.Client
   alias Snodo.Extensions.Events
   alias Snodo.Protocol.V2026_07_28
   alias Snodo.Router
@@ -317,6 +318,30 @@ defmodule Snodo.Extensions.EventsAcceptanceTest do
 
     assert %{"result" => %{"cursor" => "head"}} = dispatch(runtime, "events/poll", params)
     assert_received {:polled, ^arguments}
+  end
+
+  test "the HTTP client mirrors annotated arguments from the discovered event schema" do
+    runtime = runtime(events: [annotated_definition("counter")])
+    listener = start_supervised!({StreamableHTTP.Server, runtime: runtime, port: 0})
+    assert {:ok, client} = Client.connect({:http, StreamableHTTP.Server.url(listener)})
+
+    try do
+      assert {:ok, %{"events" => [%{"name" => "counter", "inputSchema" => schema}]}} =
+               Client.request(client, "events/list")
+
+      params = %{"name" => "counter", "arguments" => %{"region" => "Région 1"}}
+
+      assert {:error, %Snodo.Error{code: -32_020}} =
+               Client.request(client, "events/poll", params, extension: Events)
+
+      assert {:ok, %{"events" => [], "cursor" => "head"}} =
+               Client.request(client, "events/poll", params,
+                 extension: Events,
+                 argument_schema: schema
+               )
+    after
+      Client.close(client)
+    end
   end
 
   test "HTTP header failures preserve the caller's catalog visibility" do
