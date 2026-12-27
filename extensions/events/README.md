@@ -215,6 +215,30 @@ application's retry limit. A sender exception or exit counts as
 `:connection_refused`. The application owns source lifecycle and retry
 scheduling. The MCP extension currently advertises poll and push sources.
 
+### Bounded webhook retries
+
+`Snodo.Extensions.Events.Webhook.RetryQueue` combines the watermark with
+a per-lease retry schedule. Enqueue occurrences in upstream order and
+record the batch cursor after enqueuing the last event. Take due work with
+`take_due/2`, pass its message and original lease record to
+`Delivery.attempt/4`, and apply the result with `complete/4`. Keep one
+queue per lease and serialize these state transitions in its owner.
+
+The queue caps retained deliveries at 256. It retries after 5, 30, 120,
+and 300 seconds, for at most five attempts within ten minutes from the
+first attempt. Pass monotonic milliseconds to the queue. If the owner
+suspends delivery, stop taking work and use a clock that excludes the
+suspended time.
+
+Each retry reuses the encoded body and message ID. Acknowledgements,
+permanent failures, and exhausted retries settle their delivery entries.
+The cursor advances only after preceding deliveries settle. Monitor
+delivery workers and report a retryable timeout when a worker exits
+without an outcome. `take_due/2` includes outstanding worker deadlines
+in its wake-up time and returns an expired worker's attempt reference so
+the owner can cancel it. Late results for an expired reference are ignored.
+[SEP-3415 webhook event delivery](https://modelcontextprotocol.io/seps/3415-events-extension#webhook-event-delivery)
+
 ## Limits and errors
 
 The catalog page size defaults to 100. A listing cursor expires when the
