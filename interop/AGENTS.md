@@ -4,7 +4,10 @@ Three independent checks against pinned third-party code. Each directory has a R
 
 ## official_client
 
-The unmodified official TypeScript client (`@modelcontextprotocol/client`, version pinned in `official_client/package.json`) against snodo servers over stdio and HTTP. It is part of the gates in the root `AGENTS.md`.
+The official TypeScript client against Snodo servers, and `Snodo.Client`
+against the official TypeScript Events server over stdio and HTTP. SDK
+versions are pinned in `official_client/package.json`. These are part of the
+gates in the root `AGENTS.md`.
 
 ```sh
 MIX_ENV=dev mix compile
@@ -13,10 +16,11 @@ MIX_ENV=dev mix compile
 (cd integrations/plug && MIX_ENV=dev mix compile)
 cd interop/official_client
 npm ci --ignore-scripts
-npm run check             # baseline, MRTR, progress, OAuth, and Events
+npm run check             # baseline, MRTR, progress, OAuth, and Events in both directions
 ```
 
-The `*_fixture.exs` files are the servers under test. A change to wire shapes, transports, MRTR, progress, OAuth, or Events should keep the acceptance checks passing. `oauth_fixture.exs` loads the code compiled in `integrations/oauth` (`MIX_BUILD_PATH` or `SNODO_OAUTH_BUILD` override the build directory). `check_hexpm.mjs` exercises a separate consumer and is not part of `npm run check`.
+The `*_fixture.exs` files are Snodo servers under test. `events_client.exs`
+exercises the official TypeScript server. A change to wire shapes, transports, MRTR, progress, OAuth, or Events should keep the acceptance checks passing. `oauth_fixture.exs` loads the code compiled in `integrations/oauth` (`MIX_BUILD_PATH` or `SNODO_OAUTH_BUILD` override the build directory). `check_hexpm.mjs` exercises a separate consumer and is not part of `npm run check`.
 
 ## official_python
 

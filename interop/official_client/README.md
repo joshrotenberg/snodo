@@ -1,9 +1,8 @@
-# Official TypeScript client acceptance
+# Official TypeScript SDK acceptance
 
-These checks use the unmodified `@modelcontextprotocol/client` package, at the
-version pinned in `package.json`, and its locked transitive dependencies against compiled public framework APIs.
-They pin protocol **2026-07-28**; passing them is not a claim of support for older
-protocol versions or every current feature.
+These checks exercise Snodo with the official TypeScript client and server
+packages pinned in `package.json` and their locked transitive dependencies.
+The fixtures cover selected features of protocol **2026-07-28**.
 
 From the repository root:
 
@@ -17,7 +16,7 @@ npm --prefix interop/official_client ci --ignore-scripts
 ERL_FLAGS='+S 4:4' npm --prefix interop/official_client run check
 ```
 
-The client requires Node.js 20 or newer. CI pins
+The SDK requires Node.js 20 or newer. CI pins
 [Node.js 24.21.0 LTS](https://nodejs.org/en/blog/release/v24.21.0), Elixir 1.20, and
 OTP 29. The compatibility workflow runs these checks as a gate and uploads
 their output as `official-client-acceptance`, including on check failures.
@@ -69,6 +68,12 @@ their output as `official-client-acceptance`, including on check failures.
   loopback receiver. It refreshes once while the acknowledgement is withheld
   and again after the worker advances its safe cursor. The fixture verifies
   that unsubscribe removes both the lease and its worker.
+- `check:events-server` runs `Snodo.Client` against the official TypeScript
+  server 2.6.0 and Node adapter 2.1.3. It checks discovery and the initial and
+  replay polls over stdio and loopback HTTP. The annotated event preserves a
+  Unicode argument through the HTTP mirror. The same poll without the
+  advertised schema returns `-32020`.
+  [TypeScript SDK 2.6.0 Events server](https://github.com/modelcontextprotocol/typescript-sdk/blob/v2.6.0/docs/servers/events.md).
 
 Successful checks print JSON summaries. An assertion or process error fails the
 command; the workflow does not suppress failures. MRTR fixtures bind HTTP to
@@ -91,6 +96,7 @@ npm run check:events -- --http
 npm run check:events -- --plug
 npm run check:events -- --webhook
 npm run check:events -- --webhook-routes
+npm run check:events-server
 ```
 
 `SNODO_ELIXIR` selects the Elixir executable. A wrapper script should `exec`
@@ -98,7 +104,7 @@ Elixir so the fixture timeout can stop it. `SNODO_EBIN` overrides the default
 `_build/dev/lib/snodo/ebin` directory. The OAuth fixture loads every
 application under `integrations/oauth/_build/dev/lib`, or under
 `$MIX_BUILD_PATH/lib` when `MIX_BUILD_PATH` is set; `SNODO_OAUTH_BUILD` overrides
-that directory. The Events fixture uses
+that directory. The Events fixtures use
 `extensions/events/_build/dev/lib/snodo_events/ebin` and, for Plug,
 `integrations/plug/_build/dev/lib`. Set `SNODO_EVENTS_EBIN` and
 `SNODO_PLUG_BUILD` to override those paths.
