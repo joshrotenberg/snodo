@@ -14,6 +14,8 @@ defmodule Snodo.Extensions.Events.Webhook.Worker do
   alias Snodo.Extensions.Events.Webhook.SubscriptionStore.Record
 
   @attempt_timeout_ms 5_000
+  @initial_delivery_status %{"active" => true, "lastDeliveryAt" => nil, "lastError" => nil}
+  @delivery_error_reasons [:connection_refused, :timeout, :tls_error, :http_4xx, :http_5xx]
 
   @doc """
   Starts a temporary supervised worker.
@@ -43,6 +45,10 @@ defmodule Snodo.Extensions.Events.Webhook.Worker do
   @spec cursor(GenServer.server()) :: Watermark.cursor()
   def cursor(worker), do: GenServer.call(worker, :cursor)
 
+  @doc false
+  @spec refresh_snapshot(GenServer.server()) :: {Watermark.cursor(), map()}
+  def refresh_snapshot(worker), do: GenServer.call(worker, :refresh_snapshot)
+
   @impl true
   def init(opts) do
     Process.flag(:trap_exit, true)
@@ -63,6 +69,7 @@ defmodule Snodo.Extensions.Events.Webhook.Worker do
          record: record,
          active?: active?,
          queue: queue,
+         delivery_status: @initial_delivery_status,
          delivery: [authorize: authorize, send: send],
          observer: observer,
          timeout: timeout,
@@ -92,6 +99,10 @@ defmodule Snodo.Extensions.Events.Webhook.Worker do
   end
 
   def handle_call(:cursor, _from, state), do: {:reply, RetryQueue.cursor(state.queue), state}
+
+  def handle_call(:refresh_snapshot, _from, state) do
+    {:reply, {RetryQueue.cursor(state.queue), state.delivery_status}, state}
+  end
 
   @impl true
   def handle_continue(:drive, state), do: {:noreply, drive(state)}
@@ -203,7 +214,7 @@ defmodule Snodo.Extensions.Events.Webhook.Worker do
          timeout
        ) do
     timer = :erlang.start_timer(timeout, self(), :attempt)
-    task = Task.async(fn -> Delivery.attempt(store, record, message, delivery) end)
+    task = Task.async(fn -> Delivery.attempt_for_worker(store, record, message, delivery) end)
     %{state | worker: %{attempt: attempt, task: task, timer: timer}}
   end
 
@@ -211,7 +222,8 @@ defmodule Snodo.Extensions.Events.Webhook.Worker do
     cancel_timer(worker.timer)
     {:ok, decision, queue} = RetryQueue.complete(state.queue, worker.attempt, outcome)
     notify(state, decision)
-    state = %{state | queue: queue, worker: nil}
+    status = record_delivery(state.delivery_status, outcome)
+    state = %{state | queue: queue, worker: nil, delivery_status: status}
 
     case decision do
       {:failed, reason} when reason in [:forbidden, :inactive_subscription] ->
@@ -221,6 +233,26 @@ defmodule Snodo.Extensions.Events.Webhook.Worker do
         {:noreply, state, {:continue, :drive}}
     end
   end
+
+  defp record_delivery(_status, :acknowledged) do
+    Map.put(@initial_delivery_status, "lastDeliveryAt", timestamp())
+  end
+
+  defp record_delivery(status, {:abandon, reason}) when reason in [:gone, :payload_too_large],
+    do: record_failure(status, :http_4xx)
+
+  defp record_delivery(status, {:retry, reason}) when reason in @delivery_error_reasons,
+    do: record_failure(status, reason)
+
+  defp record_delivery(status, _outcome), do: status
+
+  defp record_failure(status, reason) do
+    status
+    |> Map.put("lastError", Atom.to_string(reason))
+    |> Map.put_new_lazy("failedSince", &timestamp/0)
+  end
+
+  defp timestamp, do: DateTime.utc_now() |> DateTime.to_iso8601()
 
   defp cancel_timer(nil), do: :ok
   defp cancel_timer(timer), do: Process.cancel_timer(timer)

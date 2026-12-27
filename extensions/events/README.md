@@ -321,6 +321,16 @@ manages its refreshes. Unsubscribe uses the authenticated principal and exact
 subscription key, waits for worker shutdown, and returns an empty result. The owner can remove a lease after losing event
 visibility. The route still checks argument mirrors for a known event.
 
+Refreshing a live worker includes its `deliveryStatus`. The response reports
+`active: true`, the UTC timestamp of the latest acknowledged delivery
+(`lastDeliveryAt`), and the latest delivery failure category (`lastError`).
+Both fields are null until the worker has results to report. A failure
+streak adds an ISO 8601 `failedSince` timestamp. An acknowledged delivery
+clears the streak. Each newly started worker starts with empty delivery
+history. Callback redirects follow the retry schedule and leave delivery
+status unchanged. The response reports the categories defined by
+[SEP-3415](https://modelcontextprotocol.io/seps/3415-events-extension#webhook-delivery-status).
+
 ## Limits and errors
 
 The catalog page size defaults to 100. A listing cursor expires when the

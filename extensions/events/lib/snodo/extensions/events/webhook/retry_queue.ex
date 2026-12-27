@@ -152,7 +152,7 @@ defmodule Snodo.Extensions.Events.Webhook.RetryQueue do
   attempts at the elapsed deadline if no result arrives.
   Unknown or repeated references return `{:error, :unknown_attempt}`.
   """
-  @spec complete(t(), reference(), Delivery.outcome(), integer()) ::
+  @spec complete(t(), reference(), Delivery.worker_outcome(), integer()) ::
           {:ok, decision(), t()} | {:error, :unknown_attempt}
   def complete(
         %__MODULE__{} = queue,

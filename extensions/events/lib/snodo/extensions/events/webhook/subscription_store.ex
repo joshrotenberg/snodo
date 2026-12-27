@@ -103,14 +103,14 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
   end
 
   @doc false
-  def refresh(store, %Record{key: key, lease: lease}, worker, secret, ttl_ms, outcome, cursor) do
+  def refresh(store, %Record{key: key, lease: lease}, worker, secret, ttl_ms, outcome, snapshot) do
     with {:ok, ttl} <- grant_ttl(ttl_ms),
          true <- Message.valid_secret?(secret) do
       deadline = min(outcome.deadline, route_deadline())
 
       request =
         {:refresh, scope(key), lease, worker, :binary.copy(secret), ttl, deadline, outcome,
-         cursor}
+         snapshot}
 
       GenServer.call(store, request, :infinity)
     else
@@ -240,7 +240,7 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
   end
 
   def handle_call(
-        {:refresh, id, lease, worker, secret, ttl, deadline, outcome, cursor},
+        {:refresh, id, lease, worker, secret, ttl, deadline, outcome, {cursor, delivery_status}},
         {owner, _tag},
         state
       ) do
@@ -251,7 +251,7 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
          %Record{lease: ^lease} <- current,
          ^worker <- live_worker(state, id),
          record = grant(%{current | secret: secret}, ttl, now, wall_time),
-         result = subscription_reply(record, cursor, false),
+         result = subscription_reply(record, cursor, false, delivery_status),
          true <- RouteOutcome.commit(outcome, result) do
       {:reply, {:ok, :refreshed, _record}, state} = save_lease(state, current, record, now)
       {:reply, result, state}
@@ -389,8 +389,8 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
     end
   end
 
-  defp subscription_reply(record, cursor, truncated?),
-    do: {:ok, {record.key.id, record.refresh_before, cursor, truncated?}}
+  defp subscription_reply(record, cursor, truncated?, delivery_status \\ nil),
+    do: {:ok, {record.key.id, record.refresh_before, cursor, truncated?, delivery_status}}
 
   defp grant(record, ttl, now, wall_time) do
     %{

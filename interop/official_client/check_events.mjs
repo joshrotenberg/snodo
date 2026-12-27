@@ -372,6 +372,7 @@ async function verifyWebhookRoutes(
     assert.equal(subscription.cursor, "before");
     const initial = await exchanges.waitFor((item) => item.method === "events/subscribe");
     assert.equal(initial.body.result.cursor, "before");
+    assert.equal(initial.body.result.deliveryStatus, undefined);
 
     const checkpoint = once(fixtureLines, "line", { signal: AbortSignal.timeout(4_000) })
       .then(([line]) => JSON.parse(line));
@@ -388,6 +389,9 @@ async function verifyWebhookRoutes(
       item.method === "events/subscribe" && item.sentPhase === "pending", 4_000);
     assert.equal(pending.body.result.id, initial.body.result.id);
     assert.equal(pending.body.result.cursor, "before");
+    assert.deepEqual(pending.body.result.deliveryStatus, {
+      active: true, lastDeliveryAt: null, lastError: null,
+    });
 
     acknowledge();
     const refreshed = await exchanges.waitFor((item) =>
@@ -395,6 +399,15 @@ async function verifyWebhookRoutes(
       item.body.result?.cursor === "after");
     assert.equal(refreshed.body.result.id, initial.body.result.id);
     assert.ok(Date.parse(refreshed.body.result.refreshBefore) > Date.parse(initial.body.result.refreshBefore));
+    const status = refreshed.body.result.deliveryStatus;
+    assert.equal(status.active, true);
+    assert.ok(Number.isFinite(Date.parse(status.lastDeliveryAt)));
+    assert.equal(status.lastError, null);
+
+    // A fresh request means the SDK accepted the preceding refresh result.
+    const known = new Set(exchanges.values);
+    await exchanges.waitFor((item) => item.method === "events/subscribe" && !known.has(item));
+    assert.deepEqual(subscription.deliveryStatus, status);
 
     for (const item of exchanges.values) {
       if (item.method === "events/subscribe" && item.receivedPhase !== "acknowledged") {
@@ -415,7 +428,7 @@ async function verifyWebhookRoutes(
     assert.equal(exchange.region, expectedHeader);
   }
 
-  return { transport: "http", event: "webhook-event", pendingCursor: "before", refreshCursor: "after", unsubscribed: true };
+  return { transport: "http", event: "webhook-event", pendingCursor: "before", refreshCursor: "after", deliveryStatus: true, unsubscribed: true };
 }
 
 async function webhook() {
