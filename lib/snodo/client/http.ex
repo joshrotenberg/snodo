@@ -452,7 +452,7 @@ defmodule Snodo.Client.HTTP do
   defp build_request_headers(policy, message, opts, extra) do
     message_headers(policy) ++
       mirrored_headers(policy, message) ++
-      parameter_headers(policy, message, Keyword.get(opts, :tool)) ++ extra
+      parameter_headers(message, argument_schema(policy, opts)) ++ extra
   end
 
   defp message_headers(%Policy{} = policy) do
@@ -531,11 +531,18 @@ defmodule Snodo.Client.HTTP do
 
   # `x-mcp-header` arguments of a tools/call, when the caller passed the tool
   # definition. A null or absent argument sends no header.
-  defp parameter_headers(
-         %Policy{tool_parameter_headers?: true},
-         %{"params" => %{"arguments" => arguments}},
-         %{"inputSchema" => schema}
-       )
+  defp argument_schema(%Policy{tool_parameter_headers?: true}, opts) do
+    case Keyword.get(opts, :tool) do
+      %{"inputSchema" => schema} -> schema
+      _other -> nil
+    end
+  end
+
+  defp argument_schema(_policy, opts) do
+    if Keyword.get(opts, :extension), do: Keyword.get(opts, :argument_schema)
+  end
+
+  defp parameter_headers(%{"params" => %{"arguments" => arguments}}, schema)
        when is_map(arguments) and is_map(schema) do
     case ParamHeaders.annotations(schema) do
       {:ok, annotations} -> Enum.flat_map(annotations, &parameter_header(&1, arguments))
@@ -543,7 +550,7 @@ defmodule Snodo.Client.HTTP do
     end
   end
 
-  defp parameter_headers(_policy, _message, _tool), do: []
+  defp parameter_headers(_message, _schema), do: []
 
   defp parameter_header(annotation, arguments) do
     case arguments |> dig(annotation.path) |> ParamHeaders.plain_value() do

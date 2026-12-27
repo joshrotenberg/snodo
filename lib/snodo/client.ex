@@ -558,6 +558,9 @@ defmodule Snodo.Client do
       HTTP its `transport_policy/2` supplies routing headers for the exact
       protocol version. On 2025-11-25 this option is required on every
       transport for unlisted methods, as described below.
+    * `:argument_schema` - a JSON Schema for `params["arguments"]` on an
+      extension request. On HTTP, pass the input schema advertised by the
+      server to mirror its `x-mcp-header` arguments. Use with `:extension`.
     * `:answer_input` - when `false`, an `input_required` result is returned
       as `{:input_required, result}` even though the client has
       `:input_handlers`. Defaults to `true`.
@@ -765,6 +768,7 @@ defmodule Snodo.Client do
           :tool,
           :on_response_headers,
           :extension,
+          :argument_schema,
           :on_cache_credential,
           :cache_token
         ]) ++
