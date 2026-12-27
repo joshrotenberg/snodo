@@ -36,11 +36,12 @@ defmodule Snodo.Extensions.Events.Webhook.RetryQueue do
           }
   end
 
-  @enforce_keys [:subscription_id, :watermark]
-  defstruct [:subscription_id, :watermark, next_order: 0, waiting: %{}, running: %{}]
+  @enforce_keys [:subscription_id, :event_name, :watermark]
+  defstruct [:subscription_id, :event_name, :watermark, next_order: 0, waiting: %{}, running: %{}]
 
   @opaque t :: %__MODULE__{
             subscription_id: String.t(),
+            event_name: String.t(),
             watermark: Watermark.t(),
             next_order: non_neg_integer(),
             waiting: %{optional(non_neg_integer()) => Entry.t()},
@@ -57,7 +58,12 @@ defmodule Snodo.Extensions.Events.Webhook.RetryQueue do
   @spec new(Record.t(), Watermark.cursor()) :: {:ok, t()} | {:error, :invalid_cursor}
   def new(%Record{} = record, cursor) do
     with {:ok, watermark} <- Watermark.new(cursor) do
-      {:ok, %__MODULE__{subscription_id: record.key.id, watermark: watermark}}
+      {:ok,
+       %__MODULE__{
+         subscription_id: record.key.id,
+         event_name: record.key.name,
+         watermark: watermark
+       }}
     end
   end
 
@@ -66,7 +72,8 @@ defmodule Snodo.Extensions.Events.Webhook.RetryQueue do
   def cursor(%__MODULE__{} = queue), do: Watermark.cursor(queue.watermark)
 
   @doc """
-  Enqueues an occurrence in upstream order, ready to send at `now`.
+  Enqueues an occurrence of the subscribed event in upstream order,
+  ready to send at `now`.
 
   The body is encoded with the current safe cursor. Every attempt for this
   occurrence reuses the same bytes and message ID. Returns
@@ -78,7 +85,7 @@ defmodule Snodo.Extensions.Events.Webhook.RetryQueue do
              :delivery_limit | :invalid_payload | :invalid_subscription_id | :payload_too_large}
   def enqueue(queue, occurrence, now \\ System.monotonic_time(:millisecond))
 
-  def enqueue(%__MODULE__{} = queue, %{"name" => _name} = occurrence, now)
+  def enqueue(%__MODULE__{event_name: name} = queue, %{"name" => name} = occurrence, now)
       when is_integer(now) and not is_map_key(occurrence, "type") do
     with {:ok, delivery, watermark} <- Watermark.track(queue.watermark),
          {:ok, message} <-
@@ -162,6 +169,10 @@ defmodule Snodo.Extensions.Events.Webhook.RetryQueue do
         finish(%{queue | running: running}, entry, outcome, now)
     end
   end
+
+  @doc false
+  @spec deadline(t(), reference()) :: integer()
+  def deadline(%__MODULE__{} = queue, attempt), do: Map.fetch!(queue.running, attempt).deadline
 
   defp take_waiting(queue, now, running_deadline) do
     next = Enum.min_by(queue.waiting, &due_order/1, fn -> nil end)

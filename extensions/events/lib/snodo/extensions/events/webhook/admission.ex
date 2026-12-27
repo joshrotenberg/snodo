@@ -80,6 +80,8 @@ defmodule Snodo.Extensions.Events.Webhook.Admission do
 
   Ownership is sufficient for cleanup after event access or callback consent
   has been withdrawn. The returned record lets the caller close its source.
+  If the worker's shutdown cannot be confirmed, the internal error keeps
+  the removed record in its cause as `{reason, record}` for source cleanup.
   """
   @spec unsubscribe(t(), map(), Context.t()) :: {:ok, Record.t()} | {:error, Error.t()}
   def unsubscribe(%__MODULE__{} = admission, params, %Context{} = context) do
@@ -89,6 +91,10 @@ defmodule Snodo.Extensions.Events.Webhook.Admission do
     else
       :not_found ->
         extension_error(-32_023, "Unknown Events subscription", %{"kind" => "subscription"})
+
+      {:error, reason, %Record{} = record} ->
+        {:error,
+         Error.internal("Events webhook worker shutdown could not be confirmed", {reason, record})}
 
       {:error, %Error{}} = error ->
         error
