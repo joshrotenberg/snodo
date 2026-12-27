@@ -1,6 +1,6 @@
 defmodule Snodo.Extensions.Events do
   @moduledoc """
-  Poll and push delivery for MCP Events on protocol 2026-07-28.
+  Poll, push, and opt-in webhook delivery for MCP Events on protocol 2026-07-28.
 
   Install the entry returned by `extension/1` on a runtime. The catalog
   advertises event types, and the application owns their data, authorization
@@ -15,6 +15,8 @@ defmodule Snodo.Extensions.Events do
   alias Snodo.Extensions.Events.Catalog
   alias Snodo.Extensions.Events.Poll
   alias Snodo.Extensions.Events.Push
+  alias Snodo.Extensions.Events.Request
+  alias Snodo.Extensions.Events.Webhook.Routes
   alias Snodo.JSONValue
   alias Snodo.Pagination
 
@@ -32,6 +34,10 @@ defmodule Snodo.Extensions.Events do
 
   `:page_size` and `:max_events` default to 100. `:validator` defaults to
   `Snodo.Schema.Validator.Basic`.
+
+  Supply `:webhooks` to enable webhook routes and mark each supported
+  event with `webhook: true`. See the package README for the supervised
+  source opener and callback approval configuration.
   """
   @spec extension(keyword()) :: {module(), map()}
   def extension(opts) do
@@ -47,13 +53,20 @@ defmodule Snodo.Extensions.Events do
       raise ArgumentError, "Events validator must export validate/2"
     end
 
-    {__MODULE__,
-     %{
-       catalog: opts |> Keyword.fetch!(:events) |> Catalog.new(),
-       pagination: Pagination.new(page_size: Keyword.get(opts, :page_size, 100)),
-       max_events: max_events,
-       validator: validator
-     }}
+    webhooks = Keyword.get(opts, :webhooks)
+    catalog = Catalog.new(Keyword.fetch!(opts, :events), not is_nil(webhooks))
+
+    settings = %{
+      catalog: catalog,
+      pagination: Pagination.new(page_size: Keyword.get(opts, :page_size, 100)),
+      max_events: max_events,
+      validator: validator
+    }
+
+    case webhooks do
+      nil -> {__MODULE__, settings}
+      options -> {Routes, Map.put(settings, :webhooks, Routes.configure!(options))}
+    end
   end
 
   @impl true
@@ -132,17 +145,7 @@ defmodule Snodo.Extensions.Events do
   @impl true
   def transport_policy(%Snodo.Envelope{method: method}, policy)
       when method in ["events/poll", "events/stream"] do
-    %{
-      policy
-      | stream_mode: if(method == "events/stream", do: :sse, else: :json),
-        stream_keepalive?: method != "events/stream",
-        required_headers: Enum.uniq(["mcp-name" | policy.required_headers]),
-        mirrored_headers:
-          Map.put(policy.mirrored_headers, "mcp-name", %{
-            path: ["params", "name"],
-            encoding: :base64_sentinel
-          })
-    }
+    Request.named_http_policy(policy, if(method == "events/stream", do: :sse, else: :json))
   end
 
   def transport_policy(_envelope, policy), do: policy

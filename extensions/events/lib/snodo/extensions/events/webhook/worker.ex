@@ -55,12 +55,13 @@ defmodule Snodo.Extensions.Events.Webhook.Worker do
 
     with true <- valid_options?(record, authorize, send, observer, timeout),
          {:ok, queue} <- RetryQueue.new(record, Keyword.get(opts, :cursor)),
-         {:ok, store_pid} <- attach(store, record) do
+         {:ok, store_pid, active?} <- attach(store, record) do
       {:ok,
        %{
          store_pid: store_pid,
          store_monitor: Process.monitor(store_pid),
          record: record,
+         active?: active?,
          queue: queue,
          delivery: [authorize: authorize, send: send],
          observer: observer,
@@ -98,6 +99,13 @@ defmodule Snodo.Extensions.Events.Webhook.Worker do
   @impl true
   def handle_info({:timeout, wake, :due}, %{wake: wake} = state) do
     {:noreply, drive(%{state | wake: nil})}
+  end
+
+  def handle_info(
+        {:snodo_webhook_lease_active, store_pid, lease},
+        %{store_pid: store_pid, record: %Record{lease: lease}} = state
+      ) do
+    {:noreply, %{state | active?: true}, {:continue, :drive}}
   end
 
   def handle_info(
@@ -148,6 +156,8 @@ defmodule Snodo.Extensions.Events.Webhook.Worker do
   catch
     :exit, {_reason, {GenServer, :call, _args}} -> {:error, :store_unavailable}
   end
+
+  defp drive(%{active?: false} = state), do: state
 
   defp drive(%{worker: nil} = state) do
     cancel_timer(state.wake)

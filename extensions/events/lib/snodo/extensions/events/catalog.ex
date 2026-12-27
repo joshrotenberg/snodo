@@ -8,8 +8,8 @@ defmodule Snodo.Extensions.Events.Catalog do
   alias Snodo.Transport.ParamHeaders
 
   @doc false
-  def new(definitions) when is_list(definitions) do
-    catalog = Map.new(definitions, &entry!/1)
+  def new(definitions, webhooks? \\ false) when is_list(definitions) do
+    catalog = Map.new(definitions, &entry!(&1, webhooks?))
 
     if map_size(catalog) != length(definitions) do
       raise ArgumentError, "Duplicate Events catalog name"
@@ -68,18 +68,20 @@ defmodule Snodo.Extensions.Events.Catalog do
 
   defp entry!(
          {%{"name" => name, "inputSchema" => input, "payloadSchema" => payload} = descriptor,
-          opts}
+          opts},
+         webhooks?
        )
        when is_binary(name) and byte_size(name) > 0 and is_list(opts) do
     poll = Keyword.get(opts, :poll)
     push = Keyword.get(opts, :push)
+    webhook = if webhooks? and Keyword.get(opts, :webhook, false) == true, do: true
     authorize = Keyword.fetch!(opts, :authorize)
     visible? = Keyword.get(opts, :visible?)
 
     descriptor =
       descriptor
       |> Map.put_new("description", name)
-      |> Map.put("delivery", delivery!(poll, push))
+      |> Map.put("delivery", delivery!(poll, push, webhook))
 
     validate_descriptor!(descriptor, input, payload)
     parameter_mirrors = parameter_mirrors!(input)
@@ -93,17 +95,20 @@ defmodule Snodo.Extensions.Events.Catalog do
        descriptor: descriptor,
        poll: poll,
        push: push,
+       webhook: webhook,
        authorize: authorize,
        visible?: visible?,
        parameter_mirrors: parameter_mirrors
      }}
   end
 
-  defp entry!(_definition), do: raise(ArgumentError, "Invalid Events definition")
+  defp entry!(_definition, _webhooks?), do: raise(ArgumentError, "Invalid Events definition")
 
-  defp delivery!(poll, push) do
+  defp delivery!(poll, push, webhook) do
     delivery =
-      for {mode, source} <- [{"poll", poll}, {"push", push}], not is_nil(source), do: mode
+      for {mode, source} <- [{"poll", poll}, {"push", push}, {"webhook", webhook}],
+          not is_nil(source),
+          do: mode
 
     if delivery == [] or (not is_nil(poll) and not is_function(poll, 2)) or not valid_push?(push) do
       raise ArgumentError, "Invalid Events delivery source"

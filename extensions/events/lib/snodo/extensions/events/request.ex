@@ -16,17 +16,34 @@ defmodule Snodo.Extensions.Events.Request do
 
   def admit(catalog, name, arguments, context, mode, validator) do
     with {:ok, event} <- Catalog.fetch(catalog, name, context),
-         :ok <-
-           StreamableHTTP.validate_parameter_headers(
-             context.transport,
-             arguments,
-             event.parameter_mirrors
-           ),
+         :ok <- validate_headers(event, arguments, context),
          :ok <- validate_arguments(validator, arguments, event.descriptor["inputSchema"]),
          :ok <- authorize(event, arguments, context, mode),
          {:ok, source} <- source(event, mode) do
       {:ok, event.descriptor, source}
     end
+  end
+
+  def validate_headers(event, arguments, context),
+    do:
+      StreamableHTTP.validate_parameter_headers(
+        context.transport,
+        arguments,
+        event.parameter_mirrors
+      )
+
+  def named_http_policy(policy, mode) do
+    %{
+      policy
+      | stream_mode: mode,
+        stream_keepalive?: mode != :sse,
+        required_headers: Enum.uniq(["mcp-name" | policy.required_headers]),
+        mirrored_headers:
+          Map.put(policy.mirrored_headers, "mcp-name", %{
+            path: ["params", "name"],
+            encoding: :base64_sentinel
+          })
+    }
   end
 
   def whole_number?(value, minimum) when is_number(value),
