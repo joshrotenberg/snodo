@@ -8,6 +8,7 @@ From the repository root:
 
 ```sh
 MIX_ENV=dev mix compile --warnings-as-errors
+(cd extensions/events && MIX_ENV=dev mix compile --warnings-as-errors)
 cd interop/official_python
 uv sync --frozen
 uv run --frozen python check.py
@@ -24,6 +25,13 @@ retry on each transport. The session checks start the fixture with
 elicitation and sampling callbacks answer the requests the server sends during
 a tool call.
 
+The Events check uses the SDK's generic `Method` API to list events, establish
+a polling cursor, and replay one event from the TypeScript interop fixture on
+both transports. On HTTP the SDK emits `Mcp-Name` from `name_param` and the test
+adds the fixture's Unicode `Mcp-Param-Region` mirror through the HTTP client's
+request hook. The TypeScript SDK's Events extension derives that mirror from
+the event descriptor. [Python method API][python-method] · [TypeScript Events API][ts-events]
+
 The HTTP fixtures bind to loopback on an ephemeral port and stop on stdin EOF.
 The checks do not visit elicitation URLs or call public services. A passing
 result prints a JSON summary. CI runs the same command and uploads its output
@@ -32,3 +40,6 @@ servers, remains future work as the client gains more feature coverage.
 
 `SNODO_ELIXIR` selects the Elixir executable. `SNODO_EBIN` overrides the default
 `_build/dev/lib/snodo/ebin` directory.
+
+[python-method]: https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/src/mcp/_method.py
+[ts-events]: https://github.com/modelcontextprotocol/typescript-sdk/tree/v2.6.0/packages/client/src/ext/events

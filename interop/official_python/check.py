@@ -1,13 +1,16 @@
 """Acceptance checks using the unmodified official Python MCP client."""
 
 import asyncio
+import base64
 import json
 import os
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
-from mcp import Client, StdioServerParameters, types
+import httpx2
+from mcp import Client, Method, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
+from mcp.client.streamable_http import streamable_http_client
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -16,6 +19,27 @@ ELIXIR = os.environ.get("SNODO_ELIXIR", "elixir")
 ENV = {**os.environ, "ERL_FLAGS": os.environ.get("ERL_FLAGS", "+S 4:4")}
 VERSIONS = ("2026-07-28", "2025-11-25", "2025-06-18")
 TRANSPORTS = ("stdio", "http")
+EVENTS_EXTENSION = "io.modelcontextprotocol/events"
+EVENT_REGION = "Région 1"
+
+
+class EventCatalog(types.Result):
+    events: list[dict]
+
+
+class EventPollParams(types.RequestParams):
+    name: str
+    arguments: dict[str, str]
+    cursor: str | None = None
+
+
+class EventBatch(types.Result):
+    cursor: str
+    events: list[dict]
+
+
+EVENTS_LIST = Method("events/list", types.RequestParams, EventCatalog)
+EVENTS_POLL = Method("events/poll", EventPollParams, EventBatch, name_param="name")
 
 
 @asynccontextmanager
@@ -178,6 +202,45 @@ async def progress(transport: str):
             return {"transport": transport, "progress_callbacks": len(observations)}
 
 
+async def mirror_event_region(request: httpx2.Request):
+    # The SDK mirrors the method's name. Its custom request API does not mirror
+    # properties of extension arguments from the event catalog.
+    if request.headers.get("mcp-method") == EVENTS_POLL.name:
+        encoded = base64.b64encode(EVENT_REGION.encode()).decode("ascii")
+        request.headers["Mcp-Param-Region"] = f"=?base64?{encoded}?="
+
+
+async def events(transport: str):
+    fixture = HERE.parent / "official_client/events_fixture.exs"
+    async with server(fixture, transport) as target, AsyncExitStack() as stack:
+        if transport == "http":
+            http = await stack.enter_async_context(
+                httpx2.AsyncClient(event_hooks={"request": [mirror_event_region]}, trust_env=False)
+            )
+            target = streamable_http_client(target, http_client=http)
+
+        async with Client(target, mode="auto", read_timeout_seconds=10) as client:
+            assert client.protocol_version == "2026-07-28"
+            assert EVENTS_EXTENSION in client.server_capabilities.extensions
+            catalog = await client.request(EVENTS_LIST, types.RequestParams())
+            assert sorted((entry["name"], entry["delivery"]) for entry in catalog.events) == [
+                ("counter.changed", ["push"]),
+                ("health.changed", ["poll"]),
+            ]
+
+            request = EventPollParams(name="health.changed", arguments={"region": EVENT_REGION})
+            checkpoint = await client.request(EVENTS_POLL, request)
+            assert checkpoint.cursor == "before" and checkpoint.events == []
+            request.cursor = checkpoint.cursor
+            batch = await client.request(EVENTS_POLL, request)
+            assert batch.cursor == "after"
+            (event,) = batch.events
+            assert event["eventId"] == "polled"
+            assert event["name"] == request.name
+            assert event["data"] == {"region": EVENT_REGION}
+            return {"transport": transport, "cursor": batch.cursor, "events": len(batch.events)}
+
+
 async def main():
     baseline_checks = [
         await baseline(transport, version)
@@ -191,6 +254,7 @@ async def main():
         for transport in TRANSPORTS
         for version in ("2025-11-25", "2025-06-18")
     ]
+    event_checks = [await events(transport) for transport in TRANSPORTS]
     print(
         json.dumps(
             {
@@ -198,6 +262,7 @@ async def main():
                 "mrtr": mrtr_checks,
                 "progress": progress_checks,
                 "sessions": session_checks,
+                "events": event_checks,
             }
         )
     )

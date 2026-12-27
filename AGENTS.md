@@ -58,7 +58,9 @@ MIX_ENV=dev mix compile &&
   (cd extensions/events && MIX_ENV=dev mix compile) &&
   (cd integrations/plug && MIX_ENV=dev mix compile) &&
   (cd interop/official_client && npm run check)  # official TypeScript client
-mix compile && (cd interop/official_python && uv run --frozen python check.py) # official Python client
+MIX_ENV=dev mix compile &&
+  (cd extensions/events && MIX_ENV=dev mix compile) &&
+  (cd interop/official_python && uv run --frozen python check.py) # official Python client
 ```
 
 - `mix quality` includes `mix snodo.contract`, which reports 33 evidence groups. A change that moves that count needs a reason in the pull request.
