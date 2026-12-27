@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { EventEmitter, on, once } from "node:events";
+import { createServer } from "node:http";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -228,8 +230,8 @@ async function stdio() {
   }
 }
 
-async function http(name) {
-  const child = spawn(elixir, [fixture, `--${name}`], { cwd: project, env, stdio: ["pipe", "pipe", "pipe"] });
+async function withHttpFixture(args, check) {
+  const child = spawn(elixir, [fixture, ...args], { cwd: project, env, stdio: ["pipe", "pipe", "pipe"] });
   const exited = once(child, "exit");
   const lines = createInterface({ input: child.stdout });
   const output = observeStderr(child.stderr);
@@ -242,18 +244,7 @@ async function http(name) {
       ]);
       const endpoint = new URL(url);
       assert.equal(endpoint.hostname, "127.0.0.1");
-      const exchanges = [];
-      const transport = new StreamableHTTPClientTransport(endpoint, {
-        fetch: async (input, init) => {
-          const request = new Request(input, init);
-          if (["events/poll", "events/stream"].includes(request.headers.get("mcp-method"))) {
-            exchanges.push({ headers: new Headers(request.headers), body: await request.clone().json() });
-          }
-          return fetch(input, init);
-        },
-      });
-
-      return await exercise(transport, name, output, { endpoint, exchanges });
+      return await check(endpoint, output, child, lines);
     } catch (error) {
       process.stderr.write(output.diagnostics());
       throw error;
@@ -270,6 +261,161 @@ async function http(name) {
       output.close();
     }
   });
+}
+
+async function http(name) {
+  return withHttpFixture([`--${name}`], (endpoint, output) => {
+    const exchanges = [];
+    const transport = new StreamableHTTPClientTransport(endpoint, {
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        if (["events/poll", "events/stream"].includes(request.headers.get("mcp-method"))) {
+          exchanges.push({ headers: new Headers(request.headers), body: await request.clone().json() });
+        }
+        return fetch(input, init);
+      },
+    });
+
+    return exercise(transport, name, output, { endpoint, exchanges });
+  });
+}
+
+async function webhookRoutes() {
+  const callback = "https://receiver.example.invalid/events";
+  const events = new EventsClientExtension({ webhook: { url: callback } });
+  const receive = events.createWebhookHandler();
+  let releaseAcknowledgement;
+  const acknowledgement = new Promise((resolve) => { releaseAcknowledgement = resolve; });
+  let phase = "initial";
+  const checkpointReached = () => { phase = "pending"; };
+  const acknowledge = () => {
+    phase = "acknowledged";
+    releaseAcknowledgement();
+  };
+
+  const receiver = createServer(async (incoming, outgoing) => {
+    if (incoming.method !== "POST" || incoming.url !== "/events") {
+      outgoing.writeHead(404).end();
+      return;
+    }
+
+    try {
+      const response = await receive(new Request(callback, {
+        method: incoming.method, headers: incoming.headers,
+        body: Readable.toWeb(incoming), duplex: "half",
+      }));
+      const bytes = Buffer.from(await response.arrayBuffer());
+      if (response.ok) await acknowledgement;
+      outgoing.writeHead(response.status).end(bytes);
+    } catch (error) {
+      process.stderr.write(`Webhook receiver fixture failed: ${error.message}\n`);
+      outgoing.writeHead(500).end();
+    }
+  });
+  receiver.listen(0, "127.0.0.1");
+  await once(receiver, "listening");
+
+  return withCleanup(async () => {
+    const port = String(receiver.address().port);
+    return withHttpFixture(["--webhook-routes", port], async (endpoint, _output, child, lines) => {
+      const exchanges = observe();
+      const transport = new StreamableHTTPClientTransport(endpoint, {
+        fetch: async (input, init) => {
+          const request = new Request(input, init);
+          const method = request.headers.get("mcp-method");
+          const sentPhase = phase;
+          const response = await fetch(input, init);
+          if (method === "events/subscribe" || method === "events/unsubscribe") {
+            exchanges.record({
+              method, sentPhase, receivedPhase: phase, name: request.headers.get("mcp-name"),
+              region: request.headers.get("mcp-param-region"),
+              status: response.status, body: await response.clone().json(),
+            });
+          }
+          return response;
+        },
+      });
+      const client = new Client({ name: "snodo-webhook-routes-check", version: "1.0.0" }, {
+        extensions: [events], versionNegotiation: { mode: { pin: protocol } },
+      });
+
+      return withCleanup(async () => {
+        await client.connect(transport, { signal: AbortSignal.timeout(10_000) });
+        return within(
+          verifyWebhookRoutes(events, exchanges, child.stdin, lines, checkpointReached, acknowledge), 20_000,
+        );
+      }, () => {
+        acknowledge();
+        return client.close();
+      });
+    });
+  }, async () => {
+    const closed = once(receiver, "close");
+    receiver.close();
+    receiver.closeAllConnections();
+    await closed;
+  });
+}
+
+async function verifyWebhookRoutes(
+  events, exchanges, fixtureInput, fixtureLines, checkpointReached, acknowledge,
+) {
+  const name = "counter.changed";
+  const listed = (await events.list()).events;
+  assert.deepEqual(listed.map((event) => [event.name, event.delivery]), [[name, ["webhook"]]]);
+
+  const subscription = await events.subscribe({
+    name, delivery: "webhook", arguments: { region }, cursor: "before",
+  });
+  await withCleanup(async () => {
+    assert.equal(subscription.deliveryMode, "webhook");
+    assert.equal(subscription.cursor, "before");
+    const initial = await exchanges.waitFor((item) => item.method === "events/subscribe");
+    assert.equal(initial.body.result.cursor, "before");
+
+    const checkpoint = once(fixtureLines, "line", { signal: AbortSignal.timeout(4_000) })
+      .then(([line]) => JSON.parse(line));
+    const delivered = subscription[Symbol.asyncIterator]().next();
+    fixtureInput.write("emit\n");
+    const [source, { value }] = await Promise.all([checkpoint, delivered]);
+    assert.equal(source.webhook_checkpoint, "after");
+    assert.equal(value.eventId, "webhook-event");
+    assert.equal(value.cursor, "before");
+    assert.deepEqual(value.data, { region });
+
+    checkpointReached();
+    const pending = await exchanges.waitFor((item) =>
+      item.method === "events/subscribe" && item.sentPhase === "pending", 4_000);
+    assert.equal(pending.body.result.id, initial.body.result.id);
+    assert.equal(pending.body.result.cursor, "before");
+
+    acknowledge();
+    const refreshed = await exchanges.waitFor((item) =>
+      item.method === "events/subscribe" && item.sentPhase === "acknowledged" &&
+      item.body.result?.cursor === "after");
+    assert.equal(refreshed.body.result.id, initial.body.result.id);
+    assert.ok(Date.parse(refreshed.body.result.refreshBefore) > Date.parse(initial.body.result.refreshBefore));
+
+    for (const item of exchanges.values) {
+      if (item.method === "events/subscribe" && item.receivedPhase !== "acknowledged") {
+        assert.equal(item.body.result.id, initial.body.result.id);
+        assert.equal(item.body.result.cursor, "before");
+      }
+    }
+  }, () => {
+    acknowledge();
+    return subscription.cancel();
+  });
+
+  const removed = await exchanges.waitFor((item) => item.method === "events/unsubscribe");
+  assert.ok(removed.body.result);
+  for (const exchange of exchanges.values) {
+    assert.equal(exchange.status, 200);
+    assert.equal(exchange.name, name);
+    assert.equal(exchange.region, expectedHeader);
+  }
+
+  return { transport: "http", event: "webhook-event", pendingCursor: "before", refreshCursor: "after", unsubscribed: true };
 }
 
 async function webhook() {
@@ -324,13 +470,14 @@ async function webhook() {
 }
 
 const args = process.argv.slice(2);
-const modes = ["stdio", "http", "plug", "webhook"];
+const modes = ["stdio", "http", "plug", "webhook", "webhook-routes"];
 assert.ok(args.length === 0 || (args.length === 1 && modes.some((mode) => args[0] === `--${mode}`)),
-  "usage: npm run check:events -- [--stdio|--http|--plug|--webhook]");
+  "usage: npm run check:events -- [--stdio|--http|--plug|--webhook|--webhook-routes]");
 const selected = args.length === 0 ? modes : [args[0].slice(2)];
 const results = { events: [] };
 for (const mode of selected) {
   if (mode === "webhook") results.webhookMessages = await webhook();
+  else if (mode === "webhook-routes") results.webhookRoutes = await webhookRoutes();
   else results.events.push(await (mode === "stdio" ? stdio() : http(mode)));
 }
 process.stdout.write(JSON.stringify(results) + "\n");
