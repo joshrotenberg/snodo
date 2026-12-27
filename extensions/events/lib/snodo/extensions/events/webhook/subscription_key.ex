@@ -39,7 +39,7 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionKey do
   @spec new(String.t(), String.t(), String.t(), map()) ::
           {:ok, t()} | {:error, :invalid_key | :key_too_large}
   def new(principal, url, name, arguments \\ %{}) do
-    with true <- valid_text?(principal) and valid_text?(name) and valid_url?(url),
+    with true <- valid_text?(principal) and valid_text?(name) and valid_endpoint?(url),
          true <- is_map(arguments) and JSONValue.valid_utf8?(arguments),
          {:ok, id} <- derive_id([principal, url, name, arguments]) do
       key = %__MODULE__{
@@ -60,10 +60,18 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionKey do
     _too_large in SystemLimitError -> {:error, :key_too_large}
   end
 
+  @doc false
+  @spec valid_scope?(term(), term()) :: boolean()
+  def valid_scope?(principal, url) do
+    # A one-byte event name and empty arguments give the smallest possible key.
+    valid_text?(principal) and valid_endpoint?(url) and
+      IO.iodata_length(canonical([principal, url, "a", %{}])) <= @max_key_bytes
+  end
+
   defp valid_text?(value),
     do: is_binary(value) and byte_size(value) > 0 and String.valid?(value)
 
-  defp valid_url?(url) do
+  defp valid_endpoint?(url) do
     with true <- valid_text?(url),
          {:ok, %URI{scheme: "https", host: host, port: port, userinfo: nil, fragment: nil}} <-
            URI.new(url) do
