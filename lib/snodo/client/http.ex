@@ -280,7 +280,28 @@ defmodule Snodo.Client.HTTP do
     ]
 
     with :ok <- check_headers(headers) do
+      opts = Keyword.put(opts, :decode, &SubscriptionStream.decode_listen_frame/3)
       listen_authorized(state, headers ++ state.headers, message, opts)
+    end
+  end
+
+  @impl Transport
+  def open_stream(state, message, opts) when is_map(message) do
+    with {:ok, %Policy{stream_mode: :sse} = policy} <-
+           request_policy(Keyword.fetch!(opts, :dialect), message, opts),
+         {:ok, headers} <- request_headers(policy, message, opts, []),
+         :ok <- check_headers(headers) do
+      listen_authorized(state, headers ++ state.headers, message, opts)
+    else
+      {:ok, %Policy{}} ->
+        {:error,
+         Transport.connection_error(
+           "The extension method has no HTTP stream policy",
+           message["method"]
+         )}
+
+      {:error, _error} = error ->
+        error
     end
   end
 
@@ -314,20 +335,22 @@ defmodule Snodo.Client.HTTP do
 
   # Runs in a process linked to `stream`, a `Snodo.Client.HTTP.Stream`. Sends
   # the request, then feeds every decoded event-stream message to `stream` as
-  # `{:mcp_stream_message, message}`, and ends with `{:mcp_stream_end,
-  # outcome}`. The ack deadline is `timeout`. After a valid acknowledgement
-  # the read waits without limit. `:max_response_bytes` applies to the
-  # head and to each event.
+  # `{:mcp_stream_frame, frame}`, and ends with `{:mcp_stream_end, outcome}`.
+  # The ack deadline is `:timeout`. After a valid acknowledgement the read
+  # waits without limit. `:max_response_bytes` applies to the head and each event.
   @doc false
-  @spec read_stream(pid(), state(), [{String.t(), String.t()}], map(), timeout()) :: :ok
-  def read_stream(stream, state, headers, message, timeout) do
+  @spec read_stream(pid(), state(), [{String.t(), String.t()}], map(), keyword()) :: :ok
+  def read_stream(stream, state, headers, message, opts) do
+    timeout = Keyword.fetch!(opts, :timeout)
+
     outcome =
       with {:ok, socket} <- open(state, state.connect_timeout || timeout, timeout) do
-        send(stream, {:mcp_stream_socket, socket})
+        deadline = Deadline.new(timeout: timeout)
+        send(stream, {:mcp_stream_socket, socket, deadline})
 
         conn = %{
           socket: socket,
-          deadline: Deadline.new(timeout: timeout),
+          deadline: deadline,
           limit: state.max_response_bytes,
           id: Map.get(message, "id"),
           on_progress: nil,
@@ -336,6 +359,8 @@ defmodule Snodo.Client.HTTP do
           on_server_request: nil,
           reply: nil,
           stream: stream,
+          stream_phase: :opening,
+          stream_decoder: Keyword.fetch!(opts, :decode),
           read: 0,
           body: nil
         }
@@ -356,23 +381,31 @@ defmodule Snodo.Client.HTTP do
         end
       end
 
-    send(stream, {:mcp_stream_end, stream_outcome(outcome, timeout, state.max_response_bytes)})
+    outcome = stream_outcome(outcome, message["id"], timeout, state.max_response_bytes)
+    send(stream, {:mcp_stream_end, outcome})
     :ok
   end
 
-  defp stream_outcome({:challenge, _status, _challenge} = challenge, _timeout, _limit),
+  defp stream_outcome({:challenge, _status, _challenge} = challenge, _id, _timeout, _limit),
     do: challenge
 
-  defp stream_outcome({:ok, _status, {:unmatched, _sample}}, _timeout, _limit), do: :ended
+  defp stream_outcome({:ok, _status, {:unmatched, _sample}}, _id, _timeout, _limit), do: :ended
 
-  defp stream_outcome({:ok, status, {:body, body}}, _timeout, _limit) do
+  defp stream_outcome({:ok, status, {:body, body}}, id, _timeout, _limit) do
     case decode_json(status, body) do
-      {:ok, response} -> {:response, response}
-      {:error, error} -> {:error, error}
+      {:ok, %{"id" => ^id} = response} when not is_map_key(response, "method") ->
+        {:response, response}
+
+      {:ok, response} ->
+        {:error,
+         Transport.connection_error("The HTTP stream returned an unmatched response", response)}
+
+      {:error, error} ->
+        {:error, error}
     end
   end
 
-  defp stream_outcome(failure, timeout, limit), do: response(failure, timeout, limit)
+  defp stream_outcome(failure, _id, timeout, limit), do: response(failure, timeout, limit)
 
   @doc false
   @spec close_socket({:gen_tcp | :ssl, term()}) :: :ok
@@ -1267,8 +1300,16 @@ defmodule Snodo.Client.HTTP do
   end
 
   defp event(conn, event) do
-    event |> event_data() |> Snodo.JSONValue.decode() |> handle_event(conn)
+    with :ok <- stream_deadline(conn) do
+      event |> event_data() |> Snodo.JSONValue.decode() |> handle_event(conn)
+    end
   end
+
+  defp stream_deadline(%{stream_phase: :opening, deadline: deadline}) do
+    if Deadline.remaining(deadline) == 0, do: {:error, {:timeout, deadline}}, else: :ok
+  end
+
+  defp stream_deadline(_conn), do: :ok
 
   defp event_data(event) do
     event
@@ -1280,14 +1321,35 @@ defmodule Snodo.Client.HTTP do
     |> Enum.join("\n")
   end
 
-  # A subscription stream hands every message to its process.
+  # Terminal responses use the request ID. The decoder classifies other
+  # frames once, for both the reader's deadline and the stream owner's buffer.
+  defp handle_event({:ok, %{"id" => id} = response}, %{stream: stream, id: id} = conn)
+       when is_pid(stream) and not is_map_key(response, "method") do
+    send(stream, {:mcp_stream_frame, {:response, response}})
+    {:ok, conn}
+  end
+
+  defp handle_event({:ok, %{"id" => _id} = response}, %{stream: stream} = conn)
+       when is_pid(stream) and not is_map_key(response, "method"),
+       do: {:ok, conn}
+
   defp handle_event({:ok, message}, %{stream: stream} = conn)
        when is_map(message) and is_pid(stream) do
-    send(stream, {:mcp_stream_message, message})
+    frame = conn.stream_decoder.(conn.stream_phase, conn.id, message)
 
-    case SubscriptionStream.acknowledged_filter(message) do
-      {:ok, _accepted} -> {:ok, %{conn | deadline: Deadline.new(timeout: :infinity)}}
-      :error -> {:ok, conn}
+    with :ok <- stream_deadline(conn) do
+      case frame do
+        :ignore ->
+          {:ok, conn}
+
+        {:acknowledge, grant} when is_map(grant) ->
+          send(stream, {:mcp_stream_frame, frame})
+          {:ok, %{conn | stream_phase: :open, deadline: Deadline.new(timeout: :infinity)}}
+
+        frame ->
+          send(stream, {:mcp_stream_frame, frame})
+          {:ok, conn}
+      end
     end
   end
 

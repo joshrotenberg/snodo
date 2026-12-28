@@ -47,7 +47,7 @@ defmodule Snodo.Client.Transport do
   A transport that ignores the progress options delivers no progress and keeps
   a fixed timeout; one that ignores `:on_log` delivers no log messages.
 
-  Three callbacks are optional. `notify/3` sends a notification, a message
+  Transports can opt into notification and session callbacks. `notify/3` sends a notification, a message
   without an `id`, and returns once the transport has delivered it; it
   receives `:timeout`, `:dialect`, and `:headers`. The client needs it for
   `notifications/initialized`, so a transport without it cannot open an
@@ -81,6 +81,15 @@ defmodule Snodo.Client.Transport do
   `{:error, %Snodo.Error{}}`. `Snodo.Client.listen/3` raises `ArgumentError`
   for a transport without `listen/3`.
 
+  The optional `open_stream/3` callback uses the same handle, buffer and
+  ownership contract for stateless extension requests. It receives the
+  `:extension` module, an optional `:argument_schema` for HTTP argument
+  mirrors, and a `:decode` function. Apply the decoder to the stream phase
+  (`:opening` or `:open`), the request ID, and each non-response frame.
+  The decoder classifies frames belonging to the extension, including its
+  opening acknowledgement and terminal notification. The transport
+  handles JSON-RPC responses that match the request ID.
+
   Failures of the connection itself are `%Snodo.Error{kind: :transport}`. Use
   `connection_error/2` (-32000) and `timeout_error/1` (-32001), the codes the
   official TypeScript SDK uses for the same client-side conditions.
@@ -90,6 +99,18 @@ defmodule Snodo.Client.Transport do
 
   @type state :: term()
 
+  @typedoc "A decoder outcome for an extension stream frame."
+  @type stream_frame ::
+          :ignore
+          | {:acknowledge, map()}
+          | {:notification, String.t(), map()}
+          | {:terminate, String.t(), map(), Error.t()}
+          | {:error, Error.t()}
+
+  @typedoc "Classifies a stream frame in the opening or open phase."
+  @type stream_decoder ::
+          (:opening | :open, String.t() | integer(), map() -> stream_frame())
+
   @callback connect(init_arg :: term(), opts :: keyword()) :: {:ok, state()} | {:error, Error.t()}
   @callback request(state(), message :: map(), opts :: keyword()) ::
               {:ok, map()} | {:error, Error.t()}
@@ -97,9 +118,11 @@ defmodule Snodo.Client.Transport do
   @callback delete_session(state(), opts :: keyword()) :: :ok
   @callback listen(state(), message :: map(), opts :: keyword()) ::
               {:ok, accepted_filter :: map(), pid()} | {:error, Error.t()}
+  @callback open_stream(state(), message :: map(), opts :: keyword()) ::
+              {:ok, grant :: map(), pid()} | {:error, Error.t()}
   @callback close(state()) :: :ok
 
-  @optional_callbacks notify: 3, delete_session: 2, listen: 3
+  @optional_callbacks notify: 3, delete_session: 2, listen: 3, open_stream: 3
 
   @connection_closed -32_000
   @request_timeout -32_001

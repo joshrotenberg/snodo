@@ -1,11 +1,12 @@
 defmodule Snodo.Client.Subscription do
   @moduledoc """
-  A `subscriptions/listen` stream opened with `Snodo.Client.listen/3`.
+  A client request stream, such as one opened with `Snodo.Client.listen/3`.
 
-  The struct is the handle: `accepted` is the filter the server acknowledged,
-  `id` the request ID (the subscription ID on the wire), `ref` the tag of the
-  messages the stream sends, `owner` the process that opened it, and `pid` the
-  transport process that receives the stream.
+  The struct is the handle. The `accepted` field holds the server's initial
+  grant, which is the acknowledged filter for `subscriptions/listen`. The
+  `id` is the request ID (the subscription ID on the wire), `ref` tags
+  messages from the stream, `owner` opened it, and `pid` is the transport
+  process that receives the stream.
 
   ## Messages
 
@@ -41,7 +42,9 @@ defmodule Snodo.Client.Subscription do
   full buffer follows the `:overflow` policy given to `Snodo.Client.listen/3`:
   `:drop_oldest` (the default) discards the oldest queued event, `:drop_newest`
   discards the arriving one. Either way the owner is told with `{:dropped, n}`.
-  `{:closed, reason}` is delivered after the queued events.
+  An extension can supply one terminal notification. It stays behind the
+  queued events and takes one unit of demand. The stream delivers
+  `{:closed, reason}` after those messages.
 
   ## Ending the stream
 
