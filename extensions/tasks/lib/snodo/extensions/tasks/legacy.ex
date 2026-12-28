@@ -24,8 +24,10 @@ defmodule Snodo.Extensions.Tasks.Legacy do
 
   Set `status_notifications: true` (default `false`) to receive application
   events from the runtime's `:subscription_source` on the originating
-  session. Build each event with `status_event/2`. It verifies task access
-  using the caller's request context. With explicit runtime capabilities,
+  session. With a `Snodo.Subscription.Hub` source, the local runner publishes
+  committed status changes for task-augmented calls. Applications can also
+  build events with `status_event/2`, using a request context to verify task
+  access. With explicit runtime capabilities,
   include this adapter's ID in the `"extensions"` map.
 
   Result requests wait for pending work at 100 ms store polling intervals
@@ -47,6 +49,8 @@ defmodule Snodo.Extensions.Tasks.Legacy do
   alias Snodo.Result
   alias Snodo.Session
   alias Snodo.Subscription.Event, as: SubscriptionEvent
+  alias Snodo.Subscription.Hub
+  alias Snodo.Subscription.Source.Config, as: SourceConfig
 
   @id "io.modelcontextprotocol/tasks-2025-11-25"
   @version "2025-11-25"
@@ -160,11 +164,7 @@ defmodule Snodo.Extensions.Tasks.Legacy do
       ) do
     options = Map.new(Map.fetch!(context.extension_options, @id))
 
-    overrides = fn ->
-      if name in task_tools!(options),
-        do: task_options(hint, options),
-        else: {:error, Error.method_not_found("tools/call")}
-    end
+    overrides = fn -> task_overrides(name, hint, options, context) end
 
     case Tasks.start_tool_task(operation, params, context, next, @id, overrides) do
       {:ok, %ProtocolTask{} = task} -> {:ok, Result.wire(task)}
@@ -176,6 +176,16 @@ defmodule Snodo.Extensions.Tasks.Legacy do
     do: {:error, Error.method_not_found("tools/call")}
 
   def around_dispatch(_operation, _params, context, next), do: next.(context)
+
+  defp task_overrides(name, hint, options, context) do
+    with true <- name in task_tools!(options),
+         {:ok, overrides} <- task_options(hint, options) do
+      {:ok, maybe_put(overrides, :status_target, status_target(context))}
+    else
+      false -> {:error, Error.method_not_found("tools/call")}
+      {:error, _reason} = error -> error
+    end
+  end
 
   defp task_options(%{} = hint, options) do
     ttl = Map.get(options, :ttl_ms, @default_ttl_ms)
@@ -193,6 +203,15 @@ defmodule Snodo.Extensions.Tasks.Legacy do
   end
 
   defp task_options(_hint, _options), do: {:error, Error.invalid_params("task must be an object")}
+
+  defp status_target(%Context{} = context) do
+    with {:ok, filter} when map_size(filter) > 0 <- session_subscription_filter(context),
+         %SourceConfig{module: Hub, options: hub} <- Session.notification_source(context.session) do
+      %{hub: hub, extension_id: @id, filter: filter}
+    else
+      _disabled_or_unavailable -> nil
+    end
+  end
 
   @impl true
   def shape_initialize_tool_result(%Result{kind: :wire, value: %ProtocolTask{} = task}, _context) do

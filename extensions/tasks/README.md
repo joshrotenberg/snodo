@@ -134,9 +134,17 @@ and [PostgreSQL adapter](https://github.com/joshrotenberg/snodo/blob/main/extens
 document their page order and cursor lifetimes.
 
 Set `status_notifications: true` on the legacy adapter and configure the
-runtime's `:subscription_source` to deliver application-published task status
-events. After a status change commits, use the originating session's request
-context to build an event and publish it to the source. Capture that context
+runtime's `:subscription_source` to deliver task status events. With a
+`Snodo.Subscription.Hub` source, the runner publishes committed status changes
+to the session that started the task-augmented call during its initial local
+execution. The runner rechecks the authorized revision before publishing.
+Delivery is best effort. A status can be skipped when read authorization
+or publication takes more than 1,000 ms, a newer revision is visible, or the
+publication queue is full. A task may transition again while a notification is in
+transit. Use `tasks/get` for its current status.
+
+Applications can publish subsequent changes, including for recovered work,
+using the originating session's request context. Capture that context
 at the request boundary. Deferred tool handlers receive a detached context,
 so publish from the application's session-aware code. For a Hub:
 
