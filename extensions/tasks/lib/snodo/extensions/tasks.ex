@@ -54,6 +54,7 @@ defmodule Snodo.Extensions.Tasks do
   alias Snodo.Extensions.Tasks.RetryPolicy
   alias Snodo.Extensions.Tasks.Runner
   alias Snodo.Extensions.Tasks.Snapshot
+  alias Snodo.Extensions.Tasks.StatusPublication
   alias Snodo.Extensions.Tasks.Store
   alias Snodo.Extensions.Tasks.Task, as: ProtocolTask
   alias Snodo.Extensions.Tasks.Transition
@@ -414,6 +415,7 @@ defmodule Snodo.Extensions.Tasks do
 
   defp create_checked_task(name, params, context, next, extension_id, overrides) do
     options = task_options(context, extension_id)
+    {status_target, overrides} = Map.pop(overrides, :status_target)
     work_options = Map.merge(options, overrides)
 
     with {:ok, store} <- fetch_store(context, extension_id),
@@ -426,7 +428,8 @@ defmodule Snodo.Extensions.Tasks do
          :ok <- check_work_input_size(work, work_options),
          {:ok, access} <- authorize(store, context, {:create, id}),
          fallback = fallback_work({:tools_call, name}, context, next, runner, id, work, options),
-         {:ok, snapshot} <- create_and_start(runner, task, work, access, fallback) do
+         prepare_status = StatusPublication.prepare(status_target, context),
+         {:ok, snapshot} <- create_and_start(runner, task, work, access, fallback, prepare_status) do
       {:ok, snapshot.task}
     end
   end
@@ -462,8 +465,8 @@ defmodule Snodo.Extensions.Tasks do
 
   # The runner checks its worker limit, stores the task, and starts it in one
   # call, so a refused task is never stored.
-  defp create_and_start(runner, task, work, access, fallback_work) do
-    case Runner.create_task(runner, task, work, access, fallback_work) do
+  defp create_and_start(runner, task, work, access, fallback_work, prepare_status) do
+    case Runner.create_task(runner, task, work, access, fallback_work, prepare_status) do
       {:ok, %Snapshot{} = snapshot} -> {:ok, snapshot}
       {:error, {:capacity_exceeded, limit}} -> {:error, capacity_error(limit)}
       {:error, reason} -> {:error, Error.internal("Task creation failed", reason)}

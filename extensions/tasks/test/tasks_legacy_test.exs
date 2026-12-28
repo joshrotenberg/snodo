@@ -56,7 +56,67 @@ defmodule Snodo.Extensions.TasksLegacyTest do
     end
   end
 
-  setup do
+  defmodule RequirePersistedTask do
+    @behaviour Store
+
+    @impl true
+    def authorize(store, context, {:get, id} = action) do
+      with {:ok, access} <- Memory.authorize(store, context, action),
+           {:ok, _snapshot} <- Memory.get(store, id, access) do
+        if context.request_method == "tools/call" do
+          # Publication authorization must leave no fresh task for a recovery runner to claim.
+          :empty = Memory.claim_next(store, "recovery-runner", 30_000)
+          authorize_publication(context, id, access)
+        else
+          {:ok, access}
+        end
+      else
+        :not_found -> {:error, :not_found}
+        {:error, _reason} = error -> error
+      end
+    end
+
+    def authorize(store, context, action), do: Memory.authorize(store, context, action)
+
+    @impl true
+    def get(_store, id, {:stall_publication, owner}) do
+      send(owner, {:status_publication_started, id, self()})
+
+      receive do
+        :release_publication -> :not_found
+      end
+    end
+
+    def get(store, id, access), do: Memory.get(store, id, access)
+
+    defp authorize_publication(%{client_info: %{"name" => "delayed"}} = context, id, access) do
+      send(test_owner(context), {:status_authorization_started, id, self()})
+
+      receive do
+        {:allow_status_authorization, ^id} -> {:ok, access}
+      end
+    end
+
+    defp authorize_publication(
+           %{client_info: %{"name" => "stall-publication"}} = context,
+           _id,
+           _access
+         ),
+         do: {:ok, {:stall_publication, test_owner(context)}}
+
+    defp authorize_publication(_context, _id, access), do: {:ok, access}
+
+    defp test_owner(context),
+      do: Keyword.fetch!(Map.fetch!(context.extension_options, Legacy.id()), :owner)
+
+    for {name, arity} <- Store.behaviour_info(:callbacks), name not in [:authorize, :get] do
+      args = Macro.generate_arguments(arity, __MODULE__)
+      @impl true
+      defdelegate unquote(name)(unquote_splicing(args)), to: Memory
+    end
+  end
+
+  setup tags do
     owner = self()
 
     scope = fn context ->
@@ -69,7 +129,8 @@ defmodule Snodo.Extensions.TasksLegacyTest do
       name
     end
 
-    store = {Memory, start_supervised!({Memory, scope: scope})}
+    store_module = Map.get(tags, :store_module, Memory)
+    store = {store_module, start_supervised!({Memory, scope: scope})}
     runner = start_supervised!({Runner, store: store})
 
     %{
@@ -107,11 +168,12 @@ defmodule Snodo.Extensions.TasksLegacyTest do
         subscription_source: {Hub, hub}
       )
 
+    modern = connect(url, @modern, "owner")
     owner = connect(url, @legacy, "owner")
     same_scope = connect(url, @legacy, "owner")
     outsider = connect(url, @legacy, "outsider")
 
-    assert {:ok, %{"task" => %{"taskId" => id}}} = start_legacy_array(owner)
+    assert {:ok, %{"taskId" => id}} = Client.call_tool(modern, "array_job", %{})
     assert {:ok, _result} = legacy_request(owner, "tasks/result", id)
 
     assert {:ok, _result} = Client.call_tool(owner, "capture_status", %{"id" => id})
@@ -161,6 +223,151 @@ defmodule Snodo.Extensions.TasksLegacyTest do
       refute Map.has_key?(status, "resultType")
       send(session, {:mcp_session_written, acknowledgement, :ok})
     end
+  end
+
+  @tag store_module: RequirePersistedTask
+  test "the runner publishes committed completions and cancellations to the creating session",
+       config do
+    hub = start_supervised!(Hub)
+    router = Router.register_tool(config.router, CaptureStatus)
+
+    url =
+      start_server(%{config | router: router},
+        task_tools: ["slow_compute"],
+        cancellation: true,
+        status_notifications: true,
+        subscription_source: Hub.source(hub)
+      )
+
+    owner = connect(url, @legacy, "owner")
+    other_session = connect(url, @legacy, "owner")
+
+    for client <- [owner, other_session] do
+      assert {:ok, _result} = Client.call_tool(client, "capture_status", %{"id" => "absent"})
+    end
+
+    assert_receive {:status_event, %{session: %{pid: owner_pid}}, {:error, %Error{}}}
+    assert_receive {:status_event, %{session: %{pid: other_pid}}, {:error, %Error{}}}
+    assert :ok = Session.attach_stream(owner_pid, self())
+    assert :ok = Session.attach_stream(other_pid, self())
+
+    for terminal <- ["completed", "cancelled"] do
+      assert {:ok, %{"task" => %{"taskId" => id, "status" => "working"}}} =
+               Client.request(owner, "tools/call", %{
+                 "name" => "slow_compute",
+                 "arguments" => %{"label" => terminal, "block" => true},
+                 "task" => %{}
+               })
+
+      assert_receive {:tasks_barrier_entered, ^terminal, worker}, 2_000
+      refute_received {:mcp_session_message, ^owner_pid, _, _}
+
+      case terminal do
+        "completed" ->
+          send(worker, {:tasks_release, terminal})
+
+        "cancelled" ->
+          assert {:ok, %{"status" => "cancelled"}} =
+                   legacy_request(other_session, "tasks/cancel", id)
+      end
+
+      assert_receive {:mcp_session_message, ^owner_pid, ack,
+                      %{
+                        "method" => "notifications/tasks/status",
+                        "params" => %{"taskId" => ^id, "status" => ^terminal}
+                      }},
+                     2_000
+
+      send(owner_pid, {:mcp_session_written, ack, :ok})
+      assert {:ok, %{"status" => ^terminal}} = legacy_request(owner, "tasks/get", id)
+      assert {:error, %Error{code: -32_602}} = legacy_request(owner, "tasks/cancel", id)
+      refute_receive {:mcp_session_message, ^other_pid, _, _}, 25
+      refute_received {:mcp_session_message, ^owner_pid, _, _}
+    end
+  end
+
+  @tag store_module: RequirePersistedTask
+  test "deferred notification authorization never blocks task completion", config do
+    hub = start_supervised!(Hub)
+    router = Router.register_tool(config.router, CaptureStatus)
+
+    url =
+      start_server(%{config | router: router},
+        task_tools: ["array_job"],
+        status_notifications: true,
+        subscription_source: Hub.source(hub)
+      )
+
+    owner = connect(url, @legacy, "delayed")
+    assert {:ok, _} = Client.call_tool(owner, "capture_status", %{"id" => "absent"})
+    assert_receive {:status_event, %{session: %{pid: session}}, {:error, %Error{}}}
+    assert :ok = Session.attach_stream(session, self())
+
+    for authorization <- [:allow, :timeout] do
+      assert {:ok, %{"task" => %{"taskId" => id}}} =
+               Client.request(owner, "tools/call", %{
+                 "name" => "array_job",
+                 "arguments" => %{},
+                 "task" => %{}
+               })
+
+      assert_receive {:status_authorization_started, ^id, authorizer}
+      assert {:ok, _result} = legacy_request(owner, "tasks/result", id)
+      assert {:ok, %{"status" => "completed"}} = legacy_request(owner, "tasks/get", id)
+      refute_received {:mcp_session_message, ^session, _, _}
+
+      case authorization do
+        :allow ->
+          send(authorizer, {:allow_status_authorization, id})
+
+          assert_receive {:mcp_session_message, ^session, acknowledgement,
+                          %{"params" => %{"taskId" => ^id, "status" => "completed"}}}
+
+          send(session, {:mcp_session_written, acknowledgement, :ok})
+
+        :timeout ->
+          ref = Process.monitor(authorizer)
+          assert_receive {:DOWN, ^ref, :process, ^authorizer, :killed}, 2_000
+          refute_received {:mcp_session_message, ^session, _, _}
+      end
+    end
+  end
+
+  @tag store_module: RequirePersistedTask
+  test "the publisher advances to the next session after a blocked read", config do
+    hub = start_supervised!(Hub)
+    router = Router.register_tool(config.router, CaptureStatus)
+
+    url =
+      start_server(%{config | router: router},
+        task_tools: ["array_job"],
+        status_notifications: true,
+        subscription_source: Hub.source(hub)
+      )
+
+    stalled = connect(url, @legacy, "stall-publication")
+    owner = connect(url, @legacy, "owner")
+
+    assert {:ok, _} = Client.call_tool(owner, "capture_status", %{"id" => "absent"})
+    assert_receive {:status_event, %{session: %{pid: session}}, {:error, %Error{}}}
+    assert :ok = Session.attach_stream(session, self())
+
+    call = %{"name" => "array_job", "arguments" => %{}, "task" => %{}}
+
+    assert {:ok, %{"task" => %{"taskId" => stalled_id}}} =
+             Client.request(stalled, "tools/call", call)
+
+    assert_receive {:status_publication_started, ^stalled_id, publisher}
+    monitor = Process.monitor(publisher)
+
+    assert {:ok, %{"task" => %{"taskId" => id}}} = Client.request(owner, "tools/call", call)
+
+    assert_receive {:DOWN, ^monitor, :process, ^publisher, :killed}, 2_000
+
+    assert_receive {:mcp_session_message, ^session, acknowledgement,
+                    %{"params" => %{"taskId" => ^id, "status" => "completed"}}}
+
+    send(session, {:mcp_session_written, acknowledgement, :ok})
   end
 
   test "a standard-only legacy client reads a modern task and its deferred result", config do

@@ -70,8 +70,9 @@ before enabling listing on that store.
 
 To deliver optional `notifications/tasks/status` on the session stream, set
 `status_notifications: true` on the legacy Tasks adapter and configure a
-runtime subscription source. Applications publish events using
-`Snodo.Extensions.Tasks.Legacy.status_event/2` with an authorized request
+runtime subscription source. A `Snodo.Subscription.Hub` receives committed
+status changes from the task's initial local run. Applications can publish
+events using `Snodo.Extensions.Tasks.Legacy.status_event/2` with an authorized request
 context from the receiving session.
 
 Configured capabilities must be implemented by at least one enabled profile.

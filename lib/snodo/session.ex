@@ -86,6 +86,13 @@ defmodule Snodo.Session do
   def info(pid), do: GenServer.call(pid, :info)
 
   @doc false
+  def notification_source(%__MODULE__{pid: pid, notification_scope: scope})
+      when is_pid(pid) and is_binary(scope),
+      do: call(pid, {:notification_source, scope}, nil)
+
+  def notification_source(_session), do: nil
+
+  @doc false
   # Returns the session's snapshot when `principal` is the one it is bound
   # to, and counts as activity.
   @spec admit(pid(), term()) :: {:ok, t()} | :error
@@ -252,6 +259,11 @@ defmodule Snodo.Session do
 
   @impl true
   def handle_call(:info, _from, state), do: {:reply, snapshot(state), state}
+
+  def handle_call({:notification_source, scope}, _from, %{notification_scope: scope} = state),
+    do: {:reply, state.runtime.subscription_source, state}
+
+  def handle_call({:notification_source, _scope}, _from, state), do: {:reply, nil, state}
 
   def handle_call({:admit, principal}, _from, state) do
     if principal == state.principal,
