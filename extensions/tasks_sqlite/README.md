@@ -205,9 +205,10 @@ on an existing database.
 
 Pages follow persistent insertion order and omit expired tasks. The migration
 orders existing tasks by creation time and ID. A cursor belongs to its store
-configuration and expires if its anchor task expires, is deleted, or is
-replaced. Follow `nextCursor` until it is absent. Invalid or expired cursors
-return -32602. With a shared scope, clients can enumerate tasks in that scope.
+configuration. It becomes invalid when its anchor expires, is deleted, or is
+replaced, or when the V3 migration is rolled back. Follow `nextCursor` until it
+is absent. Invalid cursors return -32602. With a shared scope, clients can
+enumerate tasks in that scope.
 
 ## Serialization, recovery, and contention
 
