@@ -9,8 +9,14 @@ defmodule Snodo.Extension do
   sent to clients in discovery or a 2025-11-25 `initialize` result. The default
   settings are `%{}`.
 
-  An explicit `:capabilities` map supplies module extension settings directly
-  and skips `server_settings/1`. To keep a module installed but inert, omit
+  An extension for exactly 2025-11-25 can implement
+  `initialize_capability_name/0` to project its `server_settings/1` to the named
+  top-level capability on an initialize-era session. The runtime enables the
+  module by extension ID, including in an explicit `:capabilities` map. Its
+  routes must opt into accepting a client without an extension declaration.
+
+  An explicit `:capabilities` map supplies negotiated extension settings.
+  The top-level initialize projection uses settings from the module. To keep a module installed but inert, omit
   its ID from that map's `"extensions"` entries.
 
   Extension-owned routes cover top-level client-to-server requests. A
@@ -75,6 +81,7 @@ defmodule Snodo.Extension do
 
   @callback id() :: String.t()
   @callback server_settings(options :: keyword() | map()) :: map()
+  @callback initialize_capability_name() :: String.t()
   @callback methods() :: [Method.t()]
   @callback negotiate(client_settings :: map(), server_settings :: map()) ::
               {:ok, map()} | :not_negotiated | {:error, Error.t()}
@@ -105,6 +112,7 @@ defmodule Snodo.Extension do
               {:ok, input_schema :: map(), Snodo.Authorization.config()} | :error
 
   @optional_callbacks server_settings: 1,
+                      initialize_capability_name: 0,
                       around_dispatch: 4,
                       missing_capability_error: 2,
                       transport_policy: 2,

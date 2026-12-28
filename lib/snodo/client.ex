@@ -1072,6 +1072,9 @@ defmodule Snodo.Client do
     with true <- ExtensionMethod.declared?(extension, session.version, method),
          id when is_binary(id) <- extension_id(extension) do
       cond do
+        function_exported?(extension, :initialize_capability_name, 0) ->
+          check_initialize_capability(client, session, extension, method)
+
         not advertises_extension?(session.server_capabilities, id) ->
           undefined_method(client.dialect, method, "Server did not advertise extension #{id}")
 
@@ -1088,6 +1091,14 @@ defmodule Snodo.Client do
 
   defp check_extension_method(client, method, _extension),
     do: undefined_method(client.dialect, method)
+
+  defp check_initialize_capability(client, session, extension, method) do
+    name = extension.initialize_capability_name()
+
+    if is_map(Map.get(session.server_capabilities, name)),
+      do: :ok,
+      else: undefined_method(client.dialect, method, "Server did not advertise #{name}")
+  end
 
   defp extension_id(extension) do
     if function_exported?(extension, :id, 0), do: extension.id()

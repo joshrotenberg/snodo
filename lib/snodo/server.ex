@@ -692,7 +692,11 @@ defmodule Snodo.Server do
   defp execute(runtime, _protocol, :initialize, _params, context) do
     result = %{
       "protocolVersion" => context.protocol_version,
-      "capabilities" => context.server_capabilities,
+      "capabilities" =>
+        ExtensionRegistry.project_initialize_capabilities(
+          runtime.extension_registry,
+          context.server_capabilities
+        ),
       "serverInfo" => context.server_info
     }
 

@@ -570,6 +570,23 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
     end
   end
 
+  # An admitted session cancellation can release a request occupying the
+  # executor, so it must stay outside that request's execution queue.
+  defp execute_prepared(
+         _socket,
+         _request,
+         %{
+           kind: :notification,
+           session: %Session{},
+           raw: %{"method" => "notifications/cancelled"}
+         } =
+           prepared,
+         auth,
+         opts
+       ) do
+    StreamableHTTP.execute(opts.runtime, with_auth(prepared, auth, opts.request_gate))
+  end
+
   defp execute_prepared(socket, request, prepared, auth, opts) do
     prepared = with_auth(prepared, auth, opts.request_gate)
     sink = Progress.sink(self())
