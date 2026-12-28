@@ -25,3 +25,5 @@ The [guides](../../guides) describe the current library.
   revisits SEP-3415 after the TypeScript SDK implementation shipped.
 - [Events push client scope](2026-12-27-events-push-client.md) records the
   reverse SDK probe and defines the first client-side push increment.
+- [Initialize-era Tasks compatibility](2026-12-27-initialize-era-tasks.md)
+  records the pinned SDK probes and scopes the first 2025-11-25 adapter.
