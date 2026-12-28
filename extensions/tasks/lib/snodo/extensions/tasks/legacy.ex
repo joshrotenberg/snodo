@@ -1,6 +1,6 @@
 defmodule Snodo.Extensions.Tasks.Legacy do
   @moduledoc """
-  Creates, reads, and cancels Tasks over MCP 2025-11-25 sessions.
+  Creates, reads, lists, and cancels Tasks over MCP 2025-11-25 sessions.
 
   Install `{Snodo.Extensions.Tasks.Legacy, store: store_ref}` on a runtime
   that enables `Snodo.Protocol.V2025_11_25`. A mixed-version runtime can use
@@ -17,6 +17,11 @@ defmodule Snodo.Extensions.Tasks.Legacy do
   `tasks.cancel` and allow callers authorized by the store to cancel active
   tasks. Attempts to cancel a terminal task return -32602.
 
+  Set `list: true` (default `false`) with a store supporting listing to
+  advertise `tasks.list`. Pages contain at most `:list_page_size` tasks,
+  which defaults to 100 and accepts 1 through 100. A cursor can be at most
+  2,048 bytes. Invalid or expired cursors return -32602.
+
   Result requests wait for pending work at 100 ms store polling intervals
   within the transport's existing request timeout, which defaults to 30
   seconds and returns -32603 on expiry. Cancelling the request ends the wait.
@@ -29,6 +34,7 @@ defmodule Snodo.Extensions.Tasks.Legacy do
   alias Snodo.Error
   alias Snodo.Extension.Method
   alias Snodo.Extensions.Tasks
+  alias Snodo.Extensions.Tasks.Store
   alias Snodo.Extensions.Tasks.Task, as: ProtocolTask
   alias Snodo.Extensions.Tasks.Transition
   alias Snodo.Protocol.ToolResult
@@ -41,6 +47,8 @@ defmodule Snodo.Extensions.Tasks.Legacy do
   @server_info "io.modelcontextprotocol/serverInfo"
   @poll_ms 100
   @default_ttl_ms 3_600_000
+  @max_list_page_size 100
+  @max_list_cursor_bytes 2_048
 
   @impl true
   def id, do: @id
@@ -51,7 +59,11 @@ defmodule Snodo.Extensions.Tasks.Legacy do
   @impl true
   def server_settings(options) do
     options = Map.new(options)
-    capabilities = if cancellation_enabled?(options), do: %{"cancel" => %{}}, else: %{}
+
+    capabilities =
+      %{}
+      |> maybe_put("cancel", if(cancellation_enabled?(options), do: %{}))
+      |> maybe_put("list", if(listing_enabled?(options), do: %{}))
 
     case task_tools!(options) do
       [] ->
@@ -80,6 +92,28 @@ defmodule Snodo.Extensions.Tasks.Legacy do
       _invalid -> raise ArgumentError, "legacy Tasks :cancel must be a boolean"
     end
   end
+
+  defp listing_enabled?(options) do
+    case Map.get(options, :list, false) do
+      true -> validate_listing_options!(options)
+      false -> false
+      _invalid -> raise ArgumentError, "legacy Tasks :list must be a boolean"
+    end
+  end
+
+  defp validate_listing_options!(options) do
+    unless Store.supports_listing?(options[:store]) do
+      raise ArgumentError, "legacy Tasks :list requires a store that supports listing"
+    end
+
+    unless list_page_size(options) in 1..@max_list_page_size do
+      raise ArgumentError, "legacy Tasks :list_page_size must be an integer from 1 to 100"
+    end
+
+    true
+  end
+
+  defp list_page_size(options), do: Map.get(options, :list_page_size, @max_list_page_size)
 
   defp task_tools!(options) do
     tools = Map.get(options, :task_tools, [])
@@ -171,6 +205,13 @@ defmodule Snodo.Extensions.Tasks.Legacy do
         name: "tasks/cancel",
         operation: :cancel,
         client_capability: :optional
+      ),
+      Method.new!(
+        protocol_version: @version,
+        name: "tasks/list",
+        operation: :list,
+        params: :optional,
+        client_capability: :optional
       )
     ]
   end
@@ -187,7 +228,24 @@ defmodule Snodo.Extensions.Tasks.Legacy do
       else: {:error, Error.method_not_found("tasks/cancel")}
   end
 
+  def validate_operation(:list, params, %Context{extension_options: extensions}) do
+    options = extensions |> Map.get(@id, []) |> Map.new()
+
+    if listing_enabled?(options),
+      do: validate_list_cursor(Map.fetch(params, "cursor")),
+      else: {:error, Error.method_not_found("tasks/list")}
+  end
+
   def validate_operation(_operation, params, _context), do: Tasks.validate_task_id(params)
+
+  defp validate_list_cursor(:error), do: :ok
+
+  defp validate_list_cursor({:ok, cursor})
+       when is_binary(cursor) and byte_size(cursor) in 1..@max_list_cursor_bytes,
+       do: :ok
+
+  defp validate_list_cursor(_cursor),
+    do: {:error, Error.invalid_params("Invalid task list cursor")}
 
   @impl true
   def dispatch(:get, %{"taskId" => id}, %Context{} = context) do
@@ -211,12 +269,23 @@ defmodule Snodo.Extensions.Tasks.Legacy do
     end
   end
 
+  def dispatch(:list, params, %Context{} = context) do
+    options = Map.new(Map.fetch!(context.extension_options, @id))
+
+    with {:ok, tasks, cursor} <-
+           Tasks.list_tasks(context, params["cursor"], list_page_size(options), @id) do
+      result = %{"tasks" => Enum.map(tasks, &task_status/1)}
+      {:ok, Result.raw(maybe_put(result, "nextCursor", cursor))}
+    end
+  end
+
   @impl true
   def shape_result(operation, %Result{value: %ProtocolTask{} = task}, _context)
       when operation in [:get, :cancel],
       do: task_status(task)
 
-  def shape_result(:result, %Result{value: value}, _context), do: value
+  def shape_result(operation, %Result{value: value}, _context) when operation in [:result, :list],
+    do: value
 
   defp task_status(task) do
     %{

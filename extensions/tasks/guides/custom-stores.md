@@ -22,6 +22,13 @@ in another scope returns `:not_found`. Do not retain a request context in a
 worker lease or work descriptor. A shared scope deliberately gives every
 principal with a task ID access to that task.
 
+For legacy `tasks/list`, implement the optional `list_page/4` callback and
+accept `:list` in `authorize/3`. Reapply the same scope and expiration
+rules as `get/3` for every page. Return task records and an opaque cursor
+when more tasks remain. Reject invalid or stale cursors with
+`{:error, :invalid_cursor}`. Enabling listing with a shared scope also
+allows enumeration of that scope's tasks.
+
 Worker leases are separate authority. `claim/4` claims one exact task;
 `claim_next/3` finds recoverable work after a runner restart. Give each new
 claim a higher generation and fence every prior lease. `worker_snapshot/3`,

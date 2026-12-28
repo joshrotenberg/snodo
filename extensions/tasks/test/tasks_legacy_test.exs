@@ -6,7 +6,10 @@ defmodule Snodo.Extensions.TasksLegacyTest do
   alias Snodo.Extensions.Tasks
   alias Snodo.Extensions.Tasks.Legacy
   alias Snodo.Extensions.Tasks.Runner
+  alias Snodo.Extensions.Tasks.Store
   alias Snodo.Extensions.Tasks.Store.Memory
+  alias Snodo.Extensions.Tasks.Task, as: ProtocolTask
+  alias Snodo.Extensions.Tasks.Work
   alias Snodo.Protocol.{V2025_11_25, V2026_07_28}
   alias Snodo.Router
   alias Snodo.Server.Runtime
@@ -56,6 +59,7 @@ defmodule Snodo.Extensions.TasksLegacyTest do
     runner = start_supervised!({Runner, store: store})
 
     %{
+      store: store,
       router: Router.new() |> Router.register_tool(SlowCompute) |> Router.register_tool(ArrayJob),
       extensions: [
         {Tasks,
@@ -84,6 +88,9 @@ defmodule Snodo.Extensions.TasksLegacyTest do
     assert_receive {:tasks_barrier_entered, "working", worker}, 2_000
 
     assert {:error, %Error{code: -32_601}} = legacy_request(legacy, "tasks/cancel", id)
+
+    assert {:error, %Error{code: -32_601}} =
+             Client.request(legacy, "tasks/list", %{}, extension: Legacy)
 
     assert {:ok, %{"taskId" => ^id, "status" => "working", "ttl" => 3_600_000} = status} =
              legacy_request(legacy, "tasks/get", id)
@@ -338,6 +345,79 @@ defmodule Snodo.Extensions.TasksLegacyTest do
     assert {:ok, %{"status" => "completed"}} = legacy_request(legacy, "tasks/get", id)
   end
 
+  test "legacy listing paginates tasks from both dialects and excludes other scopes and expired tasks",
+       config do
+    url = start_server(config, listing: true, list_page_size: 1, task_tools: ["array_job"])
+    modern = connect(url, @modern, "owner")
+    legacy = connect(url, @legacy, "owner")
+    other = connect(url, @legacy, "other")
+
+    assert %{"tasks" => %{"list" => %{}}} = legacy.session.server_capabilities
+    assert {:ok, %{"tasks" => []}} = legacy_list(legacy)
+
+    expired = ProtocolTask.new!(id: "expired", created_at: "2025-01-01T00:00:00Z", ttl_ms: 1)
+
+    context = %Snodo.Context{
+      client_info: %{"name" => "owner"},
+      protocol_version: @legacy,
+      protocol: V2025_11_25,
+      transport: %Snodo.Transport.Context{transport: :direct}
+    }
+
+    assert {:ok, access} = Store.authorize(config.store, context, {:create, expired.id})
+    {:ok, work} = Work.tool_call(expired.id, "array_job", %{})
+    assert {:ok, _snapshot} = Store.create(config.store, expired, work, access)
+
+    assert {:ok, %{"taskId" => modern_id}} = start_job(modern, "listed")
+    assert_receive {:tasks_barrier_entered, "listed", _worker}, 2_000
+    assert {:ok, %{"task" => %{"taskId" => legacy_id}}} = start_legacy_array(legacy)
+    assert {:ok, %{"task" => %{"taskId" => other_id}}} = start_legacy_array(other)
+    assert {:ok, %{"task" => %{"taskId" => _second_other_id}}} = start_legacy_array(other)
+
+    assert {:ok, %{"tasks" => [%{"taskId" => first_id}], "nextCursor" => cursor}} =
+             legacy_list(legacy)
+
+    # Changes to task status leave the page boundary valid.
+    assert {:ok, %{}} =
+             Client.request(modern, "tasks/cancel", %{"taskId" => modern_id}, extension: Tasks)
+
+    assert {:ok, %{"tasks" => [%{"taskId" => second_id}]} = last_page} =
+             legacy_list(legacy, %{"cursor" => cursor})
+
+    assert [first_id, second_id] == [modern_id, legacy_id]
+    refute Map.has_key?(last_page, "nextCursor")
+
+    assert {:error, %Error{code: -32_602, message: "Invalid task list cursor"}} =
+             legacy_list(other, %{"cursor" => cursor})
+
+    assert {:error, %Error{code: -32_602}} = legacy_request(legacy, "tasks/get", other_id)
+    assert {:error, %Error{code: -32_602}} = legacy_request(legacy, "tasks/get", expired.id)
+
+    for bad_cursor <- [nil, "", "malformed", String.duplicate("x", 2_049)] do
+      assert {:error, %Error{code: -32_602}} = legacy_list(legacy, %{"cursor" => bad_cursor})
+    end
+
+    assert {:ok, %{"task" => %{"taskId" => new_id}}} = start_legacy_array(legacy)
+
+    assert {:ok, %{"tasks" => [%{"taskId" => ^second_id}], "nextCursor" => next_cursor}} =
+             legacy_list(legacy, %{"cursor" => cursor})
+
+    assert {:ok, %{"tasks" => [%{"taskId" => ^new_id}]}} =
+             legacy_list(legacy, %{"cursor" => next_cursor})
+  end
+
+  test "legacy listing requires a compatible store and a bounded page size", config do
+    assert_raise ArgumentError, "legacy Tasks :list requires a store that supports listing", fn ->
+      Legacy.server_settings(list: true, store: {Store.Dets, :unused})
+    end
+
+    assert_raise ArgumentError,
+                 "legacy Tasks :list_page_size must be an integer from 1 to 100",
+                 fn ->
+                   Legacy.server_settings(list: true, store: config.store, list_page_size: 101)
+                 end
+  end
+
   test "the result request deadline leaves the underlying task running", config do
     url = start_server(config, request_timeout: 500)
     modern = connect(url, @modern, "owner")
@@ -384,7 +464,7 @@ defmodule Snodo.Extensions.TasksLegacyTest do
   test "a sessionless client receives no Tasks capability", config do
     legacy =
       config
-      |> start_server(sessions: false, cancellation: true)
+      |> start_server(sessions: false, cancellation: true, listing: true)
       |> connect(@legacy, "owner")
 
     refute Map.has_key?(legacy.session.server_capabilities, "tasks")
@@ -392,11 +472,15 @@ defmodule Snodo.Extensions.TasksLegacyTest do
     for method <- ["tasks/get", "tasks/cancel"] do
       assert {:error, %Error{code: -32_601}} = legacy_request(legacy, method, "unavailable")
     end
+
+    assert {:error, %Error{code: -32_601}} = legacy_list(legacy)
   end
 
   defp start_server(config, opts \\ []) do
     {task_tools, opts} = Keyword.pop(opts, :task_tools, [])
     {cancellation?, opts} = Keyword.pop(opts, :cancellation, false)
+    {listing?, opts} = Keyword.pop(opts, :listing, false)
+    {page_size, opts} = Keyword.pop(opts, :list_page_size, 100)
     {legacy_advertisement, opts} = Keyword.pop(opts, :legacy_advertisement)
     {ttl_ms, opts} = Keyword.pop(opts, :ttl_ms, 3_600_000)
     {authorization, opts} = Keyword.pop(opts, :authorization)
@@ -406,6 +490,8 @@ defmodule Snodo.Extensions.TasksLegacyTest do
       Keyword.merge(legacy,
         runner: if(cancellation? or task_tools != [], do: modern[:runner]),
         cancel: cancellation?,
+        list: listing?,
+        list_page_size: page_size,
         owner: modern[:owner],
         task_tools: task_tools,
         ttl_ms: ttl_ms
@@ -453,4 +539,10 @@ defmodule Snodo.Extensions.TasksLegacyTest do
 
   defp legacy_request(client, method, id),
     do: Client.request(client, method, %{"taskId" => id}, extension: Legacy)
+
+  defp legacy_list(client, params \\ %{}),
+    do: Client.request(client, "tasks/list", params, extension: Legacy)
+
+  defp start_legacy_array(client),
+    do: Client.request(client, "tools/call", %{"name" => "array_job", "task" => %{}})
 end
