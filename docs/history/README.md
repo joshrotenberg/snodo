@@ -23,3 +23,5 @@ The [guides](../../guides) describe the current library.
   login, consent, and storage.
 - [Events discovery and polling](2026-12-26-events-discovery-and-polling.md)
   revisits SEP-3415 after the TypeScript SDK implementation shipped.
+- [Events push client scope](2026-12-27-events-push-client.md) records the
+  reverse SDK probe and defines the first client-side push increment.
