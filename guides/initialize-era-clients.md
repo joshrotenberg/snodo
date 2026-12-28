@@ -219,8 +219,28 @@ Both transports produced the same results against Snodo revision
 | 2025-06-18 only | `initialize` selected 2025-06-18 | `tools/list`, `tools/call` |
 | 2026-07-28 only | `initialize` requested 2025-11-25 and received `-32600` | Initialization rejected |
 
+### Grok Build (formerly Cursor)
+
+On 2026-12-28, Grok Build 3.36.4 on Debian 13 arm64 registered a loopback
+Streamable HTTP server through `vscode.cursor.mcp.registerServer()` in an
+extension development window. The check used a fresh profile without an
+account and Snodo revision `2addaf7`. The probe recorded the selected version
+at `tools/list`. [Grok Build extension API][grok-build-extension-api]
+
+| Snodo fixture configuration | Negotiation | Methods verified |
+| --- | --- | --- |
+| All three dialects | `initialize` selected 2025-11-25 | `tools/list` |
+| 2025-06-18 only | `initialize` selected 2025-06-18 | `tools/list` |
+| 2026-07-28 only | `initialize` requested 2025-11-25 and received `-32600` | Initialization rejected |
+
+The HTTP fixtures enabled sessions for the initialize-era dialects. The stdio
+fixture received no requests. Grok Build reported a DNS error for
+`api2.cursor.sh` while connecting in the isolated environment. Stdio and tool
+calls still need verification.
+
 [inspector-cli]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/clients/cli/README.md
 [inspector-era]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/docs/mcp-server-configuration.md#inspector-specific-per-server-fields
 [inspector-events-fixture]: https://github.com/joshrotenberg/snodo/blob/main/interop/official_client/events_fixture.exs
 
 [vscode-tool-api]: https://code.visualstudio.com/api/references/vscode-api#lm.invokeTool
+[grok-build-extension-api]: https://docs.grok.com/build/agents-window/extension-api
