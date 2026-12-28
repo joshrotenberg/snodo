@@ -81,6 +81,43 @@ params = %{"name" => event["name"], "arguments" => %{"region" => "Région 1"}}
 
 Save `batch["cursor"]` and pass it as `"cursor"` on the next poll.
 
+## Push from Snodo.Client
+
+After discovery advertises `io.modelcontextprotocol/events`, choose a push
+descriptor from `events/list`. `Snodo.Extensions.Events.Client.open_push/4`
+checks the server's advertisement and uses the descriptor's input schema
+to send the HTTP argument mirrors. The same call opens a stream over stdio.
+
+```elixir
+alias Snodo.Client
+alias Snodo.Client.Subscription
+alias Snodo.Extensions.Events.Client, as: EventsClient
+
+{:ok, %{"capabilities" => %{"extensions" => %{"io.modelcontextprotocol/events" => _}}}} =
+  Client.discover(client)
+
+{:ok, %{"events" => descriptors}} = Client.request(client, "events/list")
+event = Enum.find(descriptors, &(&1["name"] == "counter.changed"))
+
+{:ok, subscription} =
+  EventsClient.open_push(client, event, %{"region" => "Région 1"}, cursor: saved_cursor)
+
+try do
+  %{"heartbeatMs" => granted_interval} = subscription.accepted
+  next = Subscription.next(subscription, trunc(granted_interval * 3))
+  {subscription.accepted["cursor"], next}
+after
+  Subscription.close(subscription)
+end
+```
+
+Process each notification before saving its cursor. A later active
+notification with `"truncated" => true` reports a gap. Recoverable errors
+arrive as `notifications/events/error`. A termination arrives as
+`notifications/events/terminated` followed by a closed handle. On HTTP,
+the caller can use the granted heartbeat to decide when to reopen a quiet
+stream. On stdio, EOF signals loss of the connection.
+
 ## Push sources
 
 A push source implements `Snodo.Extensions.Events.PushSource`. Its

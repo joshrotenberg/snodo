@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { once } from "node:events";
+import { EventEmitter, on, once } from "node:events";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -7,32 +7,61 @@ import { promisify } from "node:util";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { EventsExtension } from "@modelcontextprotocol/server/ext/events";
-import { serveStdio } from "@modelcontextprotocol/server/stdio";
+import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import * as z from "zod/v4";
 
-const events = new EventsExtension();
+const events = new EventsExtension({ checkIntervalMs: 100 });
+const lifecycle = new EventEmitter();
+const released = [];
+const cancelled = [];
+const advanced = new Set();
 
-for (const [name, region] of [
-  ["health.changed", z.string()],
-  ["regional.changed", z.string().meta({ "x-mcp-header": "Region" })],
+for (const [name, region, push] of [
+  ["health.changed", z.string(), false],
+  ["regional.changed", z.string().meta({ "x-mcp-header": "Region" }), true],
 ]) {
   events.registerEvent(name, {
     inputSchema: z.object({ region }),
     payloadSchema: z.object({ region: z.string() }),
-    delivery: { push: false, webhook: false },
+    delivery: { push, webhook: false },
+    onUnsubscribe(_context, { region }) {
+      released.push(region);
+      lifecycle.emit("release", region);
+    },
     check(_context, { region }, cursor) {
       if (cursor === "before") {
         return { cursor: "after", events: [{ eventId: "poll-1", data: { region } }] };
+      }
+      if (cursor === "after" && advanced.has(region)) {
+        return { cursor: "advanced", events: [{ eventId: "push-2", data: { region } }] };
       }
       return { cursor: cursor ?? "before", events: [] };
     },
   });
 }
 
-const buildServer = () => new McpServer(
-  { name: "official-typescript-events", version: "1.0.0" },
-  { extensions: [events] },
-);
+function buildServer() {
+  const server = new McpServer(
+    { name: "official-typescript-events", version: "1.0.0" },
+    { extensions: [events] },
+  );
+
+  server.registerTool("stream-lifecycle", {
+    inputSchema: z.object({ region: z.string(), advance: z.string().optional() }),
+    outputSchema: z.object({ released: z.array(z.string()), cancelled: z.array(z.number()) }),
+  }, async ({ region, advance }) => {
+    if (!released.includes(region)) {
+      for await (const [closedRegion] of on(lifecycle, "release", { signal: AbortSignal.timeout(5_000) })) {
+        if (closedRegion === region) break;
+      }
+    }
+
+    if (advance !== undefined) advanced.add(advance);
+    return { content: [], structuredContent: { released: [...released], cancelled: [...cancelled] } };
+  });
+
+  return server;
+}
 
 async function checkSnodo(...args) {
   const client = fileURLToPath(new URL("./events_client.exs", import.meta.url));
@@ -67,7 +96,16 @@ async function checkHttp() {
 }
 
 if (process.argv[2] === "--serve-stdio") {
-  serveStdio(buildServer);
+  const transport = new StdioServerTransport();
+  serveStdio(buildServer, { transport });
+
+  const onmessage = transport.onmessage;
+  transport.onmessage = (message) => {
+    if (message.method === "notifications/cancelled") {
+      cancelled.push(message.params.requestId);
+    }
+    onmessage(message);
+  };
 } else {
   const stdio = await checkSnodo("--stdio", process.execPath, fileURLToPath(import.meta.url));
   const http = await checkHttp();
