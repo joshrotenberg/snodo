@@ -59,8 +59,9 @@ remain JSON-RPC errors. Request-bound progress can use SSE; cancellation retains
 the executor's authenticated isolation. The server supplies `inputResponses`
 and `requestState` on a session. For Tasks on 2025-11-25, install
 `Snodo.Extensions.Tasks.Legacy` from the Tasks package and enable sessions.
-The adapter serves `tasks/get` and `tasks/result`. Supply its runner and a
-list of `:task_tools` to enable optional task-augmented calls.
+The adapter serves `tasks/get` and `tasks/result`. Set `cancel: true` with
+its runner to enable `tasks/cancel`. Add a list of `:task_tools` to the same
+configuration to enable optional task-augmented calls.
 
 Configured capabilities must be implemented by at least one enabled profile.
 `listChanged` and `subscribe` (with a configured `subscription_source`) are
