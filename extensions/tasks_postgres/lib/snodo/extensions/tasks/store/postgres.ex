@@ -46,6 +46,7 @@ defmodule Snodo.Extensions.Tasks.Store.Postgres do
   alias Snodo.Extensions.Tasks.Store.Postgres.Lease
   alias Snodo.Extensions.Tasks.Store.Postgres.MetadataRow
   alias Snodo.Extensions.Tasks.Store.Postgres.Migration
+  alias Snodo.Extensions.Tasks.Store.Postgres.Migration.V3
   alias Snodo.Extensions.Tasks.Store.Postgres.Persistence
   alias Snodo.Extensions.Tasks.Store.Postgres.TaskRow
   alias Snodo.Extensions.Tasks.Task, as: ProtocolTask
@@ -58,6 +59,9 @@ defmodule Snodo.Extensions.Tasks.Store.Postgres do
   @default_reap_batch_size 500
   @default_max_tasks 10_000
   @default_max_active_tasks_per_scope 100
+  @minimum_schema_version Migration.current_version()
+  @listing_schema_version V3.current_version()
+  @listing_cursor_prefix "postgres-tasks1."
   @worker_events [:input_requested, :retry_requested, :completed, :failed]
   @request_events %{update: :input_responses_accepted, cancel: :cancelled}
   @known_options [
@@ -122,18 +126,18 @@ defmodule Snodo.Extensions.Tasks.Store.Postgres do
     end
   end
 
-  @doc "Checks that the application has run this adapter's current migration."
+  @doc "Checks that the application has run a supported Tasks migration."
   @spec check_schema(Config.t()) :: :ok | {:error, term()}
-  def check_schema(%Config{} = config) do
-    expected_version = Migration.current_version()
+  def check_schema(%Config{} = config), do: check_schema_version(config, @minimum_schema_version)
 
+  defp check_schema_version(config, minimum_version) do
     query =
       from metadata in MetadataRow,
         where: metadata.singleton == true,
         select: metadata.schema_version
 
     case config.repo.one(query, repo_opts(config)) do
-      ^expected_version -> :ok
+      version when version >= minimum_version and version <= @listing_schema_version -> :ok
       nil -> {:error, :schema_metadata_missing}
       version -> {:error, {:unsupported_schema_version, version}}
     end
@@ -187,6 +191,25 @@ defmodule Snodo.Extensions.Tasks.Store.Postgres do
       {:error, reason} -> {:error, reason}
     end
   end
+
+  @impl Snodo.Extensions.Tasks.Store
+  def list_page(
+        %Config{identity: identity} = config,
+        cursor,
+        size,
+        %Access{store_identity: identity, action: :list, encoded_scope: scope}
+      ) do
+    with {:ok, generation} <- decode_listing_cursor(cursor),
+         {:ok, result} <-
+           config.repo.transact(
+             fn -> {:ok, read_listing_page(config, scope, generation, size)} end,
+             timeout: config.timeout
+           ) do
+      result
+    end
+  end
+
+  def list_page(%Config{}, _cursor, _size, _access), do: {:error, :unauthorized}
 
   @impl Snodo.Extensions.Tasks.Store
   def worker_snapshot(%Config{} = config, task_id, lease) do
@@ -450,13 +473,136 @@ defmodule Snodo.Extensions.Tasks.Store.Postgres do
   end
 
   defp fetch_scoped_row(config, task_id, encoded_scope) do
-    query =
-      from task in TaskRow,
-        where: task.task_id == ^task_id,
-        where: task.authorization_scope == ^encoded_scope,
-        where: is_nil(task.expires_at) or task.expires_at > fragment("statement_timestamp()")
-
+    query = from task in live_scoped_tasks(encoded_scope), where: task.task_id == ^task_id
     config.repo.one(query, repo_opts(config))
+  end
+
+  defp live_scoped_tasks(encoded_scope) do
+    from task in TaskRow,
+      where: task.authorization_scope == ^encoded_scope,
+      where: is_nil(task.expires_at) or task.expires_at > fragment("statement_timestamp()")
+  end
+
+  defp decode_listing_cursor(nil), do: {:ok, nil}
+
+  defp decode_listing_cursor(@listing_cursor_prefix <> generation)
+       when byte_size(generation) == 36 do
+    case Ecto.UUID.cast(generation) do
+      {:ok, uuid} -> {:ok, uuid}
+      :error -> {:error, :invalid_cursor}
+    end
+  end
+
+  defp decode_listing_cursor(_cursor), do: {:error, :invalid_cursor}
+
+  defp read_listing_page(config, scope, generation, size) do
+    with :ok <- lock_listing_column(config, generation),
+         :ok <- check_listing_schema(config, generation),
+         rows <- read_listing_rows(config, scope, generation, size),
+         {:ok, rows} <- drop_listing_anchor(rows, generation),
+         :ok <- validate_listing_identities(rows),
+         {page, remaining} <- Enum.split(rows, size),
+         {:ok, tasks} <- decode_listing_page(page) do
+      next_cursor = if remaining != [], do: @listing_cursor_prefix <> elem(List.last(page), 1)
+      {:ok, tasks, next_cursor}
+    end
+  end
+
+  defp lock_listing_column(config, generation) do
+    # Resolve the current column and hold ACCESS SHARE through the page query.
+    # A caller's older transaction snapshot may still see pre-rollback metadata.
+    query = from task in TaskRow, select: field(task, "listing_generation"), limit: 0
+    config.repo.all(query, [mode: :savepoint] ++ repo_opts(config))
+    :ok
+  rescue
+    error in Postgrex.Error ->
+      case error.postgres do
+        %{code: :undefined_column} -> missing_listing_column(config, generation)
+        _other -> reraise error, __STACKTRACE__
+      end
+  end
+
+  defp missing_listing_column(_config, generation) when is_binary(generation),
+    do: {:error, :invalid_cursor}
+
+  defp missing_listing_column(config, nil) do
+    case check_schema_version(config, @listing_schema_version) do
+      :ok -> {:error, :listing_schema_unavailable}
+      error -> error
+    end
+  end
+
+  defp check_listing_schema(config, generation) do
+    case check_schema_version(config, @listing_schema_version) do
+      {:error, {:unsupported_schema_version, version}}
+      when is_binary(generation) and version < @listing_schema_version ->
+        {:error, :invalid_cursor}
+
+      result ->
+        result
+    end
+  end
+
+  defp read_listing_rows(config, scope, generation, size) do
+    query =
+      scope
+      |> live_scoped_tasks()
+      |> including_listing_anchor(generation, size)
+      |> order_by([task], asc: task.inserted_at, asc: field(task, "listing_generation"))
+      |> select([task], {task, type(field(task, "listing_generation"), Ecto.UUID)})
+
+    config.repo.all(query, repo_opts(config))
+  end
+
+  defp including_listing_anchor(query, nil, size), do: limit(query, ^(size + 1))
+
+  # The anchor and page use one statement snapshot and the same scope and clock.
+  defp including_listing_anchor(query, generation, size) do
+    anchor =
+      from task in query,
+        where: field(task, "listing_generation") == type(^generation, Ecto.UUID),
+        select: %{
+          inserted_at: task.inserted_at,
+          generation: type(field(task, "listing_generation"), Ecto.UUID)
+        }
+
+    from task in query,
+      join: anchor in subquery(anchor),
+      on:
+        fragment(
+          "(?, ?) >= (?, ?)",
+          task.inserted_at,
+          field(task, "listing_generation"),
+          anchor.inserted_at,
+          anchor.generation
+        ),
+      limit: ^(size + 2)
+  end
+
+  defp drop_listing_anchor(rows, nil), do: {:ok, rows}
+  defp drop_listing_anchor([{_task, generation} | rest], generation), do: {:ok, rest}
+  defp drop_listing_anchor(_rows, _generation), do: {:error, :invalid_cursor}
+
+  defp validate_listing_identities(rows) do
+    # An older snapshot can see task tuples that predate a reapplied column.
+    if Enum.all?(rows, fn {_task, generation} -> is_binary(generation) end),
+      do: :ok,
+      else: {:error, :listing_schema_unavailable}
+  end
+
+  defp decode_listing_page(page) do
+    result =
+      Enum.reduce_while(page, {:ok, []}, fn {row, _generation}, {:ok, tasks} ->
+        case decode_task_row(row) do
+          {:ok, snapshot} -> {:cont, {:ok, [snapshot.task | tasks]}}
+          {:error, _reason} = error -> {:halt, error}
+        end
+      end)
+
+    case result do
+      {:ok, tasks} -> {:ok, Enum.reverse(tasks)}
+      {:error, _reason} = error -> error
+    end
   end
 
   defp fetch_locked_row(config, task_id, encoded_scope \\ :unscoped) do

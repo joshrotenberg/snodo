@@ -62,10 +62,11 @@ and `requestState` on a session. For Tasks on 2025-11-25, install
 The adapter serves `tasks/get` and `tasks/result`. Set `cancel: true` with
 its runner to enable `tasks/cancel`. Add a list of `:task_tools` to the same
 configuration to enable optional task-augmented calls.
-With the Memory, DETS, or SQLite store, set `list: true` to enable scoped, paginated
-`tasks/list`. Apply the separate
+With the Memory, DETS, SQLite, or PostgreSQL store, set `list: true` to enable
+scoped, paginated `tasks/list`. Apply the separate
 [SQLite V3 migration](https://github.com/joshrotenberg/snodo/blob/main/extensions/tasks_sqlite/README.md#migration)
-before enabling listing with SQLite.
+or [PostgreSQL V3 migration](https://github.com/joshrotenberg/snodo/blob/main/extensions/tasks_postgres/README.md#migration)
+before enabling listing on that store.
 
 Configured capabilities must be implemented by at least one enabled profile.
 `listChanged` and `subscribe` (with a configured `subscription_source`) are

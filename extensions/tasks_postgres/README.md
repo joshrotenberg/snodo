@@ -66,7 +66,7 @@ both migration and adapter:
 Snodo.Extensions.Tasks.Store.Postgres.Migration.up(prefix: "automation")
 ```
 
-That facade creates the current version-two schema from an empty database. To
+That facade creates the version-two base schema from an empty database. To
 upgrade an existing version-one installation, wrap the data-preserving step in
 its own application migration:
 
@@ -86,8 +86,14 @@ end
 
 `Migration.V1` remains immutable for historical fixtures. `Migration.V2`
 preserves Tasks and events while adding the commit-time ledger index and
-updating schema metadata. The current facade's `down/1` remains destructive
-because it owns the complete fresh-install schema.
+updating schema metadata. The facade's `down/1` removes the base schema.
+
+For legacy task listing, apply `Migration.V3.up/1` in a separate application
+migration after version two. Pass the same prefix used in the base migration,
+or omit it for the Repo default. Version three assigns an insertion identity
+to existing and future tasks. `Migration.V3.down/1` removes the listing
+metadata and preserves tasks and events. Roll back V3 before rolling back
+the base migration. Version two supports all other store operations.
 
 The migration creates:
 
@@ -105,8 +111,8 @@ precision-six UTC `DateTime` values while PostgreSQL comparisons remain
 independent of each session's display timezone.
 
 Migration execution is never automatic. Deploy schema changes before starting
-code that requires them. `Postgres.check_schema/1` provides an explicit
-readiness check.
+code that requires them. `Postgres.check_schema/1` accepts version two or
+three. Legacy listing requires version three.
 
 ## Store and runner setup
 
@@ -176,6 +182,14 @@ Context or authentication credentials into either scope or Work input.
 Cross-scope reads and request mutations are concealed as not-found. Claims are
 application-worker authority and intentionally span scopes, matching the
 generic Tasks store contract.
+
+With the V3 migration applied, enable `list: true` on the legacy Tasks
+adapter. Pages use the same JSONB scope equality and database expiry boundary
+as `get/3`. Tasks sort by database insertion time with the insertion identity
+as a tiebreaker. A freshly authorized caller can resume a cursor on another
+adapter instance that uses the same schema and scope. A cursor expires when
+its anchor expires or is removed, or when V3 is rolled back. A replacement
+with the same task ID receives its own insertion identity.
 
 ## Concurrency and recovery guarantees
 
