@@ -72,7 +72,7 @@ defmodule Snodo.Extensions.Events.Catalog do
          webhooks?
        )
        when is_binary(name) and byte_size(name) > 0 and is_list(opts) do
-    poll = Keyword.get(opts, :poll)
+    poll = poll_source!(Keyword.get(opts, :poll))
     push = Keyword.get(opts, :push)
     webhook = if webhooks? and Keyword.get(opts, :webhook, false) == true, do: true
     authorize = Keyword.fetch!(opts, :authorize)
@@ -110,12 +110,17 @@ defmodule Snodo.Extensions.Events.Catalog do
           not is_nil(source),
           do: mode
 
-    if delivery == [] or (not is_nil(poll) and not is_function(poll, 2)) or not valid_push?(push) do
+    if delivery == [] or not valid_push?(push) do
       raise ArgumentError, "Invalid Events delivery source"
     end
 
     delivery
   end
+
+  defp poll_source!(nil), do: nil
+  defp poll_source!(callback) when is_function(callback, 2), do: {:replay, callback}
+  defp poll_source!({:live, callback}) when is_function(callback, 2), do: {:live, callback}
+  defp poll_source!(_source), do: raise(ArgumentError, "Invalid Events delivery source")
 
   defp valid_push?(nil), do: true
 

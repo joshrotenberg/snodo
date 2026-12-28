@@ -33,30 +33,37 @@ defmodule Snodo.Extensions.Events.Poll do
       "maxAgeMs" => max_age
     }
 
-    with {:ok, descriptor, poll} <-
+    with {:ok, descriptor, {mode, poll}} <-
            Request.admit(catalog, name, arguments, context, :poll, validator),
-         {:ok, batch} <- poll.(request, context) do
-      result(batch, cursor, limit, descriptor, validator, replay_floor)
+         {source_request, source_floor} = source_window(mode, request, replay_floor),
+         {:ok, batch} <- poll.(source_request, context) do
+      result(batch, {mode, source_request["cursor"]}, limit, descriptor, validator, source_floor)
     end
   end
 
+  defp source_window(:live, request, _replay_floor),
+    do: {%{request | "cursor" => nil, "maxAgeMs" => nil}, nil}
+
+  defp source_window(:replay, request, replay_floor), do: {request, replay_floor}
+
   defp result(
-         %{"events" => events, "cursor" => next} = batch,
-         cursor,
+         %{"events" => events} = batch,
+         position,
          limit,
          descriptor,
          validator,
          replay_floor
        )
-       when is_list(events) and is_binary(next) do
+       when is_list(events) do
+    next = Map.get(batch, "cursor")
     more? = Map.get(batch, "hasMore", false)
     truncated? = Map.get(batch, "truncated", false)
     next_poll_ms = Map.get(batch, "nextPollMs", @default_next_poll_ms)
 
-    with true <- String.valid?(next) and length(events) <= limit,
+    with true <- length(events) <= limit,
          true <- is_boolean(more?) and is_boolean(truncated?),
          true <- is_integer(next_poll_ms) and next_poll_ms >= 0,
-         true <- valid_position?(cursor, next, events, more? or truncated?),
+         true <- valid_position?(position, next, events, more?, truncated?),
          {:ok, kept, expired?} <- occurrences(events, descriptor, validator, replay_floor) do
       {:ok,
        Result.structured(%{
@@ -72,14 +79,21 @@ defmodule Snodo.Extensions.Events.Poll do
     end
   end
 
-  defp result(_batch, _cursor, _limit, _descriptor, _validator, _replay_floor),
+  defp result(_batch, _position, _limit, _descriptor, _validator, _replay_floor),
     do: invalid_batch()
 
-  defp valid_position?(nil, _next, events, gap_or_backlog?),
-    do: events == [] and not gap_or_backlog?
+  defp valid_position?({:live, nil}, nil, _events, _more?, false), do: true
 
-  defp valid_position?(cursor, next, events, gap_or_backlog?),
-    do: cursor != next or (events == [] and not gap_or_backlog?)
+  defp valid_position?({:replay, nil}, next, events, false, false) when is_binary(next),
+    do: String.valid?(next) and events == []
+
+  defp valid_position?({:replay, cursor}, next, events, more?, truncated?)
+       when is_binary(cursor) and is_binary(next),
+       do:
+         String.valid?(next) and
+           (cursor != next or (events == [] and not more? and not truncated?))
+
+  defp valid_position?(_position, _next, _events, _more?, _truncated?), do: false
 
   defp occurrences(events, descriptor, validator, replay_floor) do
     Enum.reduce_while(events, {:ok, [], false}, fn event, {:ok, kept, expired?} ->

@@ -27,8 +27,10 @@ defmodule Snodo.Extensions.Events do
   Builds an entry for `Snodo.Server.Runtime`.
 
   Each entry in `:events` is a descriptor paired with callbacks. A poll
-  callback receives the validated request and `Snodo.Context`. A push source
-  is a `{module, options}` pair implementing `Snodo.Extensions.Events.PushSource`.
+  callback receives the validated request and `Snodo.Context`. Use
+  `poll: {:live, callback}` for polling without replay with leases owned by
+  the application. A push source is a `{module, options}` pair implementing
+  `Snodo.Extensions.Events.PushSource`.
   The required authorization callback decides access for the requested arguments before
   the source runs. An optional visibility callback filters the catalog.
 
