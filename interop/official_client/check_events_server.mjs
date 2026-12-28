@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { EventEmitter, on, once } from "node:events";
 import { createServer } from "node:http";
@@ -15,6 +16,8 @@ const lifecycle = new EventEmitter();
 const released = [];
 const cancelled = [];
 const advanced = new Set();
+const livePolls = new Map();
+const polledRegions = new Set();
 
 for (const [name, region, push] of [
   ["health.changed", z.string(), false],
@@ -38,6 +41,37 @@ for (const [name, region, push] of [
       return { cursor: cursor ?? "before", events: [] };
     },
   });
+}
+
+events.registerEvent("live.changed", {
+  inputSchema: z.object({ region: z.string() }),
+  payloadSchema: z.object({ region: z.string() }),
+  delivery: { push: false, webhook: false },
+  check({ subscriptionId }, { region }, cursor) {
+    assert.equal(cursor, null);
+
+    const count = (livePolls.get(subscriptionId) ?? 0) + 1;
+    livePolls.set(subscriptionId, count);
+
+    const phase = ["prior", "live"][count - 1];
+    const batch = phase === undefined ? [] : [{ eventId: `${phase}:${region}`, data: { region } }];
+    return { cursor: null, events: batch };
+  },
+  onUnsubscribe({ subscriptionId }) {
+    livePolls.delete(subscriptionId);
+  },
+});
+
+function checkLivePollCursor(message) {
+  if (message.method !== "events/poll" || message.params?.name !== "live.changed") return;
+
+  const { params } = message;
+  const { region } = params.arguments;
+  const previousPoll = polledRegions.has(region);
+
+  assert.equal(Object.hasOwn(params, "cursor"), previousPoll);
+  if (previousPoll) assert.equal(params.cursor, null);
+  polledRegions.add(region);
 }
 
 function buildServer() {
@@ -77,7 +111,12 @@ async function checkSnodo(...args) {
 
 async function checkHttp() {
   const handler = createMcpHandler(buildServer);
-  const listener = createServer(toNodeHandler(handler));
+  const listener = createServer(toNodeHandler({
+    async fetch(request, context) {
+      if (request.method === "POST") checkLivePollCursor(await request.clone().json());
+      return handler.fetch(request, context);
+    },
+  }, { onerror: console.error }));
   listener.listen(0, "127.0.0.1");
   await once(listener, "listening");
   try {
@@ -101,6 +140,7 @@ if (process.argv[2] === "--serve-stdio") {
 
   const onmessage = transport.onmessage;
   transport.onmessage = (message) => {
+    checkLivePollCursor(message);
     if (message.method === "notifications/cancelled") {
       cancelled.push(message.params.requestId);
     }

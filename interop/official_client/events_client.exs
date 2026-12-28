@@ -32,11 +32,14 @@ try do
   "2026-07-28" = client.protocol
   {:ok, %{"events" => descriptors}} = Client.request(client, "events/list")
 
-  ["health.changed", "regional.changed"] =
+  ["health.changed", "live.changed", "regional.changed"] =
     descriptors |> Enum.map(&Map.fetch!(&1, "name")) |> Enum.sort()
 
+  {[%{"delivery" => ["poll"], "inputSchema" => live_schema}], replay_descriptors} =
+    Enum.split_with(descriptors, &(&1["name"] == "live.changed"))
+
   poll =
-    for descriptor <- descriptors do
+    for descriptor <- replay_descriptors do
       %{"name" => name, "inputSchema" => schema, "delivery" => delivery} = descriptor
       true = "poll" in delivery
       params = %{"name" => name, "arguments" => %{"region" => "Région 1"}}
@@ -58,6 +61,34 @@ try do
 
       %{"eventId" => "poll-1", "name" => ^name, "data" => %{"region" => "Région 1"}} = event
       %{event: name, cursor: "after"}
+    end
+
+  live_options = [extension: Events, argument_schema: live_schema]
+
+  live_requests =
+    for region <- ["Live Région", "Live 東"] do
+      params = %{"name" => "live.changed", "arguments" => %{"region" => region}}
+
+      {:ok, %{"cursor" => nil, "events" => [], "truncated" => false}} =
+        Client.request(client, "events/poll", params, live_options)
+
+      {region, Map.put(params, "cursor", nil)}
+    end
+
+  live_poll =
+    for {region, params} <- live_requests do
+      {:ok, %{"cursor" => nil, "truncated" => false, "events" => [event]}} =
+        Client.request(client, "events/poll", params, live_options)
+
+      event_id = "live:#{region}"
+
+      %{"eventId" => ^event_id, "name" => "live.changed", "data" => %{"region" => ^region}} =
+        event
+
+      {:ok, %{"cursor" => nil, "truncated" => false, "events" => []}} =
+        Client.request(client, "events/poll", params, live_options)
+
+      %{region: region, cursor: nil, event_id: event_id}
     end
 
   descriptor = Enum.find(descriptors, &(&1["name"] == "regional.changed"))
@@ -129,7 +160,7 @@ try do
 
   {:ok, %{"events" => ^descriptors}} = Client.request(client, "events/list")
   push = %{event: descriptor["name"], cursor: "advanced", heartbeat_ms: 30_000, completed: 2}
-  IO.puts(JSON.encode!(%{poll: poll, push: push}))
+  IO.puts(JSON.encode!(%{poll: poll, live_poll: live_poll, push: push}))
 after
   Client.close(client)
 end
