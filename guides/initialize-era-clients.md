@@ -221,22 +221,24 @@ Both transports produced the same results against Snodo revision
 
 ### Grok Build (formerly Cursor)
 
-On 2026-12-28, Grok Build 3.36.4 on Debian 13 arm64 registered a loopback
-Streamable HTTP server through `vscode.cursor.mcp.registerServer()` in an
-extension development window. The check used a fresh profile without an
-account and Snodo revision `2addaf7`. The probe recorded the selected version
-at `tools/list`. [Grok Build extension API][grok-build-extension-api]
+On 2026-12-28, Grok Build 3.36.4 on Debian 13 arm64 registered stdio and
+loopback Streamable HTTP servers through `vscode.cursor.mcp.registerServer()`
+in an extension development window. The check used a fresh profile without
+an account and Snodo revision `2addaf7`. The probe recorded the selected
+version at `tools/list`. [Grok Build extension API][grok-build-extension-api]
 
-| Snodo fixture configuration | Negotiation | Methods verified |
+| Snodo fixture configuration | Negotiation on both transports | Methods verified |
 | --- | --- | --- |
 | All three dialects | `initialize` selected 2025-11-25 | `tools/list` |
 | 2025-06-18 only | `initialize` selected 2025-06-18 | `tools/list` |
 | 2026-07-28 only | `initialize` requested 2025-11-25 and received `-32600` | Initialization rejected |
 
-The HTTP fixtures enabled sessions for the initialize-era dialects. The stdio
-fixture received no requests. Grok Build reported a DNS error for
-`api2.cursor.sh` while connecting in the isolated environment. Stdio and tool
-calls still need verification.
+The fixtures enabled sessions for the initialize-era dialects. The table
+reports runs with outbound networking enabled. Both servers ran in the same
+container as Grok Build. With networking disabled, loopback Streamable HTTP
+still listed tools on both initialize-era dialects. Grok Build reported a DNS
+error for `api2.cursor.sh` while connecting to the stdio server, and the fixture
+received no requests. Tool calls still need verification.
 
 [inspector-cli]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/clients/cli/README.md
 [inspector-era]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/docs/mcp-server-configuration.md#inspector-specific-per-server-fields
