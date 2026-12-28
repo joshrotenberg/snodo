@@ -13,7 +13,8 @@ defmodule Snodo.Client.Subscription.Buffer do
   # pending count always has a queued event to precede, also when the stream
   # is closing. The terminal
   # `{:closed, reason}` waits behind the queued events, so the owner sees
-  # every event it asks for before the end of the stream.
+  # every event it asks for before the end of the stream. One terminal
+  # notification can wait with the pending close, outside the overflow queue.
 
   @enforce_keys [:owner, :ref, :max_buffer, :overflow, :queue]
   defstruct [
@@ -39,8 +40,10 @@ defmodule Snodo.Client.Subscription.Buffer do
           size: non_neg_integer(),
           demand: non_neg_integer(),
           dropped: non_neg_integer(),
-          closed: nil | {:pending, term()} | {:delivered, term()}
+          closed: nil | {:pending, term(), terminal_notification()} | {:delivered, term()}
         }
+
+  @typep terminal_notification :: nil | {:notification, String.t(), map()}
 
   @doc false
   @spec new(pid(), reference(), keyword()) :: t()
@@ -78,10 +81,14 @@ defmodule Snodo.Client.Subscription.Buffer do
 
   @doc false
   @spec close(t(), term()) :: t()
-  def close(%__MODULE__{closed: nil} = buffer, reason),
-    do: maybe_finish(%{buffer | closed: {:pending, reason}})
+  def close(buffer, reason), do: close(buffer, reason, nil)
 
-  def close(%__MODULE__{} = buffer, _reason), do: buffer
+  @doc false
+  @spec close(t(), term(), terminal_notification()) :: t()
+  def close(%__MODULE__{closed: nil} = buffer, reason, notification),
+    do: maybe_finish(%{buffer | closed: {:pending, reason, notification}})
+
+  def close(%__MODULE__{} = buffer, _reason, _notification), do: buffer
 
   @doc false
   @spec abort(t(), term()) :: t()
@@ -128,7 +135,23 @@ defmodule Snodo.Client.Subscription.Buffer do
 
   defp drain(buffer), do: maybe_finish(buffer)
 
-  defp maybe_finish(%__MODULE__{closed: {:pending, reason}, size: 0} = buffer) do
+  defp maybe_finish(
+         %__MODULE__{
+           closed: {:pending, reason, {:notification, _, _} = notification},
+           size: 0,
+           demand: demand
+         } = buffer
+       )
+       when demand > 0 do
+    buffer
+    |> flush_dropped()
+    |> deliver(notification)
+    |> Map.put(:demand, demand - 1)
+    |> Map.put(:closed, {:pending, reason, nil})
+    |> maybe_finish()
+  end
+
+  defp maybe_finish(%__MODULE__{closed: {:pending, reason, nil}, size: 0} = buffer) do
     buffer
     |> flush_dropped()
     |> deliver({:closed, reason})
