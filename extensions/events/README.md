@@ -33,6 +33,25 @@ Descriptors use their name as the description when omitted. Use remote
 function captures for callbacks configured through the server DSL. Each
 descriptor needs a poll callback, a push source, or both.
 
+## Catalog changes
+
+Set `list_changed: true` on `Events.extension/1` and configure the runtime's
+`:subscription_source`, such as `Snodo.Subscription.Hub.source(hub)`.
+With an explicit `:capabilities` map, advertise `%{"listChanged" => true}` at
+`capabilities["extensions"]["io.modelcontextprotocol/events"]`.
+When application state changes which descriptors are visible, publish
+`Snodo.Extensions.Events.list_changed_event()` through that source.
+Publish only to the audience whose catalog can change. A hub broadcasts to
+all matching listeners, so use a source that can scope delivery when the
+change is private to a tenant.
+
+Snodo advertises `listChanged: true` in discovery. Clients declare
+`io.modelcontextprotocol/events` and request `%{"eventsListChanged" => true}`
+via `Snodo.Client.listen/3`. Once the server acknowledges the filter, the
+client receives `notifications/events/list_changed` on that subscription and
+can call `events/list` to refresh. The notification carries the subscription
+ID in `_meta`.
+
 ## Callbacks
 
 - `authorize.(arguments, context)` returns `:ok` or `:forbidden`. It runs

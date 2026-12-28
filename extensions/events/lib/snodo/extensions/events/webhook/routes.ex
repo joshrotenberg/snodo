@@ -48,6 +48,15 @@ defmodule Snodo.Extensions.Events.Webhook.Routes do
   defdelegate negotiate(client, server), to: Events
 
   @impl true
+  defdelegate validate_subscription_settings!(settings, subscription_source?), to: Events
+
+  @impl true
+  defdelegate subscription_filter(requested, context), to: Events
+
+  @impl true
+  defdelegate shape_subscription_event(event, subscription_id, context), to: Events
+
+  @impl true
   def methods do
     webhook =
       for {name, operation} <- @route_methods do
