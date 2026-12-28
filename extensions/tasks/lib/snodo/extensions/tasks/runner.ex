@@ -132,6 +132,13 @@ defmodule Snodo.Extensions.Tasks.Runner do
     GenServer.call(runner, {:cancel, task_id, access}, :infinity)
   end
 
+  @doc false
+  @spec cancel_with_transition(server(), String.t(), Store.access()) ::
+          {:ok, Transition.t()} | :not_found | {:error, term()}
+  def cancel_with_transition(runner, task_id, access) when is_binary(task_id) do
+    GenServer.call(runner, {:cancel_with_transition, task_id, access}, :infinity)
+  end
+
   @doc "Runs creation-based TTL cleanup and stops any matching local jobs."
   @spec reap(server()) :: {:ok, [String.t()]} | {:error, term()}
   def reap(runner), do: GenServer.call(runner, :reap, :infinity)
@@ -252,20 +259,14 @@ defmodule Snodo.Extensions.Tasks.Runner do
   end
 
   def handle_call({:cancel, task_id, access}, _from, state) do
-    with {:ok, event} <- Event.cancelled(),
-         {:ok, %Transition{} = transition, next} <-
-           request_transition(state, task_id, event, access) do
-      stopped =
-        if transition.snapshot.task.status == :cancelled,
-          do: stop_job(next, task_id, :cancelled),
-          else: next
-
-      {:reply, :ok, stopped}
-    else
-      :not_found -> {:reply, :not_found, state}
-      {:error, reason} -> {:reply, {:error, reason}, state}
+    case commit_cancellation(state, task_id, access) do
+      {:reply, {:ok, %Transition{}}, stopped} -> {:reply, :ok, stopped}
+      other -> other
     end
   end
+
+  def handle_call({:cancel_with_transition, task_id, access}, _from, state),
+    do: commit_cancellation(state, task_id, access)
 
   def handle_call(:reap, _from, state) do
     case reap_store(state) do
@@ -583,6 +584,22 @@ defmodule Snodo.Extensions.Tasks.Runner do
 
       :error ->
         {:error, :not_running}
+    end
+  end
+
+  defp commit_cancellation(state, task_id, access) do
+    with {:ok, event} <- Event.cancelled(),
+         {:ok, %Transition{} = transition, next} <-
+           request_transition(state, task_id, event, access) do
+      stopped =
+        if transition.snapshot.task.status == :cancelled,
+          do: stop_job(next, task_id, :cancelled),
+          else: next
+
+      {:reply, {:ok, transition}, stopped}
+    else
+      :not_found -> {:reply, :not_found, state}
+      {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 

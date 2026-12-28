@@ -56,6 +56,7 @@ defmodule Snodo.Extensions.Tasks do
   alias Snodo.Extensions.Tasks.Snapshot
   alias Snodo.Extensions.Tasks.Store
   alias Snodo.Extensions.Tasks.Task, as: ProtocolTask
+  alias Snodo.Extensions.Tasks.Transition
   alias Snodo.Extensions.Tasks.Work
   alias Snodo.Protocol.V2026_07_28
   alias Snodo.Result
@@ -140,11 +141,21 @@ defmodule Snodo.Extensions.Tasks do
   end
 
   def dispatch(:tasks_cancel, %{"taskId" => task_id}, %Context{} = context) do
-    with {:ok, store} <- fetch_store(context),
-         {:ok, access} <- authorize(store, context, {:cancel, task_id}),
-         {:ok, runner} <- fetch_runner(context),
+    with {:ok, runner, access} <- authorize_cancel(context, task_id, @id),
          :ok <- normalize_runner_mutation(Runner.cancel(runner, task_id, access)) do
       {:ok, Result.raw(%{})}
+    end
+  end
+
+  @doc false
+  @spec cancel_task(Context.t(), String.t(), String.t()) ::
+          {:ok, Transition.t()} | {:error, Error.t()}
+  def cancel_task(%Context{} = context, task_id, extension_id) do
+    with {:ok, runner, access} <- authorize_cancel(context, task_id, extension_id) do
+      case Runner.cancel_with_transition(runner, task_id, access) do
+        {:ok, %Transition{}} = result -> result
+        other -> normalize_runner_mutation(other)
+      end
     end
   end
 
@@ -573,6 +584,14 @@ defmodule Snodo.Extensions.Tasks do
     case Map.fetch(task_options(context, extension_id), :runner) do
       {:ok, runner} -> {:ok, runner}
       :error -> {:error, Error.internal("Tasks extension requires a :runner option")}
+    end
+  end
+
+  defp authorize_cancel(context, task_id, extension_id) do
+    with {:ok, store} <- fetch_store(context, extension_id),
+         {:ok, access} <- authorize(store, context, {:cancel, task_id}),
+         {:ok, runner} <- fetch_runner(context, extension_id) do
+      {:ok, runner, access}
     end
   end
 

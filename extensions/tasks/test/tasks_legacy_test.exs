@@ -74,7 +74,7 @@ defmodule Snodo.Extensions.TasksLegacyTest do
     legacy = connect(url, @legacy, "owner")
     other = connect(url, @legacy, "other")
 
-    assert %{"tasks" => %{}} = legacy.session.server_capabilities
+    assert legacy.session.server_capabilities["tasks"] == %{}
     refute Map.has_key?(legacy.session.server_capabilities, "extensions")
     assert {:ok, tools} = Client.list_tools(legacy)
     assert Enum.sort(Enum.map(tools, & &1["name"])) == ["array_job", "slow_compute"]
@@ -82,6 +82,8 @@ defmodule Snodo.Extensions.TasksLegacyTest do
 
     assert {:ok, %{"taskId" => id}} = start_job(modern, "working")
     assert_receive {:tasks_barrier_entered, "working", worker}, 2_000
+
+    assert {:error, %Error{code: -32_601}} = legacy_request(legacy, "tasks/cancel", id)
 
     assert {:ok, %{"taskId" => ^id, "status" => "working", "ttl" => 3_600_000} = status} =
              legacy_request(legacy, "tasks/get", id)
@@ -139,12 +141,16 @@ defmodule Snodo.Extensions.TasksLegacyTest do
 
   test "an opted-in legacy tool creates a shared task while ordinary calls remain synchronous",
        config do
-    url = start_server(config, task_tools: ["slow_compute"])
+    url =
+      start_server(config, task_tools: ["slow_compute"], legacy_advertisement: %{"cancel" => %{}})
+
     modern = connect(url, @modern, "owner")
     legacy = connect(url, @legacy, "owner")
 
     assert %{"tasks" => %{"requests" => %{"tools" => %{"call" => %{}}}}} =
              legacy.session.server_capabilities
+
+    refute Map.has_key?(legacy.session.server_capabilities["tasks"], "cancel")
 
     assert {:ok, tools} = Client.list_tools(legacy)
 
@@ -180,6 +186,8 @@ defmodule Snodo.Extensions.TasksLegacyTest do
 
     assert {:ok, %{"taskId" => ^id, "status" => "working"}} =
              legacy_request(legacy, "tasks/get", id)
+
+    assert {:error, %Error{code: -32_601}} = legacy_request(legacy, "tasks/cancel", id)
 
     send(worker, {:tasks_release, "legacy"})
 
@@ -268,6 +276,68 @@ defmodule Snodo.Extensions.TasksLegacyTest do
     refute_received {:tasks_barrier_entered, "invalid default", _worker}
   end
 
+  test "legacy cancellation commits once with the caller's scope and stops the worker", config do
+    url = start_server(config, cancellation: true, legacy_advertisement: %{})
+    modern = connect(url, @modern, "owner")
+    legacy = connect(url, @legacy, "owner")
+    second = connect(url, @legacy, "owner")
+    other = connect(url, @legacy, "other")
+
+    assert legacy.session.server_capabilities["tasks"] == %{"cancel" => %{}}
+    assert {:ok, %{"taskId" => id}} = start_job(modern, "stop")
+    assert_receive {:tasks_barrier_entered, "stop", worker}, 2_000
+    monitor = Process.monitor(worker)
+
+    assert {:error, %Error{code: -32_602, message: "Unknown or inaccessible taskId"}} =
+             legacy_request(other, "tasks/cancel", id)
+
+    assert {:ok, %{"status" => "working"}} = legacy_request(legacy, "tasks/get", id)
+
+    responses =
+      [legacy, second]
+      |> Enum.map(&Task.async(fn -> legacy_request(&1, "tasks/cancel", id) end))
+      |> Task.await_many(2_000)
+
+    assert [
+             {:ok, %{"taskId" => ^id, "status" => "cancelled", "ttl" => 3_600_000} = snapshot}
+           ] = Enum.filter(responses, &match?({:ok, _result}, &1))
+
+    assert [{:error, %Error{code: -32_602, message: "Cannot cancel a terminal task"}}] =
+             Enum.filter(responses, &match?({:error, _error}, &1))
+
+    assert {:ok, ^snapshot} = legacy_request(legacy, "tasks/get", id)
+    assert_receive {:DOWN, ^monitor, :process, ^worker, _reason}, 2_000
+
+    assert {:ok, %{"status" => "cancelled"}} =
+             Client.request(modern, "tasks/get", %{"taskId" => id}, extension: Tasks)
+
+    assert {:ok, %{}} =
+             Client.request(modern, "tasks/cancel", %{"taskId" => id}, extension: Tasks)
+  end
+
+  test "enabling legacy cancellation requires a runner" do
+    assert_raise ArgumentError, "legacy Tasks :cancel requires a :runner", fn ->
+      Legacy.server_settings(cancel: true)
+    end
+  end
+
+  test "legacy cancellation refuses completed tasks and missing IDs", config do
+    url = start_server(config, cancellation: true)
+    modern = connect(url, @modern, "owner")
+    legacy = connect(url, @legacy, "owner")
+
+    assert {:ok, %{"taskId" => id}} = Client.call_tool(modern, "array_job", %{})
+    assert {:ok, _result} = legacy_request(legacy, "tasks/result", id)
+
+    assert {:error, %Error{code: -32_602, message: "Cannot cancel a terminal task"}} =
+             legacy_request(legacy, "tasks/cancel", id)
+
+    assert {:error, %Error{code: -32_602, message: "Unknown or inaccessible taskId"}} =
+             legacy_request(legacy, "tasks/cancel", "missing")
+
+    assert {:ok, %{"status" => "completed"}} = legacy_request(legacy, "tasks/get", id)
+  end
+
   test "the result request deadline leaves the underlying task running", config do
     url = start_server(config, request_timeout: 500)
     modern = connect(url, @modern, "owner")
@@ -312,38 +382,54 @@ defmodule Snodo.Extensions.TasksLegacyTest do
   end
 
   test "a sessionless client receives no Tasks capability", config do
-    legacy = config |> start_server(sessions: false) |> connect(@legacy, "owner")
+    legacy =
+      config
+      |> start_server(sessions: false, cancellation: true)
+      |> connect(@legacy, "owner")
 
     refute Map.has_key?(legacy.session.server_capabilities, "tasks")
 
-    assert {:error, %Error{code: -32_601}} =
-             legacy_request(legacy, "tasks/get", "unavailable")
+    for method <- ["tasks/get", "tasks/cancel"] do
+      assert {:error, %Error{code: -32_601}} = legacy_request(legacy, method, "unavailable")
+    end
   end
 
   defp start_server(config, opts \\ []) do
     {task_tools, opts} = Keyword.pop(opts, :task_tools, [])
+    {cancellation?, opts} = Keyword.pop(opts, :cancellation, false)
+    {legacy_advertisement, opts} = Keyword.pop(opts, :legacy_advertisement)
     {ttl_ms, opts} = Keyword.pop(opts, :ttl_ms, 3_600_000)
     {authorization, opts} = Keyword.pop(opts, :authorization)
     [{Tasks, modern}, {Legacy, legacy}] = config.extensions
 
     legacy =
       Keyword.merge(legacy,
-        runner: modern[:runner],
+        runner: if(cancellation? or task_tools != [], do: modern[:runner]),
+        cancel: cancellation?,
         owner: modern[:owner],
         task_tools: task_tools,
         ttl_ms: ttl_ms
       )
 
-    runtime =
-      Runtime.new(
-        router: config.router,
-        protocols: [V2026_07_28, V2025_11_25],
-        extensions: [{Tasks, modern}, {Legacy, legacy}],
-        authorization: authorization,
-        server_info: @server_info
-      )
+    runtime_opts = [
+      router: config.router,
+      protocols: [V2026_07_28, V2025_11_25],
+      extensions: [{Tasks, modern}, {Legacy, legacy}],
+      authorization: authorization,
+      server_info: @server_info
+    ]
 
-    opts = Keyword.merge([runtime: runtime, port: 0, sessions: true], opts)
+    runtime_opts =
+      if is_map(legacy_advertisement) do
+        Keyword.put(runtime_opts, :capabilities, %{
+          "tools" => %{},
+          "extensions" => %{Tasks.id() => %{}, Legacy.id() => legacy_advertisement}
+        })
+      else
+        runtime_opts
+      end
+
+    opts = Keyword.merge([runtime: Runtime.new(runtime_opts), port: 0, sessions: true], opts)
     server = start_supervised!({Server, opts})
     Server.url(server)
   end

@@ -1,6 +1,6 @@
 defmodule Snodo.Extensions.Tasks.Legacy do
   @moduledoc """
-  Creates and reads Tasks over MCP 2025-11-25 sessions.
+  Creates, reads, and cancels Tasks over MCP 2025-11-25 sessions.
 
   Install `{Snodo.Extensions.Tasks.Legacy, store: store_ref}` on a runtime
   that enables `Snodo.Protocol.V2025_11_25`. A mixed-version runtime can use
@@ -12,6 +12,10 @@ defmodule Snodo.Extensions.Tasks.Legacy do
   `params.task` object can include a positive `ttl` in milliseconds, bounded
   by the adapter's `:ttl_ms` (default 3,600,000 ms). Invalid hints return
   -32602. Use tools that can finish without requesting input during the task.
+
+  Set `cancel: true` (default `false`) with a compatible `:runner` to advertise
+  `tasks.cancel` and allow callers authorized by the store to cancel active
+  tasks. Attempts to cancel a terminal task return -32602.
 
   Result requests wait for pending work at 100 ms store polling intervals
   within the transport's existing request timeout, which defaults to 30
@@ -26,6 +30,7 @@ defmodule Snodo.Extensions.Tasks.Legacy do
   alias Snodo.Extension.Method
   alias Snodo.Extensions.Tasks
   alias Snodo.Extensions.Tasks.Task, as: ProtocolTask
+  alias Snodo.Extensions.Tasks.Transition
   alias Snodo.Protocol.ToolResult
   alias Snodo.Result
   alias Snodo.Session
@@ -46,10 +51,11 @@ defmodule Snodo.Extensions.Tasks.Legacy do
   @impl true
   def server_settings(options) do
     options = Map.new(options)
+    capabilities = if cancellation_enabled?(options), do: %{"cancel" => %{}}, else: %{}
 
     case task_tools!(options) do
       [] ->
-        %{}
+        capabilities
 
       _tools ->
         if is_nil(options[:runner]) do
@@ -62,7 +68,16 @@ defmodule Snodo.Extensions.Tasks.Legacy do
           raise ArgumentError, "legacy Tasks :ttl_ms must be a positive integer or nil"
         end
 
-        %{"requests" => %{"tools" => %{"call" => %{}}}}
+        Map.put(capabilities, "requests", %{"tools" => %{"call" => %{}}})
+    end
+  end
+
+  defp cancellation_enabled?(options) do
+    case {Map.get(options, :cancel, false), Map.get(options, :runner)} do
+      {true, nil} -> raise ArgumentError, "legacy Tasks :cancel requires a :runner"
+      {true, _runner} -> true
+      {false, _runner} -> false
+      _invalid -> raise ArgumentError, "legacy Tasks :cancel must be a boolean"
     end
   end
 
@@ -150,6 +165,12 @@ defmodule Snodo.Extensions.Tasks.Legacy do
         name: "tasks/result",
         operation: :result,
         client_capability: :optional
+      ),
+      Method.new!(
+        protocol_version: @version,
+        name: "tasks/cancel",
+        operation: :cancel,
+        client_capability: :optional
       )
     ]
   end
@@ -158,6 +179,14 @@ defmodule Snodo.Extensions.Tasks.Legacy do
   def negotiate(_client_settings, _server_settings), do: {:ok, %{}}
 
   @impl true
+  def validate_operation(:cancel, params, %Context{extension_options: extensions}) do
+    options = extensions |> Map.get(@id, []) |> Map.new()
+
+    if cancellation_enabled?(options),
+      do: Tasks.validate_task_id(params),
+      else: {:error, Error.method_not_found("tasks/cancel")}
+  end
+
   def validate_operation(_operation, params, _context), do: Tasks.validate_task_id(params)
 
   @impl true
@@ -169,9 +198,23 @@ defmodule Snodo.Extensions.Tasks.Legacy do
     with {:ok, task} <- Tasks.read_task(context, id, @id), do: read_result(task, context)
   end
 
+  def dispatch(:cancel, %{"taskId" => id}, %Context{} = context) do
+    case Tasks.cancel_task(context, id, @id) do
+      {:ok, %Transition{outcome: :unchanged}} ->
+        {:error, Error.invalid_params("Cannot cancel a terminal task")}
+
+      {:ok, %Transition{snapshot: %{task: task}}} ->
+        {:ok, Result.raw(task)}
+
+      {:error, %Error{}} = error ->
+        error
+    end
+  end
+
   @impl true
-  def shape_result(:get, %Result{value: %ProtocolTask{} = task}, _context),
-    do: task_status(task)
+  def shape_result(operation, %Result{value: %ProtocolTask{} = task}, _context)
+      when operation in [:get, :cancel],
+      do: task_status(task)
 
   def shape_result(:result, %Result{value: value}, _context), do: value
 
