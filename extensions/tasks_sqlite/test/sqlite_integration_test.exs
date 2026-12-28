@@ -269,6 +269,7 @@ defmodule Snodo.Extensions.Tasks.SQLite.IntegrationTest do
 
       assert :ok = migrate_down!(MigrationRepo, @migration_v3_version, MigrationV3)
       assert :ok = SQLite.check_schema(config)
+      assert {:error, :invalid_cursor} = Store.list_page(store, cursor, 1, listing)
       assert {:error, {:unsupported_schema_version, 2}} = Store.list_page(store, nil, 1, listing)
       assert {:ok, ^terminal} = Store.get(store, task_id, access)
       assert {:ok, ^history_before} = SQLite.history(config, task_id, access)

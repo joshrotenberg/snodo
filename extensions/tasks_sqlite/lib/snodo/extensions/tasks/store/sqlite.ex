@@ -481,9 +481,18 @@ defmodule Snodo.Extensions.Tasks.Store.SQLite do
   end
 
   defp list_consistently(config, anchor, scope, size) do
-    with :ok <- check_schema_version(config, V3.current_version()),
+    listing_version = V3.current_version()
+
+    with :ok <- check_schema_version(config, listing_version),
          {:ok, now_us} <- database_now_us(config) do
       Listing.page(config, anchor, scope, size, now_us)
+    else
+      {:error, {:unsupported_schema_version, version}}
+      when not is_nil(anchor) and version < listing_version ->
+        {:error, :invalid_cursor}
+
+      {:error, _reason} = error ->
+        error
     end
   end
 
