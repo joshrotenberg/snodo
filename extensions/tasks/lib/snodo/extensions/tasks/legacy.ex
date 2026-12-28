@@ -22,6 +22,12 @@ defmodule Snodo.Extensions.Tasks.Legacy do
   which defaults to 100 and accepts 1 through 100. A cursor can be at most
   2,048 bytes. Invalid or expired cursors return -32602.
 
+  Set `status_notifications: true` (default `false`) to receive application
+  events from the runtime's `:subscription_source` on the originating
+  session. Build each event with `status_event/2`. It verifies task access
+  using the caller's request context. With explicit runtime capabilities,
+  include this adapter's ID in the `"extensions"` map.
+
   Result requests wait for pending work at 100 ms store polling intervals
   within the transport's existing request timeout, which defaults to 30
   seconds and returns -32603 on expiry. Cancelling the request ends the wait.
@@ -40,6 +46,7 @@ defmodule Snodo.Extensions.Tasks.Legacy do
   alias Snodo.Protocol.ToolResult
   alias Snodo.Result
   alias Snodo.Session
+  alias Snodo.Subscription.Event, as: SubscriptionEvent
 
   @id "io.modelcontextprotocol/tasks-2025-11-25"
   @version "2025-11-25"
@@ -49,6 +56,8 @@ defmodule Snodo.Extensions.Tasks.Legacy do
   @default_ttl_ms 3_600_000
   @max_list_page_size 100
   @max_list_cursor_bytes 2_048
+  @status_filter "taskStatusSessions"
+  @status_method "notifications/tasks/status"
 
   @impl true
   def id, do: @id
@@ -59,6 +68,7 @@ defmodule Snodo.Extensions.Tasks.Legacy do
   @impl true
   def server_settings(options) do
     options = Map.new(options)
+    _enabled = status_notifications_enabled?(options)
 
     capabilities =
       %{}
@@ -81,6 +91,13 @@ defmodule Snodo.Extensions.Tasks.Legacy do
         end
 
         Map.put(capabilities, "requests", %{"tools" => %{"call" => %{}}})
+    end
+  end
+
+  defp status_notifications_enabled?(options) do
+    case Map.get(options, :status_notifications, false) do
+      enabled when is_boolean(enabled) -> enabled
+      _invalid -> raise ArgumentError, "legacy Tasks :status_notifications must be a boolean"
     end
   end
 
@@ -246,6 +263,70 @@ defmodule Snodo.Extensions.Tasks.Legacy do
 
   defp validate_list_cursor(_cursor),
     do: {:error, Error.invalid_params("Invalid task list cursor")}
+
+  @doc """
+  Builds a status event for an authorized task on a live MCP 2025-11-25 session.
+
+  Use the request context from that session and publish the event through the
+  application's subscription source. Capture it at the request boundary
+  before deferring work. The event carries the task's current status and is
+  addressed to that session only.
+  """
+  @spec status_event(Context.t(), String.t()) ::
+          {:ok, SubscriptionEvent.t()} | {:error, Error.t()}
+  def status_event(%Context{} = context, task_id) when is_binary(task_id) do
+    with {:ok, filter} when map_size(filter) > 0 <- session_subscription_filter(context),
+         {:ok, task} <- Tasks.read_task(context, task_id, @id) do
+      {:ok, SubscriptionEvent.extension(@id, filter, task)}
+    else
+      {:ok, %{}} -> {:error, Error.method_not_found(@status_method)}
+      {:error, %Error{}} = error -> error
+    end
+  end
+
+  @doc false
+  @impl true
+  def session_subscription_filter(%Context{
+        protocol_version: @version,
+        session: %Session{ready?: true, pid: pid, notification_scope: scope},
+        server_capabilities: %{"extensions" => %{@id => _advertised}},
+        extension_options: extensions
+      })
+      when is_pid(pid) and is_binary(scope) do
+    options = extensions |> Map.get(@id, []) |> Map.new()
+
+    filter =
+      if status_notifications_enabled?(options), do: %{@status_filter => [scope]}, else: %{}
+
+    {:ok, filter}
+  end
+
+  def session_subscription_filter(%Context{}), do: {:ok, %{}}
+
+  @doc false
+  @impl true
+  def subscription_filter(requested, %Context{} = context) do
+    {:ok, filter} = session_subscription_filter(context)
+    {:ok, if(Map.take(requested, [@status_filter]) == filter, do: filter, else: %{})}
+  end
+
+  @doc false
+  @impl true
+  def shape_subscription_event(
+        %SubscriptionEvent{selector: selector, payload: %ProtocolTask{} = task},
+        _subscription_id,
+        %Context{} = context
+      ) do
+    case session_subscription_filter(context) do
+      {:ok, ^selector} when map_size(selector) > 0 ->
+        %{"jsonrpc" => "2.0", "method" => @status_method, "params" => task_status(task)}
+
+      _unaddressed ->
+        :drop
+    end
+  end
+
+  def shape_subscription_event(%SubscriptionEvent{}, _subscription_id, %Context{}), do: :drop
 
   @impl true
   def dispatch(:get, %{"taskId" => id}, %Context{} = context) do

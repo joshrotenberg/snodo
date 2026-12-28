@@ -68,6 +68,12 @@ scoped, paginated `tasks/list`. Apply the separate
 or [PostgreSQL V3 migration](https://github.com/joshrotenberg/snodo/blob/main/extensions/tasks_postgres/README.md#migration)
 before enabling listing on that store.
 
+To deliver optional `notifications/tasks/status` on the session stream, set
+`status_notifications: true` on the legacy Tasks adapter and configure a
+runtime subscription source. Applications publish events using
+`Snodo.Extensions.Tasks.Legacy.status_event/2` with an authorized request
+context from the receiving session.
+
 Configured capabilities must be implemented by at least one enabled profile.
 `listChanged` and `subscribe` (with a configured `subscription_source`) are
 advertised by `server/discover` for 2026-07-28, and in the `initialize` result
