@@ -202,6 +202,25 @@ listed `counter.changed` and `health.changed` on both transports. Polling
 advanced the cursor from `before` to `after`.
 [Events fixture][inspector-events-fixture]
 
+### Visual Studio Code
+
+On 2026-12-28, VS Code 1.151.1 on Debian 13 arm64 used the editor-managed
+MCP client over stdio and loopback Streamable HTTP. The extension test
+started two workspace MCP servers and invoked an echo tool through the
+VS Code tool API outside a chat session. The tool returned the protocol
+version selected by Snodo. [VS Code tool API][vscode-tool-api]
+
+Both transports produced the same results against Snodo revision
+`9f1ce60`. The HTTP fixtures enabled sessions for the initialize-era dialects.
+
+| Snodo fixture configuration | Negotiation | Methods verified |
+| --- | --- | --- |
+| All three dialects | `initialize` selected 2025-11-25 | `tools/list`, `tools/call` |
+| 2025-06-18 only | `initialize` selected 2025-06-18 | `tools/list`, `tools/call` |
+| 2026-07-28 only | `initialize` requested 2025-11-25 and received `-32600` | Initialization rejected |
+
 [inspector-cli]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/clients/cli/README.md
 [inspector-era]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/docs/mcp-server-configuration.md#inspector-specific-per-server-fields
 [inspector-events-fixture]: https://github.com/joshrotenberg/snodo/blob/main/interop/official_client/events_fixture.exs
+
+[vscode-tool-api]: https://code.visualstudio.com/api/references/vscode-api#lm.invokeTool
