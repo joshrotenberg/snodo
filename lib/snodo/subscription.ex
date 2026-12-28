@@ -296,6 +296,20 @@ defmodule Snodo.Subscription do
   end
 
   @doc false
+  @spec start_notification_worker(t(), pid(), (map() -> term())) :: {pid(), reference()}
+  def start_notification_worker(%__MODULE__{} = subscription, owner, map_notification)
+      when is_pid(owner) and is_function(map_notification, 1) do
+    transfer_guard(subscription.guard, owner)
+
+    next = fn subscription ->
+      with {:ok, notification} <- next_notification(subscription),
+           do: {:ok, map_notification.(notification)}
+    end
+
+    spawn_monitor(fn -> run_worker(subscription, owner, next, true) end)
+  end
+
+  @doc false
   @spec continue(pid()) :: :ok
   def continue(worker) when is_pid(worker) do
     send(worker, :mcp_subscription_continue)
@@ -335,23 +349,41 @@ defmodule Snodo.Subscription do
   # calls it while the worker watches the owner. The guard alone closes the
   # source, so an owner exit between close/2 and stop_worker/2 cannot close it
   # a second time.
-  defp run_worker(subscription, owner, next) do
+  defp run_worker(subscription, owner, next, stop_unconditionally \\ false) do
+    _previous = if stop_unconditionally, do: Process.flag(:trap_exit, true)
     owner_monitor = Process.monitor(owner)
     worker = self()
     puller = spawn_link(fn -> pull_loop(subscription, owner, worker, next) end)
-    watch_owner(owner_monitor, puller)
+    watch_owner(owner_monitor, puller, stop_unconditionally)
   end
 
-  defp watch_owner(owner_monitor, puller) do
+  defp watch_owner(owner_monitor, puller, stop_unconditionally) do
     receive do
       :mcp_subscription_continue ->
         send(puller, :mcp_subscription_continue)
-        watch_owner(owner_monitor, puller)
+        watch_owner(owner_monitor, puller, stop_unconditionally)
 
       {:DOWN, ^owner_monitor, :process, _owner, _reason} ->
+        :ok = stop_puller(puller, stop_unconditionally)
+        exit(:shutdown)
+
+      {:EXIT, ^puller, reason} ->
+        exit(reason)
+
+      {:EXIT, _caller, :shutdown} ->
+        :ok = stop_puller(puller, stop_unconditionally)
         exit(:shutdown)
     end
   end
+
+  # A caller-supplied notification decoder can trap exits in the puller.
+  defp stop_puller(puller, true) do
+    Process.unlink(puller)
+    Process.exit(puller, :kill)
+    :ok
+  end
+
+  defp stop_puller(_puller, false), do: :ok
 
   defp start_guard(source, handle, owner) do
     opener = self()

@@ -91,6 +91,8 @@ defmodule Snodo.Client.Transport do
   classifies the supplied frame. The stdio connection calls it directly,
   so it returns without waiting for messages or calling the client.
   The transport handles JSON-RPC responses that match the request ID.
+  An extension that cleans up late source opens can set `:abortable_open`
+  to let the direct transport stop a pending dispatch after owner exit.
   On stdio, the connection routes notifications by the subscription ID
   in `params._meta["io.modelcontextprotocol/subscriptionId"]`.
 

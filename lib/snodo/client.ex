@@ -739,7 +739,9 @@ defmodule Snodo.Client do
          )}
 
       true ->
-        transport_opts = Keyword.take(opts, [:extension, :decode, :argument_schema])
+        transport_opts =
+          Keyword.take(opts, [:extension, :decode, :argument_schema, :abortable_open])
+
         open_subscription(client, :open_stream, method, params, opts, transport_opts)
     end
   end

@@ -1,6 +1,6 @@
 defmodule Snodo.Extensions.Events.Client do
   @moduledoc """
-  Opens MCP Events push subscriptions over stdio or Streamable HTTP.
+  Opens MCP Events push subscriptions over stdio, Streamable HTTP, or a direct client.
   """
 
   alias Snodo.Client
@@ -41,7 +41,10 @@ defmodule Snodo.Extensions.Events.Client do
     * `:heartbeat_ms` - optional requested heartbeat interval in
       milliseconds. The server's granted `"heartbeatMs"` is authoritative.
     * `:timeout` - limits discovery and the wait for the initial grant,
-      separately. Defaults to the client's request timeout.
+      separately. Defaults to the client's request timeout. A direct client
+      dispatches in-process and does not apply a request timeout. On owner
+      exit, a blocked direct dispatch stops after one second. The Events
+      relay can wait up to 30 seconds to clean up a late source handle.
     * `:max_buffer`, `:overflow`, `:meta`, `:trace_context` - as in
       `Snodo.Client.listen/3`.
 
@@ -56,7 +59,12 @@ defmodule Snodo.Extensions.Events.Client do
       stream_opts =
         opts
         |> Keyword.take([:timeout, :max_buffer, :overflow, :meta, :trace_context])
-        |> Keyword.merge(extension: Events, argument_schema: schema, decode: &decode/3)
+        |> Keyword.merge(
+          extension: Events,
+          argument_schema: schema,
+          decode: &decode/3,
+          abortable_open: true
+        )
 
       Client.open_stream(client, @stream, params, stream_opts)
     end

@@ -81,6 +81,20 @@ defmodule Snodo.ClientHTTPTest do
     end
   end
 
+  defmodule RequestOnlyTransport do
+    @moduledoc false
+    @behaviour Snodo.Client.Transport
+
+    @impl true
+    defdelegate connect(runtime, opts), to: Client.Direct
+
+    @impl true
+    defdelegate request(state, message, opts), to: Client.Direct
+
+    @impl true
+    defdelegate close(state), to: Client.Direct
+  end
+
   defmodule FakeHTTP do
     @moduledoc false
     # Answers each request with `respond.(headers, message)` and forwards what
@@ -2123,9 +2137,9 @@ defmodule Snodo.ClientHTTPTest do
     end
 
     test "reports an unsupported transport locally" do
-      assert {:ok, client} = Client.direct(TestFixtures.runtime())
+      assert {:ok, client} = Client.connect({RequestOnlyTransport, TestFixtures.runtime()})
 
-      assert {:error, %Error{kind: :transport, cause: Client.Direct}} =
+      assert {:error, %Error{kind: :transport, cause: RequestOnlyTransport}} =
                open_extension_stream(client)
     end
 

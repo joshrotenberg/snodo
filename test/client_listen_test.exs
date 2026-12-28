@@ -30,6 +30,33 @@ defmodule Snodo.ClientListenTest do
     def close(_state), do: :ok
   end
 
+  defmodule DroppingStream do
+    use SnodoTest.TestExtensions.Definition,
+      id: "com.example/dropping-stream",
+      name: "com.example/stream"
+
+    @behaviour Snodo.Subscription.Framing
+
+    @impl Snodo.Extension
+    def dispatch(_operation, _params, context) do
+      hub = Keyword.fetch!(Map.fetch!(context.extension_options, @extension_id), :hub)
+
+      with {:ok, stream} <-
+             Snodo.Subscription.open_request({TestSubscriptionSource, hub}, __MODULE__, context) do
+        {:ok, Snodo.Result.subscription(stream)}
+      end
+    end
+
+    @impl Snodo.Subscription.Framing
+    def acknowledgement(_handle, _context), do: {"com.example/active", %{}}
+
+    @impl Snodo.Subscription.Framing
+    def notification(%Event{kind: :tools_list_changed}, _handle, _context), do: :drop
+
+    def notification(%Event{uri: uri}, _handle, _context),
+      do: {"com.example/update", %{"uri" => uri}}
+  end
+
   defp start_hub(context) do
     {:ok, hub} = start_supervised({TestSubscriptionHub, owner: self()})
     Map.put(context, :hub, hub)
@@ -74,6 +101,34 @@ defmodule Snodo.ClientListenTest do
   end
 
   setup :start_hub
+
+  test "a direct extension stream continues after its formatter drops an event", %{hub: hub} do
+    capabilities = %{"extensions" => %{DroppingStream.id() => %{}}}
+
+    client =
+      client(hub, [capabilities: capabilities, extensions: [{DroppingStream, hub: hub}]],
+        client_capabilities: capabilities
+      )
+
+    decode = fn
+      :opening, _id, %{"params" => params} -> {:acknowledge, params}
+      :open, _id, %{"method" => method, "params" => params} -> {:notification, method, params}
+    end
+
+    assert {:ok, %Subscription{id: id} = stream} =
+             Client.open_stream(client, "com.example/stream", %{},
+               extension: DroppingStream,
+               decode: decode
+             )
+
+    assert :ok = TestSubscriptionHub.emit(hub, id, Event.tools_list_changed())
+    assert :ok = TestSubscriptionHub.emit(hub, id, Event.resource_updated("test://resource/one"))
+
+    assert {:notification, "com.example/update", %{"uri" => "test://resource/one"}} =
+             Subscription.next(stream, 1_000)
+
+    assert :ok = Subscription.close(stream)
+  end
 
   describe "listen/3 over the direct client" do
     test "returns the handle with the filter the server accepted", %{hub: hub} do
@@ -188,6 +243,12 @@ defmodule Snodo.ClientListenTest do
       assert params["watch"] == %{"state" => "done"}
       assert params["_meta"][@subscription_id_key] == id
       refute_received {:snodo_subscription, ^ref, _other}
+
+      positional = Event.extension("com.example/watch", %{"watchIds" => ["w1"]}, ["w1", "done"])
+      :ok = TestSubscriptionHub.emit(hub, id, positional)
+
+      assert_receive {:snodo_subscription, ^ref,
+                      {:notification, "notifications/com.example/watch", ["w1", "done"]}}
     end
 
     test "a full buffer drops the oldest event by default and reports the count", %{hub: hub} do

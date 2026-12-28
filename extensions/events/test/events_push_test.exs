@@ -1,8 +1,11 @@
 defmodule Snodo.Extensions.EventsPushTest do
   use ExUnit.Case, async: true
 
+  alias Snodo.Client
+  alias Snodo.Client.Subscription, as: ClientSubscription
   alias Snodo.Error
   alias Snodo.Extensions.Events
+  alias Snodo.Extensions.Events.Client, as: EventsClient
   alias Snodo.Protocol.V2026_07_28
   alias Snodo.Server.Executor
   alias Snodo.Subscription
@@ -397,6 +400,162 @@ defmodule Snodo.Extensions.EventsPushTest do
 
     assert_receive {:opened, %{"arguments" => %{"region" => "west"}}, "events/stream"}
     :ok = Subscription.close(stream, :complete)
+  end
+
+  test "a direct push client receives the replay grant and can close the source" do
+    runtime = runtime(position: %{"cursor" => "replayed"})
+    assert {:ok, client} = Client.direct(runtime, protocol: "2026-07-28")
+    assert {:ok, %{"events" => [descriptor]}} = Client.request(client, "events/list")
+    arguments = %{"region" => "Région 1"}
+
+    assert {:ok, %ClientSubscription{id: id, accepted: accepted} = stream} =
+             EventsClient.open_push(client, descriptor, arguments, cursor: "saved")
+
+    assert %{
+             "cursor" => "replayed",
+             "heartbeatMs" => 30_000,
+             "_meta" => %{@subscription_id => ^id}
+           } =
+             accepted
+
+    assert_receive {:opened, %{"cursor" => "saved", "arguments" => ^arguments}, "events/stream"}
+    assert_receive {:pull, ^id, source}
+    send(source, {:deliver, {:event, occurrence("after")}})
+
+    assert {:notification, "notifications/events/event",
+            %{"eventId" => "event-1", "cursor" => "after", "_meta" => %{@subscription_id => ^id}}} =
+             ClientSubscription.next(stream, 1_000)
+
+    assert :ok = ClientSubscription.close(stream)
+    assert_receive {:closed, ^id, {:cancelled, "Closed by the client"}}
+    refute_received {:closed, ^id, _reason}
+    assert {:ok, %{"events" => [^descriptor]}} = Client.request(client, "events/list")
+  end
+
+  test "a direct push client drains buffered events before the source's terminal notification" do
+    runtime = runtime(position: %{"cursor" => "before"})
+    assert {:ok, client} = Client.direct(runtime, protocol: "2026-07-28")
+    assert {:ok, %{"events" => [descriptor]}} = Client.request(client, "events/list")
+
+    assert {:ok, %ClientSubscription{id: id} = stream} =
+             EventsClient.open_push(client, descriptor, %{},
+               max_buffer: 1,
+               overflow: :drop_newest
+             )
+
+    assert_receive {:pull, ^id, source}
+    send(source, {:deliver, {:event, occurrence("after")}})
+    assert_receive {:pull, ^id, source}
+    termination = %Error{code: -32_024, message: "Access revoked", kind: :authorization}
+    send(source, {:deliver, {:terminated, termination}})
+    assert_receive {:closed, ^id, :complete}
+
+    assert {:notification, "notifications/events/event", %{"cursor" => "after"}} =
+             ClientSubscription.next(stream, 1_000)
+
+    assert {:notification, "notifications/events/terminated",
+            %{"error" => %{"code" => -32_024, "message" => "Access revoked"}}} =
+             ClientSubscription.next(stream, 1_000)
+
+    assert {:closed, {:error, %Error{code: -32_024, message: "Access revoked"}}} =
+             ClientSubscription.next(stream, 1_000)
+  end
+
+  test "a direct push owner exit abandons a pending source open" do
+    runtime = runtime(wait_open?: true)
+
+    owner =
+      spawn(fn ->
+        {:ok, client} = Client.direct(runtime, protocol: "2026-07-28")
+        {:ok, %{"events" => [descriptor]}} = Client.request(client, "events/list")
+        EventsClient.open_push(client, descriptor, %{})
+      end)
+
+    assert_receive {:opening, acquisition}
+    assert {:links, [relay]} = Process.info(acquisition, :links)
+    assert {:monitors, [{:process, stream}]} = Process.info(relay, :monitors)
+    stream_monitor = Process.monitor(stream)
+
+    Process.exit(owner, :kill)
+    assert_receive {:DOWN, ^stream_monitor, :process, ^stream, :killed}, 2_000
+
+    send(acquisition, :return_handle)
+    assert_receive {:closed, _id, {:disconnected, {:opener_down, :killed}}}
+  end
+
+  test "a direct stream decoder failure rejects the grant and releases the source" do
+    assert {:ok, client} = Client.direct(runtime(), protocol: "2026-07-28")
+
+    assert {:error, %Error{kind: :transport, cause: {:throw, :bad_grant}} = error} =
+             Client.open_stream(client, "events/stream", %{"name" => @descriptor["name"]},
+               extension: Events,
+               decode: fn :opening, _id, _grant -> throw(:bad_grant) end
+             )
+
+    assert_receive {:closed, _id, {:error, ^error}}
+  end
+
+  test "a direct push owner exit closes the acquired source while decoding the grant" do
+    test = self()
+    runtime = runtime()
+
+    owner =
+      spawn(fn ->
+        {:ok, client} = Client.direct(runtime, protocol: "2026-07-28")
+
+        Client.open_stream(client, "events/stream", %{"name" => @descriptor["name"]},
+          extension: Events,
+          decode: fn :opening, id, _grant ->
+            send(test, {:decoding, id, self()})
+
+            receive do
+              :finish_decoding -> :ignore
+            end
+          end
+        )
+      end)
+
+    assert_receive {:decoding, id, decoder}
+    decoder_monitor = Process.monitor(decoder)
+
+    Process.exit(owner, :kill)
+    assert_receive {:DOWN, ^decoder_monitor, :process, ^decoder, :killed}
+    assert_receive {:closed, ^id, {:disconnected, {:owner_down, :killed}}}
+  end
+
+  test "closing a direct push cancels a blocked event decoder and releases the source" do
+    test = self()
+
+    assert {:ok, client} =
+             Client.direct(runtime(position: %{"cursor" => "before"}), protocol: "2026-07-28")
+
+    decode = fn
+      :opening, _id, %{"params" => params} ->
+        {:acknowledge, params}
+
+      :open, id, _notification ->
+        Process.flag(:trap_exit, true)
+        send(test, {:decoding, id, self()})
+
+        receive do
+          :finish_decoding -> :ignore
+        end
+    end
+
+    assert {:ok, %ClientSubscription{id: id} = stream} =
+             Client.open_stream(client, "events/stream", %{"name" => @descriptor["name"]},
+               extension: Events,
+               decode: decode
+             )
+
+    assert_receive {:pull, ^id, source}
+    send(source, {:deliver, {:event, occurrence("after")}})
+    assert_receive {:decoding, ^id, decoder}
+    decoder_monitor = Process.monitor(decoder)
+
+    assert :ok = ClientSubscription.close(stream)
+    assert_receive {:closed, ^id, {:cancelled, "Closed by the client"}}
+    assert_receive {:DOWN, ^decoder_monitor, :process, ^decoder, :killed}
   end
 
   defp runtime(opts \\ []) do

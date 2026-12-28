@@ -1,6 +1,6 @@
 defmodule Snodo.Client.Direct.Stream do
   @moduledoc false
-  # One `subscriptions/listen` stream of an in-process client. The process
+  # One subscription stream of an in-process client. The process
   # dispatches the request, then serves the server-side subscription the way
   # a server transport does: it owns the source worker, shapes each event
   # through `Snodo.Subscription`, and closes the source when the stream ends.
@@ -12,10 +12,12 @@ defmodule Snodo.Client.Direct.Stream do
   alias Snodo.Client.Response
   alias Snodo.Client.Subscription.Buffer
   alias Snodo.Client.Transport
+  alias Snodo.Error
   alias Snodo.Server
   alias Snodo.Subscription
 
   @cancelled_by_client {:cancelled, "Closed by the client"}
+  @owner_shutdown_ms 1_000
 
   @doc false
   @spec open(Snodo.Server.Runtime.t(), map(), Snodo.Transport.Context.t(), keyword()) ::
@@ -33,12 +35,22 @@ defmodule Snodo.Client.Direct.Stream do
   def init({runtime, message, transport, opts}) do
     owner = Keyword.fetch!(opts, :owner)
     ref = Keyword.fetch!(opts, :ref)
+    decode = Keyword.get(opts, :decode)
+    _previous = if decode, do: Process.flag(:trap_exit, true)
+
+    _watcher =
+      if Keyword.get(opts, :abortable_open, false) do
+        stream = self()
+        spawn(fn -> watch_owner(owner, stream) end)
+      end
 
     {:ok,
      %{
        runtime: runtime,
        message: message,
        transport: transport,
+       decode: decode,
+       opening: nil,
        ref: ref,
        owner_monitor: Process.monitor(owner),
        buffer: Buffer.new(owner, ref, opts),
@@ -49,7 +61,7 @@ defmodule Snodo.Client.Direct.Stream do
   end
 
   @impl GenServer
-  def handle_call(:open, _from, %{subscription: nil} = state) do
+  def handle_call(:open, from, %{subscription: nil} = state) do
     transport = %{
       state.transport
       | metadata: Map.put(state.transport.metadata, :subscription_owner, self())
@@ -57,7 +69,7 @@ defmodule Snodo.Client.Direct.Stream do
 
     case Server.dispatch(state.runtime, state.message, transport) do
       {:stream, %Subscription{} = subscription} ->
-        start_stream(state, subscription)
+        start_stream(%{state | subscription: subscription}, from)
 
       {:ok, response} when is_map(response) ->
         {:stop, :normal, {:error, before_acknowledgement(response)}, state}
@@ -80,14 +92,37 @@ defmodule Snodo.Client.Direct.Stream do
     if Buffer.done?(state.buffer), do: {:stop, :normal, state}, else: {:noreply, state}
   end
 
+  def handle_info(
+        {ref, frame},
+        %{opening: %{task: %Task{ref: ref}, from: from, raw: raw}} = state
+      ) do
+    Process.demonitor(ref, [:flush])
+    reply_open(grant_stream(%{state | opening: nil}, frame, raw), from)
+  end
+
+  def handle_info(
+        {:DOWN, ref, :process, _pid, reason},
+        %{opening: %{task: %Task{ref: ref}, from: from}} = state
+      ) do
+    error = Transport.connection_error("The direct stream decoder exited", reason)
+    state = %{state | opening: nil}
+    reply_open(refuse_stream(state, error, {:error, error}), from)
+  end
+
+  def handle_info(
+        {:mcp_subscription, worker, {:ok, frame}},
+        %{worker: worker, decode: decode} = state
+      )
+      when is_function(decode, 3),
+      do: handle_frame(state, frame)
+
   def handle_info({:mcp_subscription, worker, outcome}, %{worker: worker} = state) do
     handle_outcome(state, outcome)
   end
 
   def handle_info({:DOWN, monitor, :process, _worker, reason}, %{monitor: monitor} = state) do
     close_reason = Response.terminal(Subscription.failure(state.subscription, reason))
-    :ok = Subscription.close(state.subscription, {:error, reason})
-    finish(%{state | worker: nil, monitor: nil}, close_reason)
+    finish(stop_stream(%{state | worker: nil, monitor: nil}, {:error, reason}), close_reason)
   end
 
   def handle_info({:DOWN, monitor, :process, _owner, reason}, %{owner_monitor: monitor} = state) do
@@ -96,49 +131,105 @@ defmodule Snodo.Client.Direct.Stream do
 
   def handle_info(_message, state), do: {:noreply, state}
 
-  defp start_stream(state, subscription) do
-    case Subscription.acknowledgement(subscription) do
-      {:ok, %{"params" => %{"notifications" => accepted}}} when is_map(accepted) ->
-        {worker, monitor} = Subscription.start_worker(subscription, self())
-        :ok = Subscription.continue(worker)
-        state = %{state | subscription: subscription, worker: worker, monitor: monitor}
-        {:reply, {:ok, accepted}, state}
+  # Give the stream's owner monitor time to close the source normally.
+  # A blocked dispatch cannot handle that monitor, so stop the
+  # process and let the subscription guard release any acquired source.
+  defp watch_owner(owner, stream) do
+    owner_monitor = Process.monitor(owner)
+    stream_monitor = Process.monitor(stream)
 
-      {:ok, acknowledgement} ->
-        :ok = Subscription.close(subscription, {:error, :invalid_acknowledgement})
+    receive do
+      {:DOWN, ^owner_monitor, :process, ^owner, _reason} ->
+        receive do
+          {:DOWN, ^stream_monitor, :process, ^stream, _reason} -> :ok
+        after
+          @owner_shutdown_ms -> Process.exit(stream, :kill)
+        end
 
-        {:stop, :normal,
-         {:error,
-          Transport.connection_error(
-            "The server sent an invalid subscription acknowledgement",
-            acknowledgement
-          )}, state}
-
-      {:error, error} ->
-        :ok = Subscription.close(subscription, {:error, error})
-        {:stop, :normal, {:error, error}, state}
+      {:DOWN, ^stream_monitor, :process, ^stream, _reason} ->
+        :ok
     end
+  end
+
+  defp start_stream(state, from) do
+    case Subscription.acknowledgement(state.subscription) do
+      {:ok, frame} -> open_frame(state, from, frame)
+      {:error, error} -> refuse_stream(state, error, {:error, error})
+    end
+  end
+
+  defp open_frame(%{decode: nil} = state, _from, raw),
+    do: grant_stream(state, decode_listen_frame(:opening, raw), raw)
+
+  defp open_frame(state, from, raw) do
+    decode = state.decode
+    id = state.message["id"]
+    task = Task.async(fn -> decode_frame(decode, :opening, id, raw) end)
+    {:noreply, %{state | opening: %{task: task, from: from, raw: raw}}}
+  end
+
+  defp grant_stream(state, {:acknowledge, accepted}, _raw) when is_map(accepted) do
+    {worker, monitor} = start_worker(state)
+    :ok = Subscription.continue(worker)
+
+    next =
+      %{state | worker: worker, monitor: monitor}
+      |> Map.drop([:runtime, :message, :transport])
+
+    {:reply, {:ok, accepted}, next}
+  end
+
+  defp grant_stream(state, {:error, %Error{} = error}, _raw),
+    do: refuse_stream(state, error, {:error, error})
+
+  defp grant_stream(state, {:terminate, _method, _params, %Error{} = error}, _raw),
+    do: refuse_stream(state, error, {:error, error})
+
+  defp grant_stream(state, _invalid, raw) do
+    error =
+      Transport.connection_error("The server sent an invalid subscription acknowledgement", raw)
+
+    refuse_stream(state, error, {:error, :invalid_acknowledgement})
+  end
+
+  defp start_worker(%{decode: nil, subscription: subscription}),
+    do: Subscription.start_worker(subscription, self())
+
+  defp start_worker(%{decode: decode, message: %{"id" => id}, subscription: subscription}) do
+    Subscription.start_notification_worker(subscription, self(), fn frame ->
+      decode_frame(decode, :open, id, frame)
+    end)
+  end
+
+  defp refuse_stream(state, error, reason) do
+    :ok = Subscription.close(state.subscription, reason)
+    {:stop, :normal, {:error, error}, state}
+  end
+
+  defp reply_open({:reply, reply, state}, from) do
+    GenServer.reply(from, reply)
+    {:noreply, state}
+  end
+
+  defp reply_open({:stop, reason, reply, state}, from) do
+    GenServer.reply(from, reply)
+    {:stop, reason, state}
   end
 
   defp handle_outcome(state, {:ok, event}) do
     case Subscription.notification(state.subscription, event) do
-      {:ok, %{"method" => method, "params" => params}} ->
-        :ok = Subscription.continue(state.worker)
-        {:noreply, %{state | buffer: Buffer.push(state.buffer, {:notification, method, params})}}
-
-      {:ok, _notification_without_params} ->
-        :ok = Subscription.continue(state.worker)
-        {:noreply, state}
+      {:ok, notification} ->
+        handle_frame(state, decode_listen_frame(:open, notification))
 
       :drop ->
-        :ok = Subscription.continue(state.worker)
-        {:noreply, state}
+        continue_stream(state)
 
       {:error, error} ->
-        close_reason = Response.terminal(Subscription.failure(state.subscription, error))
-        finish(stop_stream(state, {:error, error}), close_reason)
+        handle_outcome(state, {:error, error})
     end
   end
+
+  defp handle_outcome(state, :drop), do: continue_stream(state)
 
   defp handle_outcome(state, :closed) do
     close_reason =
@@ -155,10 +246,55 @@ defmodule Snodo.Client.Direct.Stream do
     finish(stop_stream(state, {:error, reason}), close_reason)
   end
 
+  defp decode_frame(decode, phase, id, notification) do
+    decode.(phase, id, notification)
+  catch
+    kind, reason ->
+      {:error, Transport.connection_error("The direct stream decoder failed", {kind, reason})}
+  end
+
+  defp decode_listen_frame(:opening, %{"params" => %{"notifications" => accepted}})
+       when is_map(accepted),
+       do: {:acknowledge, accepted}
+
+  defp decode_listen_frame(:open, %{"method" => method, "params" => params}),
+    do: {:notification, method, params}
+
+  defp decode_listen_frame(_phase, _message), do: :ignore
+
+  defp handle_frame(state, {:notification, method, params} = frame)
+       when is_nil(state.decode) or (is_binary(method) and is_map(params)),
+       do: continue_stream(%{state | buffer: Buffer.push(state.buffer, frame)})
+
+  defp handle_frame(state, :ignore), do: continue_stream(state)
+
+  defp handle_frame(state, {:terminate, method, params, %Error{} = error})
+       when is_binary(method) and is_map(params) do
+    finish(stop_stream(state, :complete), {:error, error}, {:notification, method, params})
+  end
+
+  defp handle_frame(state, {:error, %Error{} = error}),
+    do: finish(stop_stream(state, {:error, error}), {:error, error})
+
+  defp handle_frame(state, invalid) do
+    error =
+      Transport.connection_error(
+        "The extension decoder returned an invalid stream frame",
+        invalid
+      )
+
+    handle_frame(state, {:error, error})
+  end
+
+  defp continue_stream(state) do
+    :ok = Subscription.continue(state.worker)
+    {:noreply, state}
+  end
+
   # The source is closed and the worker stopped; the process stays until the
   # owner has taken the queued events and the terminal message.
-  defp finish(state, close_reason) do
-    state = %{state | buffer: Buffer.close(state.buffer, close_reason)}
+  defp finish(state, close_reason, notification \\ nil) do
+    state = %{state | buffer: Buffer.close(state.buffer, close_reason, notification)}
     if Buffer.done?(state.buffer), do: {:stop, :normal, state}, else: {:noreply, state}
   end
 
@@ -168,9 +304,10 @@ defmodule Snodo.Client.Direct.Stream do
     if Buffer.terminal?(state.buffer) do
       state
     else
+      _decoder = if state.opening, do: Task.shutdown(state.opening.task, :brutal_kill)
       :ok = Subscription.close(state.subscription, reason)
       if state.worker, do: :ok = Subscription.stop_worker(state.worker, state.monitor)
-      %{state | worker: nil, monitor: nil}
+      %{state | opening: nil, worker: nil, monitor: nil, subscription: nil, decode: nil}
     end
   end
 

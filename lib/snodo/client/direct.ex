@@ -20,13 +20,13 @@ defmodule Snodo.Client.Direct do
   `logging/setLevel` has no lasting effect and the runtime's `:log_level`
   applies.
 
-  A `subscriptions/listen` request opened with `Snodo.Client.listen/3` is
-  dispatched in a process of its own, which then serves the server-side
-  subscription as a server transport would: it owns the source worker, shapes
-  each event through `Snodo.Subscription`, and closes the source when the
-  stream ends. Closing the subscription closes the source with
+  A core subscription or extension request stream is dispatched in a process
+  of its own. That process owns the source worker, shapes each event through
+  `Snodo.Subscription`, and closes the source when the stream ends. Closing the subscription closes the source with
   `{:cancelled, "Closed by the client"}`; the owner's exit closes it with
-  `{:disconnected, {:owner_down, reason}}`.
+  `{:disconnected, {:owner_down, reason}}`. An extension with late-open
+  cleanup can opt into stopping a blocked dispatch one second after its
+  owner exits.
   """
 
   @behaviour Snodo.Client.Transport
@@ -82,6 +82,9 @@ defmodule Snodo.Client.Direct do
     transport = transport_context(state, opts)
     SubscriptionStream.open(runtime, message, transport, opts)
   end
+
+  @impl true
+  def open_stream(state, message, opts), do: listen(state, message, opts)
 
   @impl true
   def close(_state), do: :ok
