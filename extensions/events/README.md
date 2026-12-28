@@ -86,7 +86,8 @@ Save `batch["cursor"]` and pass it as `"cursor"` on the next poll.
 After discovery advertises `io.modelcontextprotocol/events`, choose a push
 descriptor from `events/list`. `Snodo.Extensions.Events.Client.open_push/4`
 checks the server's advertisement and uses the descriptor's input schema
-to send the HTTP argument mirrors. The same call opens a stream over stdio.
+to send the HTTP argument mirrors. The same call opens a stream over stdio
+or from an in-process direct client.
 
 ```elixir
 alias Snodo.Client
@@ -116,7 +117,8 @@ notification with `"truncated" => true` reports a gap. Recoverable errors
 arrive as `notifications/events/error`. A termination arrives as
 `notifications/events/terminated` followed by a closed handle. On HTTP,
 the caller can use the granted heartbeat to decide when to reopen a quiet
-stream. On stdio, EOF signals loss of the connection.
+stream. On stdio, EOF signals loss of the connection. With a direct client,
+the stream belongs to the calling process and closes when its owner exits.
 
 ## Push sources
 

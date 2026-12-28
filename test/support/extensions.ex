@@ -503,6 +503,11 @@ defmodule SnodoTest.TestExtensions.Watch do
   end
 
   @impl true
+  def shape_subscription_event(%Event{kind: :extension, payload: params}, _id, _context)
+      when is_list(params) do
+    %{"jsonrpc" => "2.0", "method" => "notifications/com.example/watch", "params" => params}
+  end
+
   def shape_subscription_event(%Event{kind: :extension} = event, subscription_id, _context) do
     %{
       "jsonrpc" => "2.0",
