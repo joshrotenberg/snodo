@@ -1807,6 +1807,25 @@ defmodule Snodo.ClientHTTPTest do
       assert {:notification, _method, %{"seq" => 1}} = Subscription.next(subscription, 5_000)
     end
 
+    test "a notification before the acknowledgement leaves the HTTP deadline in place" do
+      url =
+        FakeHTTP.start(self(), fn _headers, _message ->
+          {200, [{"content-type", "text/event-stream"}], {:hold, events([event(1)])}}
+        end)
+
+      client = connect(url)
+
+      task =
+        Task.async(fn ->
+          Client.listen(client, %{"toolsListChanged" => true}, timeout: 200)
+        end)
+
+      assert {:ok, {:error, %Error{code: -32_001, data: %{"timeoutMs" => 200}}}} =
+               Task.yield(task, 2_000) || Task.shutdown(task, :brutal_kill)
+
+      assert_receive :fake_http_closed
+    end
+
     test "a stream that ends before the acknowledgement, and a JSON error body, are errors" do
       empty =
         FakeHTTP.start(self(), fn _headers, _message ->

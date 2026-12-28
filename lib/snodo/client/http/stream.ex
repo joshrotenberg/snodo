@@ -15,6 +15,17 @@ defmodule Snodo.Client.HTTP.Stream do
 
   @acknowledgement "notifications/subscriptions/acknowledged"
 
+  @doc false
+  @spec acknowledged_filter(map()) :: {:ok, map()} | :error
+  def acknowledged_filter(%{
+        "method" => @acknowledgement,
+        "params" => %{"notifications" => accepted}
+      })
+      when is_map(accepted),
+      do: {:ok, accepted}
+
+  def acknowledged_filter(_message), do: :error
+
   # `{:challenge, status, challenge}` is a 401 or 403 for the transport's
   # token provider; the process has stopped and the caller may open again.
   @doc false
@@ -119,13 +130,13 @@ defmodule Snodo.Client.HTTP.Stream do
     :ok
   end
 
-  defp handle_message(state, %{"method" => @acknowledgement, "params" => params} = message)
+  defp handle_message(state, %{"method" => @acknowledgement, "params" => _params} = message)
        when not is_nil(state.caller) do
-    case params do
-      %{"notifications" => accepted} when is_map(accepted) ->
+    case acknowledged_filter(message) do
+      {:ok, accepted} ->
         {:noreply, reply(state, {:ok, accepted})}
 
-      _invalid ->
+      :error ->
         error =
           Transport.connection_error(
             "The server sent an invalid subscription acknowledgement",
