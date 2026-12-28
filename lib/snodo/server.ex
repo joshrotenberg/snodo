@@ -635,10 +635,40 @@ defmodule Snodo.Server do
     end
   end
 
-  defp shape_route_result(_runtime, protocol, {:protocol, operation}, result, context) do
-    with :ok <- validate_protocol_result(protocol, operation, result, context) do
-      shape_protocol_result(protocol, operation, result, context)
+  defp shape_route_result(
+         runtime,
+         protocol,
+         {:protocol, {:tools_call, _name} = operation},
+         %Result{kind: :wire} = result,
+         %Snodo.Context{protocol_version: "2025-11-25", request_params: %{"task" => _hint}} =
+           context
+       ) do
+    case ExtensionRegistry.shape_initialize_tool_result(
+           runtime.extension_registry,
+           result,
+           context,
+           "task"
+         ) do
+      :unhandled -> validate_and_shape(protocol, operation, result, context)
+      response -> response
     end
+  end
+
+  defp shape_route_result(
+         runtime,
+         protocol,
+         {:protocol, :tools_list},
+         result,
+         %Snodo.Context{protocol_version: "2025-11-25"} = context
+       ) do
+    with {:ok, shaped} <- validate_and_shape(protocol, :tools_list, result, context) do
+      {:ok,
+       ExtensionRegistry.project_initialize_tools(runtime.extension_registry, shaped, context)}
+    end
+  end
+
+  defp shape_route_result(_runtime, protocol, {:protocol, operation}, result, context) do
+    validate_and_shape(protocol, operation, result, context)
   end
 
   defp shape_route_result(
@@ -660,6 +690,12 @@ defmodule Snodo.Server do
 
   defp shape_route_result(runtime, _protocol, {:extension, route}, result, context) do
     ExtensionRegistry.shape_result(runtime.extension_registry, route, result, context)
+  end
+
+  defp validate_and_shape(protocol, operation, result, context) do
+    with :ok <- validate_protocol_result(protocol, operation, result, context) do
+      shape_protocol_result(protocol, operation, result, context)
+    end
   end
 
   defp validate_protocol_result(protocol, operation, result, context) do

@@ -57,9 +57,10 @@ dialect is enabled. The 2026-07-28 dialect still lists and calls them.
 Execution errors retain readable content with isError; protocol errors
 remain JSON-RPC errors. Request-bound progress can use SSE; cancellation retains
 the executor's authenticated isolation. The server supplies `inputResponses`
-and `requestState` on a session. For Tasks reads on 2025-11-25, install
+and `requestState` on a session. For Tasks on 2025-11-25, install
 `Snodo.Extensions.Tasks.Legacy` from the Tasks package and enable sessions.
-The adapter reads existing tasks through `tasks/get` and `tasks/result`.
+The adapter serves `tasks/get` and `tasks/result`. Supply its runner and a
+list of `:task_tools` to enable optional task-augmented calls.
 
 Configured capabilities must be implemented by at least one enabled profile.
 `listChanged` and `subscribe` (with a configured `subscription_source`) are

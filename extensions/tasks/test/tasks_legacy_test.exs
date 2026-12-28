@@ -29,6 +29,16 @@ defmodule Snodo.Extensions.TasksLegacyTest do
     def call(_arguments, _context), do: {:ok, Snodo.Result.structured(["kept", 7])}
   end
 
+  defmodule HideArray do
+    @behaviour Snodo.Authorization
+
+    @impl true
+    def authorize(_phase, %{name: "array_job"}, _context, _opts),
+      do: {:error, Snodo.Error.authorization(-32_003, "Not permitted")}
+
+    def authorize(_phase, _component, _context, _opts), do: :ok
+  end
+
   setup do
     owner = self()
 
@@ -127,6 +137,137 @@ defmodule Snodo.Extensions.TasksLegacyTest do
     end
   end
 
+  test "an opted-in legacy tool creates a shared task while ordinary calls remain synchronous",
+       config do
+    url = start_server(config, task_tools: ["slow_compute"])
+    modern = connect(url, @modern, "owner")
+    legacy = connect(url, @legacy, "owner")
+
+    assert %{"tasks" => %{"requests" => %{"tools" => %{"call" => %{}}}}} =
+             legacy.session.server_capabilities
+
+    assert {:ok, tools} = Client.list_tools(legacy)
+
+    assert %{"execution" => %{"taskSupport" => "optional"}} =
+             Enum.find(tools, &(&1["name"] == "slow_compute"))
+
+    refute Map.has_key?(Enum.find(tools, &(&1["name"] == "array_job")), "execution")
+
+    assert {:ok, %{"structuredContent" => %{"label" => "plain"}}} =
+             Client.call_tool(legacy, "slow_compute", %{"label" => "plain"})
+
+    assert {:error, %Error{code: -32_601}} =
+             Client.request(legacy, "tools/call", %{"name" => "array_job", "task" => %{}})
+
+    assert {:error, %Error{code: -32_602}} =
+             Client.request(legacy, "tools/call", %{
+               "name" => "slow_compute",
+               "task" => %{"ttl" => 0}
+             })
+
+    assert {:ok,
+            %{
+              "task" => %{"taskId" => id, "status" => "working", "ttl" => 6_000}
+            } = created} =
+             Client.request(legacy, "tools/call", %{
+               "name" => "slow_compute",
+               "arguments" => %{"label" => "legacy", "block" => true},
+               "task" => %{"ttl" => 6_000}
+             })
+
+    refute Map.has_key?(created, "resultType")
+    assert_receive {:tasks_barrier_entered, "legacy", worker}, 2_000
+
+    assert {:ok, %{"taskId" => ^id, "status" => "working"}} =
+             legacy_request(legacy, "tasks/get", id)
+
+    send(worker, {:tasks_release, "legacy"})
+
+    assert {:ok,
+            %{
+              "structuredContent" => %{"label" => "legacy", "computed" => true},
+              "_meta" => %{@related_task => %{"taskId" => ^id}}
+            }} = legacy_request(legacy, "tasks/result", id)
+
+    assert {:ok,
+            %{
+              "taskId" => ^id,
+              "status" => "completed",
+              "result" => %{
+                "resultType" => "complete",
+                "structuredContent" => %{"label" => "legacy"}
+              }
+            }} = Client.request(modern, "tasks/get", %{"taskId" => id}, extension: Tasks)
+  end
+
+  test "augmented calls conceal unauthorized tools before validating hints", config do
+    url =
+      start_server(config,
+        task_tools: ["array_job"],
+        authorization: {HideArray, refusal: :conceal}
+      )
+
+    legacy = connect(url, @legacy, "owner")
+    assert {:ok, [%{"name" => "slow_compute"}]} = Client.list_tools(legacy)
+
+    for name <- ["array_job", "missing_job"] do
+      assert {:error, %Error{code: -32_602, message: message}} =
+               Client.request(legacy, "tools/call", %{"name" => name, "task" => %{"ttl" => 0}})
+
+      assert message == "Unknown tool: #{name}"
+    end
+  end
+
+  test "a legacy-created array remains structured in storage and reaches legacy as text",
+       config do
+    url = start_server(config, task_tools: ["array_job"])
+    legacy = connect(url, @legacy, "owner")
+    modern = connect(url, @modern, "owner")
+
+    assert {:ok, %{"task" => %{"taskId" => id}}} =
+             Client.request(legacy, "tools/call", %{"name" => "array_job", "task" => %{}})
+
+    assert {:ok, %{"content" => [%{"type" => "text", "text" => json}]} = result} =
+             legacy_request(legacy, "tasks/result", id)
+
+    assert JSON.decode!(json) == ["kept", 7]
+    refute Map.has_key?(result, "structuredContent")
+
+    assert {:ok, %{"result" => %{"structuredContent" => ["kept", 7]}}} =
+             Client.request(modern, "tasks/get", %{"taskId" => id}, extension: Tasks)
+  end
+
+  test "an indefinite default still rejects a finite TTL with no representable expiration",
+       config do
+    url = start_server(config, task_tools: ["slow_compute"], ttl_ms: nil)
+    legacy = connect(url, @legacy, "owner")
+
+    assert {:error,
+            %Error{code: -32_602, message: "Task ttl exceeds the supported expiration range"}} =
+             Client.request(legacy, "tools/call", %{
+               "name" => "slow_compute",
+               "arguments" => %{"label" => "invalid TTL", "block" => true},
+               "task" => %{"ttl" => 1_000_000_000_000_000}
+             })
+
+    refute_received {:tasks_barrier_entered, "invalid TTL", _worker}
+  end
+
+  test "the configured TTL must have a representable expiration when there is no hint", config do
+    url = start_server(config, task_tools: ["slow_compute"], ttl_ms: 1_000_000_000_000_000)
+    legacy = connect(url, @legacy, "owner")
+
+    assert {:error,
+            %Error{code: -32_602, message: "Task ttl exceeds the supported expiration range"}} =
+             Client.request(legacy, "tools/call", %{
+               "name" => "slow_compute",
+               "arguments" => %{"label" => "invalid default", "block" => true},
+               "task" => %{}
+             })
+
+    refute_received {:tasks_barrier_entered, "invalid default", _worker}
+  end
+
   test "the result request deadline leaves the underlying task running", config do
     url = start_server(config, request_timeout: 500)
     modern = connect(url, @modern, "owner")
@@ -180,11 +321,25 @@ defmodule Snodo.Extensions.TasksLegacyTest do
   end
 
   defp start_server(config, opts \\ []) do
+    {task_tools, opts} = Keyword.pop(opts, :task_tools, [])
+    {ttl_ms, opts} = Keyword.pop(opts, :ttl_ms, 3_600_000)
+    {authorization, opts} = Keyword.pop(opts, :authorization)
+    [{Tasks, modern}, {Legacy, legacy}] = config.extensions
+
+    legacy =
+      Keyword.merge(legacy,
+        runner: modern[:runner],
+        owner: modern[:owner],
+        task_tools: task_tools,
+        ttl_ms: ttl_ms
+      )
+
     runtime =
       Runtime.new(
         router: config.router,
         protocols: [V2026_07_28, V2025_11_25],
-        extensions: config.extensions,
+        extensions: [{Tasks, modern}, {Legacy, legacy}],
+        authorization: authorization,
         server_info: @server_info
       )
 

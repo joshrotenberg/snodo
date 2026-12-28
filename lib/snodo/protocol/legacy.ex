@@ -205,11 +205,14 @@ defmodule Snodo.Protocol.Legacy do
 
   def build_context(envelope, runtime, protocol) do
     version = protocol.version()
+    metadata = envelope.transport.metadata
+    session = session(metadata)
+    server_capabilities = server_capabilities(runtime, session, version)
 
     with :ok <- validate_version(envelope, version),
          :ok <- validate_extensions(envelope, version),
          :ok <- validate_progress(envelope.params),
-         :ok <- validate_unsupported_params(envelope.params),
+         :ok <- validate_unsupported_params(envelope, runtime, version, server_capabilities),
          :ok <-
            validate_expressible_tool(
              envelope,
@@ -218,9 +221,6 @@ defmodule Snodo.Protocol.Legacy do
              runtime.authorization
            ) do
       initialize? = envelope.method == "initialize"
-      metadata = envelope.transport.metadata
-      session = session(metadata)
-      server_capabilities = server_capabilities(runtime, session, version)
       client_capabilities = client_capabilities(envelope, session, initialize?)
 
       extensions =
@@ -425,11 +425,42 @@ defmodule Snodo.Protocol.Legacy do
     end
   end
 
-  defp validate_unsupported_params(params) do
-    if Enum.any?(["task", "inputResponses", "requestState"], &Map.has_key?(params, &1)),
-      do: {:error, Error.invalid_params("Tasks and multi-round-trip inputs are not supported")},
-      else: :ok
+  defp validate_unsupported_params(envelope, runtime, version, capabilities) do
+    params = envelope.params
+
+    cond do
+      Map.has_key?(params, "inputResponses") or Map.has_key?(params, "requestState") ->
+        unsupported_params()
+
+      Map.has_key?(params, "task") ->
+        validate_task_augmentation(envelope, runtime, version, capabilities)
+
+      true ->
+        :ok
+    end
   end
+
+  defp validate_task_augmentation(
+         %Envelope{method: "tools/call"},
+         runtime,
+         version,
+         capabilities
+       ) do
+    if ExtensionRegistry.initialize_tool_owner(
+         runtime.extension_registry,
+         version,
+         capabilities,
+         "task"
+       ),
+       do: :ok,
+       else: unsupported_params()
+  end
+
+  defp validate_task_augmentation(_envelope, _runtime, _version, _capabilities),
+    do: unsupported_params()
+
+  defp unsupported_params,
+    do: {:error, Error.invalid_params("Tasks and multi-round-trip inputs are not supported")}
 
   def resolve_operation(%Envelope{method: "initialize"}), do: {:ok, :initialize}
   def resolve_operation(%Envelope{method: "notifications/initialized"}), do: {:ok, :initialized}
