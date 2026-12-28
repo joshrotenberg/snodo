@@ -186,8 +186,22 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
   const close = await fixtureOutput.closed.waitFor((value) => value.id === request.id, 10_000);
   assert.equal(close.reason, name === "stdio" ? "cancelled" : "disconnected");
 
-  const replacement = await events.subscribe({ ...options, cursor: "after" });
+  const replacement = await events.subscribe({ ...options, cursor: null });
   try {
+    const replacementRequest = wire.sent.findLast((message) => message.method === "events/stream");
+    assert.ok(replacementRequest);
+    assert.notEqual(replacementRequest.id, request.id);
+    assert.equal(replacementRequest.params.cursor ?? null, null);
+    const active = await wire.received.waitFor((message) =>
+      message.method === "notifications/events/active" &&
+      message.params?._meta?.[subscriptionKey] === replacementRequest.id);
+    assert.equal(active.params.cursor, "caught-up");
+    assert.equal(active.params.truncated, false);
+
+    const { value } = await replacement[Symbol.asyncIterator]().next();
+    assert.equal(value.eventId, "live");
+    assert.equal(value.cursor, "live-after");
+
     await assert.rejects(events.subscribe({ ...options, arguments: { region: "over-quota" } }),
       (error) => error.kind === "resourceExhausted");
 
@@ -211,7 +225,8 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
 
   return {
     transport: name, poll: "polled", push: "pushed", gap: gaps[0], heartbeat: "caught-up",
-    cancellation: close.reason, quota: "resourceExhausted", mirroredHeaders: Boolean(http),
+    livePushCursor: "live-after", cancellation: close.reason, quota: "resourceExhausted",
+    mirroredHeaders: Boolean(http),
   };
 }
 

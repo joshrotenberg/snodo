@@ -266,26 +266,40 @@ defmodule EventsFixture do
 
   @impl true
   def open(%{"arguments" => %{"region" => region}, "cursor" => cursor}, context, _opts) do
-    {position, truncated?} = if cursor == "stale", do: {"before", true}, else: {cursor, false}
-    handle = %{id: context.request_id, region: region, pulls: :atomics.new(1, [])}
+    live? = is_nil(cursor)
+
+    # A live subscription starts at the checkpoint reached by the replay stream.
+    {position, truncated?} =
+      if cursor == "stale", do: {"before", true}, else: {cursor || "caught-up", false}
+
+    handle = %{
+      id: context.request_id,
+      region: region,
+      live?: live?,
+      checkpoint: if(live?, do: "live-after", else: "caught-up"),
+      pulls: :atomics.new(1, [])
+    }
+
     {:ok, %{"cursor" => position, "truncated" => truncated?}, handle}
   end
 
   @impl true
   def next(handle, _opts) do
-    case :atomics.add_get(handle.pulls, 1, 1) do
-      1 ->
+    case {:atomics.add_get(handle.pulls, 1, 1), handle.live?} do
+      {1, true} ->
+        {:event, occurrence("live", handle.region) |> Map.put("cursor", "live-after")}
+
+      {1, false} ->
         {:event, occurrence("pushed", handle.region) |> Map.put("cursor", "after")}
 
-      2 ->
-        {:position, "caught-up"}
+      {2, _live?} ->
+        {:position, handle.checkpoint}
 
-      position ->
-        # A quiet upstream can still advance its watermark. Keep advancing the
-        # fixture so Plug can detect an aborted response on its next write.
+      {_position, _live?} ->
+        # Keep writing so Plug can detect an aborted response after delivery.
         receive do
         after
-          250 -> {:position, "watermark-#{position}"}
+          250 -> {:position, handle.checkpoint}
         end
     end
   end
