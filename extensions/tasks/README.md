@@ -116,11 +116,11 @@ with a `:runner` from the same Snodo Tasks version. An authorized
 worker, and returns the legacy task status. A terminal, unknown, or
 inaccessible task ID returns -32602.
 
-With `Store.Memory` or `Store.Dets`, enable `list: true` (default `false`) to advertise
-`tasks.list`. The adapter returns only tasks the caller's scope can read,
+With `Store.Memory`, `Store.Dets`, or `Store.SQLite`, enable `list: true`
+(default `false`) to advertise `tasks.list`. The adapter returns only tasks the caller's scope can read,
 and omits expired tasks. `:list_page_size` defaults to 100 and accepts 1
-through 100. Follow `nextCursor` until it is absent. New tasks follow
-insertion order. Entries already present during an in-process upgrade are
+through 100. Follow `nextCursor` until it is absent. New tasks follow insertion
+order. Entries already present during an in-process upgrade are
 ordered by creation timestamp and ID when the index is first built.
 DETS also rebuilds that order from durable records when reopened. A cursor
 from an earlier store process expires on reopen.
@@ -128,6 +128,8 @@ Tasks added during traversal may appear on later pages. A cursor
 expires if its last returned task expires or is removed. Invalid or stale
 cursors, including cursors longer than 2,048 bytes, return -32602. With
 `scope: :shared`, all clients can enumerate the tasks in the shared scope.
+The [SQLite adapter](https://github.com/joshrotenberg/snodo/blob/main/extensions/tasks_sqlite/README.md#authorization-scope)
+documents its page order and cursor lifetime.
 
 A pending result is read from the store every 100 ms until the task settles
 or the transport cancels the request. The transport's `:request_timeout`
