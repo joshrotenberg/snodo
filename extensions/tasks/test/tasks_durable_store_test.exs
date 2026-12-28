@@ -11,6 +11,7 @@ defmodule Snodo.TasksDurableStoreTest do
   alias Snodo.Extensions.Tasks.Store.Dets
   alias Snodo.Extensions.Tasks.Store.Dets.Access
   alias Snodo.Extensions.Tasks.Store.Dets.Lease
+  alias Snodo.Extensions.Tasks.Store.Listing
   alias Snodo.Extensions.Tasks.Task, as: ProtocolTask
   alias Snodo.Extensions.Tasks.Transition
   alias Snodo.Extensions.Tasks.Work
@@ -111,6 +112,177 @@ defmodule Snodo.TasksDurableStoreTest do
              )
 
     GenServer.stop(reopened)
+  end
+
+  test "scoped listing rebuilds from durable tasks and fences earlier cursors on reopen" do
+    path = temporary_path("listing")
+    clock = clock(@at_expiry)
+    table = :mcp_tasks_dets_listing
+    {server, store} = start_store(path, table, clock)
+    owner = context("owner")
+    other = context("other")
+    create!(store, owner, "active", 60_000)
+    create!(store, owner, "expired", 1_000)
+    create!(store, owner, "terminal", nil)
+    create!(store, other, "private", nil)
+
+    cancel = authorize!(store, owner, {:cancel, "terminal"})
+    event = event!(Event.cancelled(id: "listing-cancel"))
+
+    assert {:ok, %Transition{outcome: :applied}} =
+             Store.transition(store, "terminal", 0, event, {:request, cancel})
+
+    access = authorize!(store, owner, :list)
+    other_access = authorize!(store, other, :list)
+    assert {:error, :unauthorized} = Store.list_page(store, nil, 1, cancel)
+    assert {:ok, [%ProtocolTask{id: "active"}], cursor} = Store.list_page(store, nil, 1, access)
+    assert {:error, :invalid_cursor} = Store.list_page(store, cursor, 1, other_access)
+
+    assert {:ok, [%ProtocolTask{id: "terminal", status: :cancelled}], nil} =
+             Store.list_page(store, cursor, 1, access)
+
+    GenServer.stop(server)
+    {reopened, reopened_store} = start_store(path, table, clock)
+    reopened_access = authorize!(reopened_store, owner, :list)
+    assert {:error, :unauthorized} = Store.list_page(reopened_store, nil, 1, access)
+    assert {:error, :invalid_cursor} = Store.list_page(reopened_store, cursor, 1, reopened_access)
+
+    assert {:ok, [%ProtocolTask{id: "active"}], next} =
+             Store.list_page(reopened_store, nil, 1, reopened_access)
+
+    assert {:ok, [%ProtocolTask{id: "terminal", status: :cancelled}], nil} =
+             Store.list_page(reopened_store, next, 1, reopened_access)
+
+    assert {:ok, [%ProtocolTask{id: "private"}], nil} =
+             Store.list_page(reopened_store, nil, 10, authorize!(reopened_store, other, :list))
+
+    assert {:ok, ["expired"]} = Store.reap(reopened_store)
+    create!(reopened_store, owner, "expired", nil)
+
+    assert {:ok, [%ProtocolTask{id: "terminal"}, %ProtocolTask{id: "expired"}], nil} =
+             Store.list_page(reopened_store, next, 2, reopened_access)
+
+    GenServer.stop(reopened)
+  end
+
+  test "reconciles a visible terminal write before enforcing active capacity" do
+    path = temporary_path("listing-reconcile")
+
+    {server, store} =
+      start_store(path, :mcp_tasks_dets_listing_reconcile, clock(@created_at),
+        max_active_tasks_per_scope: 1
+      )
+
+    owner = context("owner")
+    create!(store, owner, "uncertain", nil)
+    cancel = authorize!(store, owner, {:cancel, "uncertain"})
+    event = event!(Event.cancelled(id: "uncertain-cancel"))
+
+    assert {:ok, %Transition{outcome: :applied}} =
+             Store.transition(store, "uncertain", 0, event, {:request, cancel})
+
+    # Model a write visible in DETS before the adapter could acknowledge its sync.
+    :sys.replace_state(server, fn state ->
+      %{
+        state
+        | active: Map.put(state.active, "uncertain", scope(owner)),
+          unsettled: %{"uncertain" => scope(owner)}
+      }
+    end)
+
+    create!(store, owner, "replacement", nil)
+    access = authorize!(store, owner, :list)
+
+    assert {:ok, tasks, nil} = Store.list_page(store, nil, 2, access)
+
+    assert [%ProtocolTask{id: "uncertain", status: :cancelled}, %ProtocolTask{id: "replacement"}] =
+             tasks
+
+    GenServer.stop(server)
+  end
+
+  test "a partially collected page cannot continue against a replacement index" do
+    entries = for id <- 1..101, do: {Integer.to_string(id), "owner", @created_at}
+    index = Listing.rebuild(:first_boot, entries)
+    expired = fn _id -> :not_found end
+
+    assert {:continue, position, []} =
+             Listing.batch(index, "owner", {:first, nil}, 2, [], expired)
+
+    reopened = Listing.rebuild(:next_boot, entries)
+
+    assert {:error, :invalid_cursor} =
+             Listing.batch(reopened, "owner", {:scan, position}, 2, [], expired)
+  end
+
+  test "an unreadable unsettled record only blocks its own scope" do
+    path = temporary_path("listing-scoped-recovery")
+    table = :mcp_tasks_dets_listing_scoped_recovery
+    {server, store} = start_store(path, table, clock(@created_at))
+    owner = context("owner")
+    other = context("other")
+    create!(store, owner, "broken", nil)
+    create!(store, owner, "readable", nil)
+    create!(store, other, "private", nil)
+
+    assert :ok = :dets.insert(table, {{:task, "broken"}, JSON.encode!(%{"version" => 999})})
+
+    :sys.replace_state(server, fn state ->
+      %{state | unsettled: %{"broken" => scope(owner), "readable" => scope(owner)}}
+    end)
+
+    other_access = authorize!(store, other, :list)
+
+    assert {:ok, [%ProtocolTask{id: "private"}], nil} =
+             Store.list_page(store, nil, 10, other_access)
+
+    create!(store, other, "private-next", nil)
+
+    assert {:error, {:corrupt_store, {:task, "broken"}, {:unsupported_entry_version, 999}}} =
+             Store.list_page(store, nil, 10, authorize!(store, owner, :list))
+
+    read_access = authorize!(store, owner, {:get, "readable"})
+
+    assert {:error, :unauthorized_action} =
+             Store.create(store, task("forbidden", nil), work("forbidden"), read_access)
+
+    assert :sys.get_state(server).unsettled == %{"broken" => scope(owner)}
+    GenServer.stop(server)
+  end
+
+  test "replacement creation removes a deleted ID from its previous scope after a failed reap" do
+    path = temporary_path("listing-replacement")
+    table = :mcp_tasks_dets_listing_replacement
+    {server, store} = start_store(path, table, clock(@created_at), max_active_tasks_per_scope: 1)
+    owner = context("owner")
+    other = context("other")
+    create!(store, owner, "reused", nil)
+    create!(store, other, "existing", nil)
+
+    assert :ok = :dets.delete(table, {:task, "reused"})
+    :sys.replace_state(server, &%{&1 | unsettled: %{"reused" => scope(owner)}})
+
+    replacement = authorize!(store, other, {:create, "reused"})
+
+    assert {:error, {:capacity_exceeded, :max_active_tasks_per_scope}} =
+             Store.create(store, task("reused", nil), work("reused"), replacement)
+
+    refute Map.has_key?(:sys.get_state(server).unsettled, "reused")
+    create!(store, owner, "fresh", nil)
+    cancel = authorize!(store, other, {:cancel, "existing"})
+    assert {:ok, cancelled} = Event.cancelled()
+
+    assert {:ok, _transition} =
+             Store.transition(store, "existing", 0, cancelled, {:request, cancel})
+
+    create!(store, other, "reused", nil)
+
+    assert :ok = :dets.insert(table, {{:task, "reused"}, JSON.encode!(%{"version" => 999})})
+
+    assert {:ok, [%ProtocolTask{id: "fresh"}], nil} =
+             Store.list_page(store, nil, 10, authorize!(store, owner, :list))
+
+    GenServer.stop(server)
   end
 
   test "competing claimers have one winner and claim_next finds remaining work" do
@@ -237,14 +409,9 @@ defmodule Snodo.TasksDurableStoreTest do
                     {:corrupt_store, {:task, "corrupt-task"}, {:unsupported_entry_version, 999}}}
   end
 
-  defp start_store(path, table, clock) do
-    assert {:ok, server} =
-             Dets.start_link(
-               path: path,
-               table: table,
-               clock: clock_fun(clock),
-               scope: &scope/1
-             )
+  defp start_store(path, table, clock, options \\ []) do
+    defaults = [path: path, table: table, clock: clock_fun(clock), scope: &scope/1]
+    assert {:ok, server} = Dets.start_link(Keyword.merge(defaults, options))
 
     {server, {Dets, server}}
   end

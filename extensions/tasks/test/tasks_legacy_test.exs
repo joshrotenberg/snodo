@@ -408,7 +408,7 @@ defmodule Snodo.Extensions.TasksLegacyTest do
 
   test "legacy listing requires a compatible store and a bounded page size", config do
     assert_raise ArgumentError, "legacy Tasks :list requires a store that supports listing", fn ->
-      Legacy.server_settings(list: true, store: {Store.Dets, :unused})
+      Legacy.server_settings(list: true, store: {V2025_11_25, :unused})
     end
 
     assert_raise ArgumentError,
