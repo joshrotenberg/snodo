@@ -55,6 +55,7 @@ defmodule Snodo.SessionReplayTest do
     state = %{
       stream: %{monitor: monitor, pid: self()},
       writing: nil,
+      pending_events: %{},
       subscription: %{worker: self()}
     }
 
@@ -62,7 +63,7 @@ defmodule Snodo.SessionReplayTest do
     refute_received :mcp_subscription_continue
 
     assert {:noreply, %{stream: nil, writing: nil}} =
-             Session.handle_info(down, %{state | writing: make_ref()})
+             Session.handle_info(down, %{state | writing: {make_ref(), self()}})
 
     assert_received :mcp_subscription_continue
   end

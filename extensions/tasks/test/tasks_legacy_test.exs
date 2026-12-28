@@ -13,6 +13,8 @@ defmodule Snodo.Extensions.TasksLegacyTest do
   alias Snodo.Protocol.{V2025_11_25, V2026_07_28}
   alias Snodo.Router
   alias Snodo.Server.Runtime
+  alias Snodo.Session
+  alias Snodo.Subscription.Hub
   alias Snodo.Transport.StreamableHTTP.Server
   alias SnodoTest.TasksTestTools.SlowCompute
 
@@ -40,6 +42,18 @@ defmodule Snodo.Extensions.TasksLegacyTest do
       do: {:error, Snodo.Error.authorization(-32_003, "Not permitted")}
 
     def authorize(_phase, _component, _context, _opts), do: :ok
+  end
+
+  defmodule CaptureStatus do
+    use Snodo.Tool.Simple, name: "capture_status"
+    argument("id", :string, required: true)
+
+    @impl true
+    def call(%{"id" => id}, context) do
+      owner = Keyword.fetch!(Map.fetch!(context.extension_options, Legacy.id()), :owner)
+      send(owner, {:status_event, context, Legacy.status_event(context, id)})
+      {:ok, Snodo.Result.text("Checked")}
+    end
   end
 
   setup do
@@ -70,6 +84,83 @@ defmodule Snodo.Extensions.TasksLegacyTest do
         {Legacy, store: store}
       ]
     }
+  end
+
+  test "delivers authorized task status to its originating session only", config do
+    hub = start_supervised!(Hub)
+    router = Router.register_tool(config.router, CaptureStatus)
+
+    config =
+      Map.merge(config, %{
+        router: router,
+        capabilities: %{
+          "tools" => %{"listChanged" => true},
+          "resources" => %{"subscribe" => true}
+        }
+      })
+
+    url =
+      start_server(config,
+        task_tools: ["array_job"],
+        status_notifications: true,
+        legacy_advertisement: %{},
+        subscription_source: {Hub, hub}
+      )
+
+    owner = connect(url, @legacy, "owner")
+    same_scope = connect(url, @legacy, "owner")
+    outsider = connect(url, @legacy, "outsider")
+
+    assert {:ok, %{"task" => %{"taskId" => id}}} = start_legacy_array(owner)
+    assert {:ok, _result} = legacy_request(owner, "tasks/result", id)
+
+    assert {:ok, _result} = Client.call_tool(owner, "capture_status", %{"id" => id})
+
+    assert_receive {:status_event, %{session: %{pid: owner_session}} = owner_context,
+                    {:ok, owner_event}}
+
+    inactive =
+      update_in(owner_context.server_capabilities["extensions"], &Map.delete(&1, Legacy.id()))
+
+    assert {:error, %Error{code: -32_601}} = Legacy.status_event(inactive, id)
+    assert :ok = Session.attach_stream(owner_session, self())
+
+    assert {:ok, _result} = Client.call_tool(same_scope, "capture_status", %{"id" => id})
+    assert_receive {:status_event, %{session: %{pid: same_session}}, {:ok, same_event}}
+    assert same_session != owner_session
+    assert :ok = Session.attach_stream(same_session, self())
+
+    assert {:ok, _result} = Client.call_tool(outsider, "capture_status", %{"id" => id})
+    assert_receive {:status_event, _session, {:error, %Error{code: -32_602}}}
+
+    assert {:ok, _report} = Hub.notify_tools_list_changed(hub)
+
+    assert_receive {:mcp_session_message, ^owner_session, core_write,
+                    %{"method" => "notifications/tools/list_changed"}}
+
+    assert_receive {:mcp_session_message, ^same_session, same_write,
+                    %{"method" => "notifications/tools/list_changed"}}
+
+    send(same_session, {:mcp_session_written, same_write, :ok})
+    assert {:ok, %{matched: 1}} = Hub.publish(hub, owner_event)
+    assert :ok = Session.subscribe(owner_session, "test://watched", owner_context)
+    refute_receive {:mcp_session_message, ^owner_session, _, _}, 25
+    send(owner_session, {:mcp_session_written, core_write, :ok})
+
+    assert {:ok, %{matched: 1}} = Hub.publish(hub, same_event)
+
+    for session <- [owner_session, same_session] do
+      assert_receive {:mcp_session_message, ^session, acknowledgement,
+                      %{
+                        "jsonrpc" => "2.0",
+                        "method" => "notifications/tasks/status",
+                        "params" => %{"taskId" => ^id, "status" => "completed"} = status
+                      }}
+
+      refute Map.has_key?(status, "_meta")
+      refute Map.has_key?(status, "resultType")
+      send(session, {:mcp_session_written, acknowledgement, :ok})
+    end
   end
 
   test "a standard-only legacy client reads a modern task and its deferred result", config do
@@ -480,6 +571,8 @@ defmodule Snodo.Extensions.TasksLegacyTest do
     {task_tools, opts} = Keyword.pop(opts, :task_tools, [])
     {cancellation?, opts} = Keyword.pop(opts, :cancellation, false)
     {listing?, opts} = Keyword.pop(opts, :listing, false)
+    {status_notifications?, opts} = Keyword.pop(opts, :status_notifications, false)
+    {subscription_source, opts} = Keyword.pop(opts, :subscription_source)
     {page_size, opts} = Keyword.pop(opts, :list_page_size, 100)
     {legacy_advertisement, opts} = Keyword.pop(opts, :legacy_advertisement)
     {ttl_ms, opts} = Keyword.pop(opts, :ttl_ms, 3_600_000)
@@ -491,6 +584,7 @@ defmodule Snodo.Extensions.TasksLegacyTest do
         runner: if(cancellation? or task_tools != [], do: modern[:runner]),
         cancel: cancellation?,
         list: listing?,
+        status_notifications: status_notifications?,
         list_page_size: page_size,
         owner: modern[:owner],
         task_tools: task_tools,
@@ -502,15 +596,18 @@ defmodule Snodo.Extensions.TasksLegacyTest do
       protocols: [V2026_07_28, V2025_11_25],
       extensions: [{Tasks, modern}, {Legacy, legacy}],
       authorization: authorization,
+      subscription_source: subscription_source,
       server_info: @server_info
     ]
 
     runtime_opts =
       if is_map(legacy_advertisement) do
-        Keyword.put(runtime_opts, :capabilities, %{
-          "tools" => %{},
-          "extensions" => %{Tasks.id() => %{}, Legacy.id() => legacy_advertisement}
-        })
+        capabilities =
+          config
+          |> Map.get(:capabilities, %{"tools" => %{}})
+          |> Map.put("extensions", %{Tasks.id() => %{}, Legacy.id() => legacy_advertisement})
+
+        Keyword.put(runtime_opts, :capabilities, capabilities)
       else
         runtime_opts
       end

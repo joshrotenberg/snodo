@@ -338,6 +338,63 @@ defmodule Snodo.Extension.Registry do
     end)
   end
 
+  @core_subscription_fields ~w(toolsListChanged promptsListChanged resourcesListChanged resourceSubscriptions)
+
+  @doc false
+  def session_subscription_filters(%__MODULE__{} = registry, %Context{} = context) do
+    registry
+    |> subscription_modules(
+      context.protocol_version,
+      context.server_capabilities,
+      :session_subscription_filter,
+      1
+    )
+    |> Enum.reduce_while({:ok, %{}, context}, fn {id, module}, {:ok, requested, context} ->
+      collect_session_filter(registry, id, module, requested, context)
+    end)
+  end
+
+  defp collect_session_filter(registry, id, module, requested, context) do
+    extension_context =
+      put_in(context.extension_options[id], Map.fetch!(registry.options_by_id, id))
+
+    with {:ok, filter} <-
+           safe_callback(
+             module,
+             :session_subscription_filter,
+             [extension_context],
+             &normalize_session_filter/1
+           ),
+         {:ok, merged} <- merge_subscription_contribution(requested, filter, id) do
+      context =
+        if map_size(filter) > 0,
+          do: put_in(extension_context.extensions[id], %{}),
+          else: context
+
+      {:cont, {:ok, merged, context}}
+    else
+      {:error, %Error{} = error} -> {:halt, {:error, error}}
+    end
+  end
+
+  defp normalize_session_filter({:ok, filter}) do
+    cond do
+      not SubscriptionFilter.valid?(filter) ->
+        {:error, Error.internal("Extension returned a non-JSON session filter")}
+
+      map_size(Map.take(filter, @core_subscription_fields)) > 0 ->
+        {:error, Error.internal("Extension requested a core subscription field")}
+
+      true ->
+        {:ok, filter}
+    end
+  end
+
+  defp normalize_session_filter({:error, %Error{}} = error), do: error
+
+  defp normalize_session_filter(other),
+    do: {:error, Error.internal("Extension returned an invalid session filter", other)}
+
   @doc "Shapes a protocol-neutral event through its negotiated owning extension."
   @spec shape_subscription_event(
           t(),
@@ -812,6 +869,8 @@ defmodule Snodo.Extension.Registry do
       else: {:error, Error.internal("Extension shaped a non-JSON subscription event")}
   end
 
+  defp normalize_subscription_event(:drop), do: :drop
+
   defp normalize_subscription_event(other) do
     {:error, Error.internal("Extension shaped an invalid subscription event", other)}
   end
@@ -885,7 +944,8 @@ defmodule Snodo.Extension.Registry do
     filter? = function_exported?(module, :subscription_filter, 2)
     shaper? = function_exported?(module, :shape_subscription_event, 3)
 
-    if filter? != shaper? do
+    if filter? != shaper? or
+         (function_exported?(module, :session_subscription_filter, 1) and not filter?) do
       raise ArgumentError,
             "extension module #{inspect(module)} must export both subscription_filter/2 and shape_subscription_event/3"
     end

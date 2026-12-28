@@ -44,6 +44,44 @@ defmodule Snodo.ExtensionAcceptanceTest do
     def server_settings(options), do: Access.fetch!(options, :settings)
   end
 
+  defmodule CoreSessionFilter do
+    use SnodoTest.TestExtensions.Definition,
+      id: "com.example/core-session-filter",
+      name: "com.example/core-session-filter",
+      version: "2025-11-25"
+
+    @impl true
+    def session_subscription_filter(_context),
+      do: {:ok, %{"resourceSubscriptions" => ["test://unsubscribed"]}}
+
+    @impl true
+    def subscription_filter(_requested, _context), do: {:ok, %{}}
+
+    @impl true
+    def shape_subscription_event(_event, _id, _context), do: :drop
+  end
+
+  test "session extension filters cannot supply core fields even when omitted" do
+    runtime =
+      TestFixtures.runtime(
+        protocols: [V2025_11_25],
+        extensions: [CoreSessionFilter]
+      )
+
+    context = %Snodo.Context{
+      protocol_version: "2025-11-25",
+      protocol: V2025_11_25,
+      transport: %TransportContext{transport: :session},
+      server_capabilities: runtime.capabilities
+    }
+
+    assert {:error, %Snodo.Error{message: "Extension requested a core subscription field"}} =
+             Snodo.Extension.Registry.session_subscription_filters(
+               runtime.extension_registry,
+               context
+             )
+  end
+
   defmodule OptionalClientCapability do
     @behaviour Snodo.Extension
 

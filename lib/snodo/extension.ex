@@ -114,11 +114,14 @@ defmodule Snodo.Extension do
   @callback transport_policy(Snodo.Envelope.t(), Policy.t()) :: Policy.t()
   @callback subscription_filter(requested_filter :: map(), Context.t()) ::
               {:ok, accepted_filter :: map()} | {:error, Error.t()}
+  # On initialize-era sessions this contributes fields to the server-created
+  # filter. The ordinary filter and shaping callbacks still own those fields.
+  @callback session_subscription_filter(Context.t()) :: {:ok, map()} | {:error, Error.t()}
   @callback shape_subscription_event(
               Snodo.Subscription.Event.t(),
               Snodo.Envelope.id(),
               Context.t()
-            ) :: map()
+            ) :: map() | :drop
 
   @callback tool_input_schema(name :: String.t(), options :: keyword() | map()) ::
               {:ok, input_schema :: map(), Snodo.Authorization.config()} | :error
@@ -132,6 +135,7 @@ defmodule Snodo.Extension do
                       missing_capability_error: 2,
                       transport_policy: 2,
                       subscription_filter: 2,
+                      session_subscription_filter: 1,
                       shape_subscription_event: 3,
                       tool_input_schema: 2
 

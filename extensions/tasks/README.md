@@ -133,6 +133,27 @@ The [SQLite adapter](https://github.com/joshrotenberg/snodo/blob/main/extensions
 and [PostgreSQL adapter](https://github.com/joshrotenberg/snodo/blob/main/extensions/tasks_postgres/README.md#authorization-scope)
 document their page order and cursor lifetimes.
 
+Set `status_notifications: true` on the legacy adapter and configure the
+runtime's `:subscription_source` to deliver application-published task status
+events. After a status change commits, use the originating session's request
+context to build an event and publish it to the source. Capture that context
+at the request boundary. Deferred tool handlers receive a detached context,
+so publish from the application's session-aware code. For a Hub:
+
+```elixir
+with {:ok, event} <- Snodo.Extensions.Tasks.Legacy.status_event(context, task_id) do
+  Snodo.Subscription.Hub.publish(hub, event)
+end
+```
+
+The helper uses the same store authorization as `tasks/get`. The event is
+addressed to that session only, including when another session can read the
+same task. It carries `notifications/tasks/status` on the stdio connection or
+the standalone HTTP GET stream. The option defaults to `false`. Clients can
+continue polling task status with `tasks/get`.
+For explicit runtime capabilities, include
+`io.modelcontextprotocol/tasks-2025-11-25` in the `"extensions"` map.
+
 A pending result is read from the store every 100 ms until the task settles
 or the transport cancels the request. The transport's `:request_timeout`
 defaults to 30 seconds and sends JSON-RPC -32603 on expiry. Cancelling the
