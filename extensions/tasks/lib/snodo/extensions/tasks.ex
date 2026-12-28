@@ -170,6 +170,21 @@ defmodule Snodo.Extensions.Tasks do
     end
   end
 
+  @doc false
+  @spec list_tasks(Context.t(), String.t() | nil, pos_integer(), String.t()) ::
+          {:ok, [ProtocolTask.t()], String.t() | nil} | {:error, Error.t()}
+  def list_tasks(%Context{} = context, cursor, page_size, extension_id) do
+    with {:ok, store} <- fetch_store(context, extension_id),
+         {:ok, access} <- authorize(store, context, :list) do
+      case Store.list_page(store, cursor, page_size, access) do
+        {:ok, _tasks, _cursor} = page -> page
+        {:error, :invalid_cursor} -> {:error, Error.invalid_params("Invalid task list cursor")}
+        {:error, :unauthorized} -> {:error, authorization_error(:list)}
+        {:error, reason} -> {:error, Error.internal("Task listing failed", reason)}
+      end
+    end
+  end
+
   @impl true
   def shape_result(:tasks_get, %Result{kind: :raw, value: %ProtocolTask{} = task}, %Context{}) do
     ProtocolTask.detailed_result(task)
@@ -619,6 +634,8 @@ defmodule Snodo.Extensions.Tasks do
 
   defp authorization_error({:create, _task_id}),
     do: Error.internal("Task creation was not authorized")
+
+  defp authorization_error(:list), do: Error.invalid_params("Task listing is not accessible")
 
   defp authorization_error({_action, _task_id}), do: unknown_task_error()
 

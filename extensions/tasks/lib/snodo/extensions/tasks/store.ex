@@ -25,6 +25,11 @@ defmodule Snodo.Extensions.Tasks.Store do
   `subscriptions/listen` all read through `get/3`, so an expired task is
   unknown to each of them before `reap/1` deletes it.
 
+  The optional `c:list_page/4` callback provides a bounded page for legacy
+  `tasks/list`. Authorize each page separately with the `:list` action. Scope
+  and expiration must match `get/3`. An invalid or stale cursor is reported
+  as `{:error, :invalid_cursor}`.
+
   `create/4` returns `{:error, {:capacity_exceeded, limit}}` to refuse a task
   over a store limit. The included stores take `:max_tasks` and
   `:max_active_tasks_per_scope` options and count stored tasks when they
@@ -47,10 +52,12 @@ defmodule Snodo.Extensions.Tasks.Store do
           | {:get, String.t()}
           | {:update, String.t()}
           | {:cancel, String.t()}
+          | :list
   @type access :: term()
   @type worker_lease :: term()
   @type authority :: {:request, access()} | {:worker, worker_lease()}
   @type lookup_result :: {:ok, Snapshot.t()} | :not_found | {:error, term()}
+  @type page_result :: {:ok, [ProtocolTask.t()], String.t() | nil} | {:error, term()}
   @type claim_result ::
           {:ok, Snapshot.t(), worker_lease()}
           | {:deferred, pos_integer()}
@@ -69,6 +76,8 @@ defmodule Snodo.Extensions.Tasks.Store do
   @callback create(store :: term(), ProtocolTask.t(), Work.t(), access()) ::
               {:ok, Snapshot.t()} | {:error, term()}
   @callback get(store :: term(), task_id :: String.t(), access()) :: lookup_result()
+  @callback list_page(store :: term(), cursor :: String.t() | nil, pos_integer(), access()) ::
+              page_result()
   @callback worker_snapshot(store :: term(), task_id :: String.t(), worker_lease()) ::
               lookup_result()
   @callback claim(
@@ -91,6 +100,8 @@ defmodule Snodo.Extensions.Tasks.Store do
               authority()
             ) :: transition_result()
 
+  @optional_callbacks list_page: 4
+
   @doc """
   Reads a store's required `:scope` option.
 
@@ -98,7 +109,8 @@ defmodule Snodo.Extensions.Tasks.Store do
   scope from the request context, or `:shared`, which gives every principal the
   same scope (`shared`). With `:shared`, anyone who holds a task ID can read,
   update, cancel, and subscribe to that task, so the ID works as a bearer
-  credential.
+  credential. Enabling task listing with `:shared` also lets every principal
+  enumerate the tasks in that scope.
 
   Returns the scope function, `{:error, :missing_scope}` when the option is
   absent, or `{:error, :invalid_scope_function}`.
@@ -140,6 +152,10 @@ defmodule Snodo.Extensions.Tasks.Store do
     safe_call(module, :authorize, [store, context, requested], &normalize_authorize/1)
   end
 
+  def authorize({module, store}, %Context{} = context, :list) when is_atom(module) do
+    safe_call(module, :authorize, [store, context, :list], &normalize_authorize/1)
+  end
+
   @spec create(ref(), ProtocolTask.t(), Work.t(), access()) ::
           {:ok, Snapshot.t()} | {:error, term()}
   def create({module, store}, %ProtocolTask{} = task, %Work{} = work, access)
@@ -150,6 +166,21 @@ defmodule Snodo.Extensions.Tasks.Store do
   @spec get(ref(), String.t(), access()) :: lookup_result()
   def get({module, store}, task_id, access) when is_atom(module) and is_binary(task_id) do
     safe_call(module, :get, [store, task_id, access], &normalize_lookup/1)
+  end
+
+  @doc "Returns whether a store reference supports scoped task listing."
+  @spec supports_listing?(term()) :: boolean()
+  def supports_listing?({module, _store}) when is_atom(module),
+    do: Code.ensure_loaded?(module) and function_exported?(module, :list_page, 4)
+
+  def supports_listing?(_invalid), do: false
+
+  @doc "Reads a page with fresh, opaque `:list` access."
+  @spec list_page(ref(), String.t() | nil, pos_integer(), access()) :: page_result()
+  def list_page({module, store}, cursor, size, access)
+      when is_atom(module) and (is_binary(cursor) or is_nil(cursor)) and is_integer(size) and
+             size > 0 do
+    safe_call(module, :list_page, [store, cursor, size, access], &normalize_page(&1, size))
   end
 
   @doc "Reads the current aggregate through an exact, live worker lease."
@@ -271,6 +302,20 @@ defmodule Snodo.Extensions.Tasks.Store do
   defp normalize_lookup(:not_found), do: :not_found
   defp normalize_lookup({:error, reason}), do: {:error, reason}
   defp normalize_lookup(other), do: {:error, {:invalid_store_return, other}}
+
+  defp normalize_page({:ok, tasks, cursor} = result, size)
+       when is_list(tasks) and (is_binary(cursor) or is_nil(cursor)) do
+    if length(tasks) <= size and Enum.all?(tasks, &match?(%ProtocolTask{}, &1)) and
+         (is_nil(cursor) or
+            (cursor != "" and byte_size(cursor) <= 2_048 and String.valid?(cursor))) do
+      result
+    else
+      {:error, :invalid_store_page}
+    end
+  end
+
+  defp normalize_page({:error, reason}, _size), do: {:error, reason}
+  defp normalize_page(_other, _size), do: {:error, :invalid_store_page}
 
   defp normalize_claim({:ok, %Snapshot{} = snapshot, lease}), do: {:ok, snapshot, lease}
 

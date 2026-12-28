@@ -116,6 +116,17 @@ with a `:runner` from the same Snodo Tasks version. An authorized
 worker, and returns the legacy task status. A terminal, unknown, or
 inaccessible task ID returns -32602.
 
+With `Store.Memory`, enable `list: true` (default `false`) to advertise
+`tasks.list`. The adapter returns only tasks the caller's scope can read,
+and omits expired tasks. `:list_page_size` defaults to 100 and accepts 1
+through 100. Follow `nextCursor` until it is absent. New tasks follow
+insertion order. Entries already present during an in-process upgrade are
+ordered by creation timestamp and ID when the index is first built.
+Tasks added during traversal may appear on later pages. A cursor
+expires if its last returned task expires or is removed. Invalid or stale
+cursors, including cursors longer than 2,048 bytes, return -32602. With
+`scope: :shared`, all clients can enumerate the tasks in the shared scope.
+
 A pending result is read from the store every 100 ms until the task settles
 or the transport cancels the request. The transport's `:request_timeout`
 defaults to 30 seconds and sends JSON-RPC -32603 on expiry. Cancelling the
