@@ -60,12 +60,13 @@ their output as `official-client-acceptance`, including on check failures.
 - `check:events` uses the SDK's `EventsClientExtension` for catalog discovery,
   poll and push delivery, cursor reset, and cancellation over stdio, native
   HTTP, and Plug on Bandit. It verifies that a replacement stream can use the
-  released subscription slot and that exceeding capacity returns the SDK's
+  released subscription slot, start at the current position with a null
+  cursor, and receive a distinct live event. Exceeding capacity returns the SDK's
   `resourceExhausted` error. The HTTP checks observe the SDK's `Mcp-Name` and
   Unicode `Mcp-Param-Region` headers and send separate requests to verify that
   delayed header and authorization refusals use JSON responses. The fixture
-  advances its watermark while idle so Plug can detect a cancelled response
-  on its next write. The SDK's standalone receiver verifier also checks
+  emits heartbeats while idle so Plug can detect a cancelled response on its
+  next write. The SDK's standalone receiver verifier also checks
   signed event and control bodies, retries, secret rotation, and rejection
   when the signed body bytes change. A separate webhook lifecycle check uses
   the SDK to subscribe over HTTP and receive a signed event through a
