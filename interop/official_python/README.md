@@ -25,9 +25,10 @@ retry on each transport. The session checks start the fixture with
 elicitation and sampling callbacks answer the requests the server sends during
 a tool call.
 
-The Events check uses the SDK's generic `Method` API to list events, establish
-a polling cursor, and replay one event from the TypeScript interop fixture on
-both transports. On HTTP the SDK emits `Mcp-Name` from `name_param` and the test
+The Events check uses the SDK's generic `Method` API to list events, replay
+from a saved cursor, and drain two live event pages with a null cursor on
+both transports. It shares the server fixture with the TypeScript checks.
+On HTTP the SDK emits `Mcp-Name` from `name_param` and the test
 adds the fixture's Unicode `Mcp-Param-Region` mirror through the HTTP client's
 request hook. The TypeScript SDK's Events extension derives that mirror from
 the event descriptor. [Python method API][python-method] · [TypeScript Events API][ts-events]

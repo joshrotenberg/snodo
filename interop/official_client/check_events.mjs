@@ -121,6 +121,40 @@ async function exercise(transport, name, fixtureOutput, http) {
   }, () => client.close());
 }
 
+async function verifyLivePoll(events, wire) {
+  const poll = await events.subscribe({ name: "live.changed", delivery: "poll", arguments: { region } });
+
+  try {
+    const iterator = poll[Symbol.asyncIterator]();
+    for (const id of ["live-1", "live-2"]) {
+      const { value } = await within(iterator.next(), 10_000);
+      assert.equal(value.eventId, id);
+      assert.deepEqual(value.data, { region });
+    }
+    assert.equal(poll.cursor, null);
+
+    const requests = wire.sent.filter((message) =>
+      message.method === "events/poll" && message.params.name === "live.changed");
+    assert.equal(requests.length, 3);
+
+    const batches = [];
+    for (const request of requests) {
+      assert.equal(request.params.cursor, null);
+      const { result } = await wire.received.waitFor((message) => message.id === request.id);
+      assert.equal(result.cursor, null);
+      assert.equal(result.truncated, false);
+      batches.push([result.events.map((event) => event.eventId), result.hasMore, result.nextPollMs]);
+    }
+    assert.deepEqual(batches, [
+      [[], false, 1_000],
+      [["live-1"], true, 60_000],
+      [["live-2"], false, 60_000],
+    ]);
+  } finally {
+    await poll.cancel();
+  }
+}
+
 async function verify(client, events, transport, name, fixtureOutput, http) {
   assert.equal(client.getProtocolEra(), "modern");
   const wire = observeTraffic(transport);
@@ -129,6 +163,7 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
   assert.deepEqual(catalog.events.map((event) => [event.name, event.delivery]), [
     ["counter.changed", ["push"]],
     ["health.changed", ["poll"]],
+    ["live.changed", ["poll"]],
   ]);
   for (const descriptor of catalog.events) {
     assert.equal(descriptor.inputSchema.properties.region["x-mcp-header"], "Region");
@@ -150,6 +185,8 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
   } finally {
     await poll.cancel();
   }
+
+  await verifyLivePoll(events, wire);
 
   const gaps = [];
   const options = { name: "counter.changed", delivery: "push", arguments: { region }, maxAgeMs: 300_000 };
@@ -225,7 +262,8 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
 
   return {
     transport: name, poll: "polled", push: "pushed", gap: gaps[0], heartbeat: "caught-up",
-    livePushCursor: "live-after", cancellation: close.reason, quota: "resourceExhausted",
+    livePoll: ["live-1", "live-2"], livePushCursor: "live-after",
+    cancellation: close.reason, quota: "resourceExhausted",
     mirroredHeaders: Boolean(http),
   };
 }
