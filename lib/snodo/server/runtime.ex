@@ -119,8 +119,9 @@ defmodule Snodo.Server.Runtime do
   `ArgumentError`, including a capability an enabled protocol profile does
   not support, `"completions"` without a completion-capable component, a
   `listChanged` or `subscribe` setting of `true` without a
-  `:subscription_source`, an advertised extension that is not installed, and a
-  `"public"` tools, prompts, or resources cache with an `:authorization` policy.
+  `:subscription_source`, an advertised extension that is not installed or
+  requires a missing subscription source, and a `"public"` tools, prompts, or
+  resources cache with an `:authorization` policy.
   When an initialize-era dialect is enabled, a warning is logged naming any
   tool those clients cannot list.
   """
@@ -160,7 +161,13 @@ defmodule Snodo.Server.Runtime do
     validate_completion_advertisement!(capabilities, router)
     validate_subscription_advertisement!(capabilities, subscription_source)
     validate_protocol_capabilities!(capabilities, protocol_registry)
-    ExtensionRegistry.validate_advertisement!(extension_registry, capabilities)
+
+    ExtensionRegistry.validate_advertisement!(
+      extension_registry,
+      capabilities,
+      not is_nil(subscription_source)
+    )
+
     _validated_instructions = validate_instructions!(instructions)
     validate_schema_validator!(schema_validator)
     compiled_schemas = prepare_schemas(router, schema_validator)

@@ -2,6 +2,12 @@
 project = Path.expand("../..", __DIR__)
 ebin = System.get_env("SNODO_EBIN") || Path.join(project, "_build/dev/lib/snodo/ebin")
 true = Code.prepend_path(ebin)
+
+events_ebin =
+  System.get_env("SNODO_EVENTS_EBIN") ||
+    Path.join(project, "extensions/events/_build/dev/lib/snodo_events/ebin")
+
+true = Code.prepend_path(events_ebin)
 {:ok, _applications} = Application.ensure_all_started(:snodo)
 
 defmodule SchemaFixture.Input do
@@ -195,13 +201,18 @@ end
 defmodule SchemaFixture.Source do
   @moduledoc false
   @behaviour Snodo.Subscription.Source
+  alias Snodo.Extensions.Events
   alias Snodo.Subscription.Event
 
   @impl true
   def open(filter, _context, _options) do
     {:ok, agent} =
       Agent.start_link(fn ->
-        [Event.tools_list_changed(), Event.resource_updated("schema://text")]
+        [
+          Event.tools_list_changed(),
+          Event.resource_updated("schema://text"),
+          Events.list_changed_event()
+        ]
       end)
 
     {:ok, filter, agent}
@@ -241,17 +252,20 @@ end
 
 defmodule SchemaFixture.Server do
   @moduledoc false
+  alias Snodo.Extensions.Events
+
   use Snodo.Server,
     name: "wire-schema-fixture",
     version: "1.0.0",
     protocols: [Snodo.Protocol.V2026_07_28],
-    extensions: [SchemaFixture.Skills],
+    extensions: [SchemaFixture.Skills, Events.extension(events: [], list_changed: true)],
     capabilities:
       SchemaFixture.Skills.capabilities(%{
         "tools" => %{"listChanged" => true},
         "resources" => %{"subscribe" => true},
         "prompts" => %{},
-        "completions" => %{}
+        "completions" => %{},
+        "extensions" => %{Events.id() => %{"listChanged" => true}}
       }),
     subscription_source: SchemaFixture.Source
 

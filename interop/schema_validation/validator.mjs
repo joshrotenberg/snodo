@@ -117,6 +117,13 @@ function validateExtensionResult(method, message) {
 }
 
 export function validateEmission(method, message) {
+  // SEP-3415 extends the core notification envelope without a pinned definition
+  // for this method. The common params validate the subscription ID type.
+  if (message.method === "notifications/events/list_changed") {
+    validate("JSONRPCNotification", message);
+    validate("NotificationParams", message.params);
+    return ["JSONRPCNotification", "NotificationParams"];
+  }
   if (Object.hasOwn(message, "method")) {
     assert.ok(notifications[message.method], `unmapped notification ${message.method}`);
     validate(notifications[message.method], message);

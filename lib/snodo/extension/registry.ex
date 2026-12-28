@@ -148,13 +148,28 @@ defmodule Snodo.Extension.Registry do
   end
 
   @doc false
-  @spec validate_advertisement!(t(), map()) :: :ok
-  def validate_advertisement!(%__MODULE__{} = registry, capabilities) when is_map(capabilities) do
+  @spec validate_advertisement!(t(), map(), boolean()) :: :ok
+  def validate_advertisement!(%__MODULE__{} = registry, capabilities, subscription_source?)
+      when is_map(capabilities) and is_boolean(subscription_source?) do
     advertised = Map.get(capabilities, "extensions", %{})
 
-    case Enum.find(Map.keys(advertised), &(not Map.has_key?(registry.by_id, &1))) do
-      nil -> :ok
-      id -> raise ArgumentError, "server advertises unregistered extension #{inspect(id)}"
+    Enum.each(advertised, fn {id, settings} ->
+      case Map.fetch(registry.by_id, id) do
+        {:ok, module} ->
+          projected = get_in(registry.initialize_capabilities, [id, :settings]) || settings
+          validate_subscription_settings!(module, [settings, projected], subscription_source?)
+
+        :error ->
+          raise ArgumentError, "server advertises unregistered extension #{inspect(id)}"
+      end
+    end)
+  end
+
+  defp validate_subscription_settings!(module, settings_maps, subscription_source?) do
+    if function_exported?(module, :validate_subscription_settings!, 2) do
+      Enum.each(Enum.uniq(settings_maps), fn settings ->
+        :ok = module.validate_subscription_settings!(settings, subscription_source?)
+      end)
     end
   end
 

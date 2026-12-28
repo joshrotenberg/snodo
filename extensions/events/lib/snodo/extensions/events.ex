@@ -19,9 +19,12 @@ defmodule Snodo.Extensions.Events do
   alias Snodo.Extensions.Events.Webhook.Routes
   alias Snodo.JSONValue
   alias Snodo.Pagination
+  alias Snodo.Subscription.Event, as: SubscriptionEvent
 
   @version "2026-07-28"
   @id "io.modelcontextprotocol/events"
+  @list_change_filter "eventsListChanged"
+  @subscription_id_key "io.modelcontextprotocol/subscriptionId"
 
   @doc """
   Builds an entry for `Snodo.Server.Runtime`.
@@ -37,6 +40,10 @@ defmodule Snodo.Extensions.Events do
   `:page_size` and `:max_events` default to 100. `:validator` defaults to
   `Snodo.Schema.Validator.Basic`.
 
+  Set `:list_changed` to true (default false) with a runtime subscription
+  source to advertise catalog change notifications. Publish
+  `list_changed_event/0` through that source when the visible catalog changes.
+
   Supply `:webhooks` to enable webhook routes and mark each supported
   event with `webhook: true`. See the package README for the supervised
   source opener and callback approval configuration.
@@ -45,6 +52,7 @@ defmodule Snodo.Extensions.Events do
   def extension(opts) do
     max_events = Keyword.get(opts, :max_events, 100)
     validator = Keyword.get(opts, :validator, Snodo.Schema.Validator.Basic)
+    list_changed = Keyword.get(opts, :list_changed, false)
 
     unless is_integer(max_events) and max_events > 0 do
       raise ArgumentError, "Events max_events must be a positive integer"
@@ -55,6 +63,10 @@ defmodule Snodo.Extensions.Events do
       raise ArgumentError, "Events validator must export validate/2"
     end
 
+    unless is_boolean(list_changed) do
+      raise ArgumentError, "Events list_changed must be a boolean"
+    end
+
     webhooks = Keyword.get(opts, :webhooks)
     catalog = Catalog.new(Keyword.fetch!(opts, :events), not is_nil(webhooks))
 
@@ -62,7 +74,8 @@ defmodule Snodo.Extensions.Events do
       catalog: catalog,
       pagination: Pagination.new(page_size: Keyword.get(opts, :page_size, 100)),
       max_events: max_events,
-      validator: validator
+      validator: validator,
+      list_changed: list_changed
     }
 
     case webhooks do
@@ -75,6 +88,7 @@ defmodule Snodo.Extensions.Events do
   def id, do: @id
 
   @impl true
+  def server_settings(%{catalog: _catalog, list_changed: true}), do: %{"listChanged" => true}
   def server_settings(%{catalog: _catalog}), do: %{}
 
   def server_settings(_options) do
@@ -108,6 +122,61 @@ defmodule Snodo.Extensions.Events do
 
   @impl true
   def negotiate(_client, server), do: {:ok, server}
+
+  @doc false
+  @impl true
+  def validate_subscription_settings!(settings, subscription_source?) do
+    case Map.get(settings, "listChanged", false) do
+      true when not subscription_source? ->
+        raise ArgumentError, "Events listChanged requires a configured subscription_source"
+
+      flag when is_boolean(flag) ->
+        :ok
+
+      _invalid ->
+        raise ArgumentError, "Events listChanged capability must be a boolean"
+    end
+  end
+
+  @doc "Builds a catalog change event for a runtime subscription source."
+  @spec list_changed_event() :: SubscriptionEvent.t()
+  def list_changed_event do
+    SubscriptionEvent.extension(@id, %{@list_change_filter => true}, :list_changed)
+  end
+
+  @doc false
+  @impl true
+  def subscription_filter(requested, %Context{} = context) do
+    case Map.fetch(requested, @list_change_filter) do
+      {:ok, true} ->
+        case Context.extension_settings(context, @id) do
+          %{"listChanged" => true} -> {:ok, %{@list_change_filter => true}}
+          _not_enabled -> {:ok, %{}}
+        end
+
+      {:ok, invalid} when not is_boolean(invalid) ->
+        {:error, Error.invalid_params("subscriptions/listen eventsListChanged must be a boolean")}
+
+      _not_requested ->
+        {:ok, %{}}
+    end
+  end
+
+  @doc false
+  @impl true
+  def shape_subscription_event(
+        %SubscriptionEvent{kind: :extension, payload: :list_changed},
+        subscription_id,
+        %Context{}
+      ) do
+    %{
+      "jsonrpc" => "2.0",
+      "method" => "notifications/events/list_changed",
+      "params" => %{"_meta" => %{@subscription_id_key => subscription_id}}
+    }
+  end
+
+  def shape_subscription_event(%SubscriptionEvent{}, _subscription_id, %Context{}), do: :drop
 
   @impl true
   def validate_operation(:list, _params, _context), do: :ok

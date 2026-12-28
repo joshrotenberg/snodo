@@ -61,6 +61,40 @@ defmodule Snodo.ExtensionAcceptanceTest do
     def shape_subscription_event(_event, _id, _context), do: :drop
   end
 
+  defmodule InitializeSubscriptionSettings do
+    use SnodoTest.TestExtensions.Definition,
+      id: "com.example/initialize-subscription",
+      name: "com.example/initialize-subscription",
+      version: "2025-11-25"
+
+    @impl true
+    def initialize_capability_name, do: "testSubscription"
+
+    @impl true
+    def server_settings(options), do: Keyword.fetch!(options, :settings)
+
+    @impl true
+    def validate_subscription_settings!(%{"stream" => true}, false) do
+      raise ArgumentError, "testSubscription requires a configured subscription_source"
+    end
+
+    def validate_subscription_settings!(_settings, _source_configured?), do: :ok
+  end
+
+  test "validates explicit settings and settings projected to initialize for an adapter" do
+    with_stream = %{"stream" => true}
+
+    for {explicit, projected} <- [{%{}, with_stream}, {with_stream, %{}}] do
+      assert_raise ArgumentError, ~r/testSubscription requires/, fn ->
+        TestFixtures.runtime(
+          protocols: [V2025_11_25],
+          extensions: [{InitializeSubscriptionSettings, settings: projected}],
+          capabilities: %{"extensions" => %{InitializeSubscriptionSettings.id() => explicit}}
+        )
+      end
+    end
+  end
+
   test "session extension filters cannot supply core fields even when omitted" do
     runtime =
       TestFixtures.runtime(

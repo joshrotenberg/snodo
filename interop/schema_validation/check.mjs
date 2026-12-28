@@ -141,7 +141,9 @@ async function exercise(mode) {
 
   try {
     await peer.initialize();
-    await call("server/discover", {});
+    const discovery = await call("server/discover", {});
+    assert.deepEqual(discovery.final.result.capabilities.extensions["io.modelcontextprotocol/events"],
+      { listChanged: true });
     const listed = await call("tools/list", {});
     const tool = listed.final.result.tools.find((entry) => entry.name === "schema_preview");
     assert.equal(tool.title, "Schema preview");
@@ -248,14 +250,27 @@ async function exercise(mode) {
     }
 
     const subscription = await call("subscriptions/listen", {
-      notifications: { toolsListChanged: true, resourceSubscriptions: ["schema://text"] },
+      notifications: { toolsListChanged: true, resourceSubscriptions: ["schema://text"], eventsListChanged: true },
+      _meta: { "io.modelcontextprotocol/clientCapabilities": {
+        extensions: { "io.modelcontextprotocol/events": {} },
+      } },
     });
     assert.deepEqual(subscription.messages.map((message) => message.method ?? "terminal"), [
       "notifications/subscriptions/acknowledged", "notifications/tools/list_changed",
-      "notifications/resources/updated", "terminal",
+      "notifications/resources/updated", "notifications/events/list_changed", "terminal",
     ]);
+    assert.equal(subscription.messages[0].params.notifications.eventsListChanged, true);
+    const listChange = subscription.messages[3];
+    assert.deepEqual(listChange, {
+      jsonrpc: "2.0",
+      method: "notifications/events/list_changed",
+      params: { _meta: { [subscriptionKey]: subscription.id } },
+    });
+    const invalidListChange = structuredClone(listChange);
+    invalidListChange.params._meta[subscriptionKey] = [];
+    assert.throws(() => validateEmission("subscriptions/listen", invalidListChange), /NotificationParams/);
     assert.equal(subscription.final.result._meta[subscriptionKey], subscription.id);
-    assert.equal(emissions, 38);
+    assert.equal(emissions, 39);
     assert.equal(operations, 32);
     return { transport: mode, operations, emissions, negativeControls, definitions: [...definitions].sort() };
   } finally { await peer.close(); }

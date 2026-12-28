@@ -43,6 +43,7 @@ Validates messages the real server emits against the official JSON Schema for 20
 
 ```sh
 ERL_FLAGS='+S 4:4' mix compile --warnings-as-errors
+(cd extensions/events && mix compile --warnings-as-errors)
 cd interop/schema_validation
 npm ci --ignore-scripts --no-audit --no-fund
 npm run check

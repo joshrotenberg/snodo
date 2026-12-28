@@ -58,6 +58,11 @@ defmodule Snodo.Extension do
   `shape_subscription_event/3`. The framework invokes these callbacks only for
   an installed, advertised, exact-version-compatible extension and retains
   per-extension filter ownership through the stream lifecycle.
+  Implement `validate_subscription_settings!/2` to validate advertised
+  subscription settings at runtime construction. Its arguments are the
+  settings and whether a subscription source is configured. Initialize
+  adapters validate both their runtime capability entry and projected
+  settings when they differ. Return `:ok` or raise `ArgumentError`.
 
   An extension whose `around_dispatch/4` answers `tools/call` for tools that
   are not in the router, as `Snodo.Proxy` does, can implement
@@ -112,6 +117,11 @@ defmodule Snodo.Extension do
   @callback missing_capability_error(method :: String.t(), Context.t()) ::
               Error.t() | :method_not_found
   @callback transport_policy(Snodo.Envelope.t(), Policy.t()) :: Policy.t()
+  @callback validate_subscription_settings!(
+              server_settings :: map(),
+              source_configured? :: boolean()
+            ) ::
+              :ok
   @callback subscription_filter(requested_filter :: map(), Context.t()) ::
               {:ok, accepted_filter :: map()} | {:error, Error.t()}
   # On initialize-era sessions this contributes fields to the server-created
@@ -134,6 +144,7 @@ defmodule Snodo.Extension do
                       around_dispatch: 4,
                       missing_capability_error: 2,
                       transport_policy: 2,
+                      validate_subscription_settings!: 2,
                       subscription_filter: 2,
                       session_subscription_filter: 1,
                       shape_subscription_event: 3,
