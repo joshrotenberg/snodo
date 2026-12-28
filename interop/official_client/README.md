@@ -73,10 +73,13 @@ their output as `official-client-acceptance`, including on check failures.
   and again after the worker advances its safe cursor. The fixture verifies
   that unsubscribe removes both the lease and its worker.
 - `check:events-server` runs `Snodo.Client` against the official TypeScript
-  server 2.6.0 and Node adapter 2.1.3. It checks discovery and the initial and
-  replay polls over stdio and loopback HTTP. The annotated event preserves a
-  Unicode argument through the HTTP mirror. The same poll without the
-  advertised schema returns `-32020`.
+  server 2.6.0 and Node adapter 2.1.3. It checks discovery, initial and replay
+  polls, and two concurrent push streams over stdio and loopback HTTP. The
+  annotated event preserves Unicode arguments through the HTTP mirror. The
+  same poll without the advertised schema returns `-32020`. The server
+  reports the targeted source release when HTTP closes its stream or stdio
+  sends cancellation with the original request ID. The surviving stream
+  receives a new event after the first source closes.
   [TypeScript SDK 2.6.0 Events server](https://github.com/modelcontextprotocol/typescript-sdk/blob/v2.6.0/docs/servers/events.md).
 
 Successful checks print JSON summaries. An assertion or process error fails the

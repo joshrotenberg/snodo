@@ -16,7 +16,9 @@ end
 {:ok, _apps} = Application.ensure_all_started(:snodo)
 
 alias Snodo.Client
+alias Snodo.Client.Subscription
 alias Snodo.Extensions.Events
+alias Snodo.Extensions.Events.Client, as: EventsClient
 
 {transport, target} =
   case System.argv() do
@@ -33,9 +35,10 @@ try do
   ["health.changed", "regional.changed"] =
     descriptors |> Enum.map(&Map.fetch!(&1, "name")) |> Enum.sort()
 
-  results =
+  poll =
     for descriptor <- descriptors do
-      %{"name" => name, "inputSchema" => schema, "delivery" => ["poll"]} = descriptor
+      %{"name" => name, "inputSchema" => schema, "delivery" => delivery} = descriptor
+      true = "poll" in delivery
       params = %{"name" => name, "arguments" => %{"region" => "Région 1"}}
 
       if transport == :http and name == "regional.changed" do
@@ -57,7 +60,76 @@ try do
       %{event: name, cursor: "after"}
     end
 
-  IO.puts(JSON.encode!(results))
+  descriptor = Enum.find(descriptors, &(&1["name"] == "regional.changed"))
+  ["poll", "push"] = Enum.sort(descriptor["delivery"])
+
+  {first_region, second_region} = {"Snodo Région", "Snodo 東"}
+
+  {:ok, first} =
+    EventsClient.open_push(client, descriptor, %{"region" => first_region}, cursor: "before")
+
+  {:ok, second} =
+    EventsClient.open_push(client, descriptor, %{"region" => second_region}, cursor: "before")
+
+  try do
+    first_id = first.id
+    second_id = second.id
+    true = first_id != second_id
+
+    for subscription <- [first, second] do
+      id = subscription.id
+
+      %{
+        "heartbeatMs" => 30_000,
+        "cursor" => "before",
+        "_meta" => %{"io.modelcontextprotocol/subscriptionId" => ^id}
+      } = subscription.accepted
+    end
+
+    {:notification, "notifications/events/event",
+     %{"eventId" => "poll-1", "cursor" => "after", "data" => %{"region" => ^first_region}}} =
+      Subscription.next(first, 5_000)
+
+    :ok = Subscription.close(first)
+
+    {:closed, {:error, %{__struct__: Snodo.Error, kind: :transport}}} =
+      Subscription.next(first, 1_000)
+
+    first_cancelled = if transport == :stdio, do: [first_id], else: []
+    both_cancelled = if transport == :stdio, do: [first_id, second_id], else: []
+
+    {:ok,
+     %{"structuredContent" => %{"released" => [^first_region], "cancelled" => ^first_cancelled}}} =
+      Client.call_tool(client, "stream-lifecycle", %{
+        "region" => first_region,
+        "advance" => second_region
+      })
+
+    {:notification, "notifications/events/event",
+     %{"eventId" => "poll-1", "cursor" => "after", "data" => %{"region" => ^second_region}}} =
+      Subscription.next(second, 5_000)
+
+    {:notification, "notifications/events/event",
+     %{"eventId" => "push-2", "cursor" => "advanced", "data" => %{"region" => ^second_region}}} =
+      Subscription.next(second, 5_000)
+
+    :ok = Subscription.close(second)
+
+    {:ok,
+     %{
+       "structuredContent" => %{
+         "released" => [^first_region, ^second_region],
+         "cancelled" => ^both_cancelled
+       }
+     }} = Client.call_tool(client, "stream-lifecycle", %{"region" => second_region})
+  after
+    :ok = Subscription.close(first)
+    :ok = Subscription.close(second)
+  end
+
+  {:ok, %{"events" => ^descriptors}} = Client.request(client, "events/list")
+  push = %{event: descriptor["name"], cursor: "advanced", heartbeat_ms: 30_000, completed: 2}
+  IO.puts(JSON.encode!(%{poll: poll, push: push}))
 after
   Client.close(client)
 end
