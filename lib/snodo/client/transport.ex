@@ -87,8 +87,12 @@ defmodule Snodo.Client.Transport do
   mirrors, and a `:decode` function. Apply the decoder to the stream phase
   (`:opening` or `:open`), the request ID, and each non-response frame.
   The decoder classifies frames belonging to the extension, including its
-  opening acknowledgement and terminal notification. The transport
-  handles JSON-RPC responses that match the request ID.
+  opening acknowledgement and terminal notification. A decoder only
+  classifies the supplied frame. The stdio connection calls it directly,
+  so it returns without waiting for messages or calling the client.
+  The transport handles JSON-RPC responses that match the request ID.
+  On stdio, the connection routes notifications by the subscription ID
+  in `params._meta["io.modelcontextprotocol/subscriptionId"]`.
 
   Failures of the connection itself are `%Snodo.Error{kind: :transport}`. Use
   `connection_error/2` (-32000) and `timeout_error/1` (-32001), the codes the
