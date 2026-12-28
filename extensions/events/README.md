@@ -42,21 +42,42 @@ descriptor needs a poll callback, a push source, or both.
   hide the descriptor from the catalog and answer delivery requests as unknown.
 - `poll.(request, context)` returns `{:ok, batch}` or
   `{:error, %Snodo.Error{}}`. The request has string keys `"name"`,
-  `"arguments"`, `"cursor"`, `"maxAgeMs"`, and `"maxEvents"`. For a null
-  cursor, return an empty `"events"` list and a fresh cursor at the current
-  position. The extension gives `"maxAgeMs"` a nil value in this case.
-  For replay, honor `"maxAgeMs"` when present and return at most
-  `"maxEvents"` entries. Advance the string cursor to the position through
-  the returned page, and set `"hasMore"` when entries remain. Set
-  `"truncated"` when the saved position has expired. The extension also
-  filters timestamps below the replay floor and marks those batches as
-  truncated. Keep cursors scoped
-  to the caller, event name and arguments so they can be interpreted safely
-  when the same source serves multiple subscriptions.
-- A batch has `"cursor"` and `"events"`. Each event has a stable string
+  `"arguments"`, `"cursor"`, `"maxAgeMs"`, and `"maxEvents"`. Return at most
+  `"maxEvents"` entries.
+- A batch returns `"events"` and a cursor according to its replay policy.
+  Each event has a stable string
   `"eventId"`, an ISO 8601 `"timestamp"` with an offset, and object-valued
   `"data"`. The extension sets the name from the descriptor. The batch
   may include `"hasMore"`, `"truncated"`, and `"nextPollMs"`.
+
+### Polling with replay
+
+Use `poll: &MyApp.Events.poll/2` for polling with replay. On a null request
+cursor, return an empty `"events"` list and a fresh string cursor at the
+current position. Snodo supplies nil for `"maxAgeMs"` in this case.
+
+On replay, honor `"maxAgeMs"` when present and advance the string cursor
+through the returned page. Set `"hasMore"` when entries remain and
+`"truncated"` when the saved position has expired. Snodo also filters
+timestamps below the replay floor and marks those batches as truncated.
+Keep cursors scoped to the caller, event name, and arguments.
+
+### Polling without replay
+
+Configure `poll: {:live, &MyApp.Events.poll/2}` for a source that delivers
+events as they happen. Snodo supplies nil for `"cursor"` and `"maxAgeMs"`
+regardless of the requested replay position and age. Return nil or omit
+`"cursor"` in the batch. The response carries a null cursor. A live batch
+can set `"hasMore"` to ask the client to drain queued events, and its
+`"truncated"` flag stays false.
+
+The callback owns the poll lease. Key it by the authorized principal, event
+name, and subscription arguments. Return an empty batch when starting or
+restarting an expired lease, then deliver only events that arrived since it
+started. Bound the lease lifetime and queued data, and serialize concurrent
+polls that share a lease. Use `"nextPollMs"` to give clients time to poll again
+before the lease expires. Snodo runs the event's authorization callback on
+each poll.
 
 ## Polling from Snodo.Client
 
@@ -79,7 +100,8 @@ params = %{"name" => event["name"], "arguments" => %{"region" => "Région 1"}}
   )
 ```
 
-Save `batch["cursor"]` and pass it as `"cursor"` on the next poll.
+Save a string `batch["cursor"]` and pass it as `"cursor"` on the next poll.
+With a null cursor, continue polling with an omitted or null cursor.
 
 ## Push from Snodo.Client
 
@@ -426,4 +448,5 @@ safe range. The event's schema still applies to the argument. A malformed
 header or a missing or mismatched required mirror returns HTTP 400 with
 `-32020`. Polls use JSON and push streams use SSE.
 Stdio and direct requests use the arguments in the request body.
-Polling uses a replay source with string cursors.
+Polling uses string replay cursors by default. Live polling uses
+application-owned leases.

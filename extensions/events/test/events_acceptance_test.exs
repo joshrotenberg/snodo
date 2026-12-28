@@ -196,6 +196,101 @@ defmodule Snodo.Extensions.EventsAcceptanceTest do
              })
   end
 
+  test "live HTTP polls can deliver through source-owned leases without replay cursors" do
+    leases = start_supervised!({Agent, fn -> %{} end})
+    old_at = "2000-01-01T00:00:00Z"
+
+    source = fn request, context ->
+      %{
+        "name" => name,
+        "arguments" => %{"region" => region} = arguments,
+        "cursor" => nil,
+        "maxAgeMs" => nil,
+        "maxEvents" => 1
+      } = request
+
+      key = {context.auth, name, arguments}
+
+      count =
+        Agent.get_and_update(leases, fn polls ->
+          count = Map.get(polls, key, 0)
+          {count, Map.put(polls, key, count + 1)}
+        end)
+
+      event = %{
+        @occurrence
+        | "eventId" => "#{context.auth.sub}:#{region}:#{count}",
+          "timestamp" => old_at
+      }
+
+      {:ok, %{"events" => if(count in [1, 2], do: [event], else: []), "hasMore" => count == 1}}
+    end
+
+    runtime = runtime(events: [definition("counter", poll: {:live, source})], max_events: 1)
+
+    requests =
+      for {principal, region} <- [{"first", "west"}, {"second", "west"}, {"first", "east"}] do
+        params = %{
+          "name" => "counter",
+          "arguments" => %{"region" => region},
+          "maxEvents" => 10
+        }
+
+        assert %{status: 200, body: body} =
+                 http_poll(runtime, [{"mcp-name", "counter"}], params, %{sub: principal})
+
+        assert %{"result" => %{"events" => [], "cursor" => nil, "truncated" => false}} =
+                 JSON.decode!(body)
+
+        {principal, region, params}
+      end
+
+    for {principal, region, params} <- requests do
+      first_page =
+        if region == "east",
+          do: Map.merge(params, %{"cursor" => "old", "maxAgeMs" => 1}),
+          else: Map.put(params, "cursor", nil)
+
+      for {page, request_params, more?} <- [
+            {1, first_page, true},
+            {2, params, false}
+          ] do
+        id = "#{principal}:#{region}:#{page}"
+
+        assert %{status: 200, body: body} =
+                 http_poll(runtime, [{"mcp-name", "counter"}], request_params, %{sub: principal})
+
+        assert %{
+                 "result" => %{
+                   "events" => [%{"eventId" => ^id, "name" => "counter", "timestamp" => ^old_at}],
+                   "cursor" => nil,
+                   "truncated" => false,
+                   "hasMore" => ^more?
+                 }
+               } = JSON.decode!(body)
+      end
+
+      assert %{status: 200, body: quiet} =
+               http_poll(runtime, [{"mcp-name", "counter"}], params, %{sub: principal})
+
+      assert %{"result" => %{"events" => [], "cursor" => nil, "truncated" => false}} =
+               JSON.decode!(quiet)
+    end
+  end
+
+  test "live poll sources cannot return a replay cursor or report a replay gap" do
+    for batch <- [
+          %{"events" => [], "cursor" => "next"},
+          %{"events" => [], "cursor" => nil, "truncated" => true}
+        ] do
+      source = fn _, _ -> {:ok, batch} end
+      runtime = runtime(events: [definition("counter", poll: {:live, source})])
+
+      assert %{"error" => %{"code" => -32_603, "message" => "Invalid Events poll batch"}} =
+               dispatch(runtime, "events/poll", %{"name" => "counter"})
+    end
+  end
+
   test "checks visibility, authorization and validity before reading the source" do
     receiver = self()
     should_not_read = fn _request, _context -> send(receiver, :source_read) end
@@ -239,6 +334,7 @@ defmodule Snodo.Extensions.EventsAcceptanceTest do
 
   test "returns an internal error for an over-limit or invalid batch" do
     batches = [
+      %{"events" => [], "cursor" => nil},
       %{"events" => [@occurrence, @occurrence], "cursor" => "next"},
       %{"events" => [put_in(@occurrence, ["data", "count"], "bad")], "cursor" => "next"},
       %{"events" => [put_in(@occurrence, ["data", "unvalidated"], <<255>>)], "cursor" => "next"},
