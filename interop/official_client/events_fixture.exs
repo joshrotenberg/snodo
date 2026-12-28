@@ -55,7 +55,7 @@ defmodule EventsFixture do
     def check(_request, principal), do: {:ok, principal}
   end
 
-  def runtime(extension) do
+  def runtime(extension \\ extension()) do
     Snodo.Server.Runtime.new(
       router: Snodo.Router.new(),
       protocols: [Snodo.Protocol.V2026_07_28],
@@ -65,11 +65,15 @@ defmodule EventsFixture do
   end
 
   def extension do
+    {:ok, leases} = Agent.start_link(fn -> %{} end)
+
     Snodo.Extensions.Events.extension(
       events: [
         {descriptor("counter.changed"),
          [authorize: &authorize/2, visible?: &visible?/1, push: {__MODULE__, []}]},
-        {descriptor("health.changed"), [authorize: &authorize/2, poll: &poll/2]}
+        {descriptor("health.changed"), [authorize: &authorize/2, poll: &poll/2]},
+        {descriptor("live.changed"),
+         [authorize: &authorize/2, poll: {:live, &live_poll(&1, &2, leases)}]}
       ]
     )
   end
@@ -264,6 +268,26 @@ defmodule EventsFixture do
     {:ok, %{"events" => [], "cursor" => cursor || "before", "nextPollMs" => 30_000}}
   end
 
+  defp live_poll(%{"arguments" => %{"region" => region} = arguments}, context, leases) do
+    key = {context.auth, arguments}
+
+    position =
+      Agent.get_and_update(leases, fn positions ->
+        position = Map.get(positions, key, 0)
+        {position, Map.put(positions, key, position + 1)}
+      end)
+
+    {events, more?, interval} =
+      case position do
+        0 -> {[], false, 1_000}
+        1 -> {[occurrence("live-1", region)], true, 60_000}
+        2 -> {[occurrence("live-2", region)], false, 60_000}
+        _ -> {[], false, 60_000}
+      end
+
+    {:ok, %{"events" => events, "cursor" => nil, "hasMore" => more?, "nextPollMs" => interval}}
+  end
+
   @impl true
   def open(%{"arguments" => %{"region" => region}, "cursor" => cursor}, context, _opts) do
     live? = is_nil(cursor)
@@ -336,8 +360,6 @@ defmodule EventsFixture do
   end
 end
 
-runtime = EventsFixture.runtime(EventsFixture.extension())
-
 case System.argv() do
   ["--webhook"] ->
     IO.puts(JSON.encode!(EventsFixture.webhook_messages()))
@@ -346,12 +368,12 @@ case System.argv() do
     :ok = EventsFixture.webhook_routes(String.to_integer(port))
 
   ["--stdio"] ->
-    :ok = Snodo.Transport.Stdio.serve(runtime, max_subscriptions: 1)
+    :ok = Snodo.Transport.Stdio.serve(EventsFixture.runtime(), max_subscriptions: 1)
 
   ["--http"] ->
     {:ok, listener} =
       Snodo.Transport.StreamableHTTP.Server.start_link(
-        runtime: runtime,
+        runtime: EventsFixture.runtime(),
         port: 0,
         max_subscriptions: 1
       )
@@ -367,7 +389,10 @@ case System.argv() do
       Bandit.start_link(
         plug:
           {Snodo.Transport.Plug,
-           runtime: runtime, executor: executor, disconnect_probe_ms: 10, max_subscriptions: 1},
+           runtime: EventsFixture.runtime(),
+           executor: executor,
+           disconnect_probe_ms: 10,
+           max_subscriptions: 1},
         ip: {127, 0, 0, 1},
         port: 0,
         startup_log: false

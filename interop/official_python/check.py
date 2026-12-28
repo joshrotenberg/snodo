@@ -34,8 +34,11 @@ class EventPollParams(types.RequestParams):
 
 
 class EventBatch(types.Result):
-    cursor: str
+    cursor: str | None
     events: list[dict]
+    hasMore: bool
+    nextPollMs: int
+    truncated: bool
 
 
 EVENTS_LIST = Method("events/list", types.RequestParams, EventCatalog)
@@ -226,6 +229,7 @@ async def events(transport: str):
             assert sorted((entry["name"], entry["delivery"]) for entry in catalog.events) == [
                 ("counter.changed", ["push"]),
                 ("health.changed", ["poll"]),
+                ("live.changed", ["poll"]),
             ]
 
             request = EventPollParams(name="health.changed", arguments={"region": EVENT_REGION})
@@ -238,7 +242,22 @@ async def events(transport: str):
             assert event["eventId"] == "polled"
             assert event["name"] == request.name
             assert event["data"] == {"region": EVENT_REGION}
-            return {"transport": transport, "cursor": batch.cursor, "events": len(batch.events)}
+            request = EventPollParams(name="live.changed", arguments={"region": EVENT_REGION})
+            pages = [([], False, 1000), (["live-1"], True, 60_000), (["live-2"], False, 60_000)]
+            for ids, more, interval in pages:
+                live = await client.request(EVENTS_POLL, request)
+                assert live.cursor is None and live.hasMore == more and not live.truncated
+                assert live.nextPollMs == interval
+                assert [item["eventId"] for item in live.events] == ids
+                for item in live.events:
+                    assert item["name"] == request.name and item["data"] == {"region": EVENT_REGION}
+
+            return {
+                "transport": transport,
+                "cursor": batch.cursor,
+                "events": len(batch.events),
+                "live_poll": ["live-1", "live-2"],
+            }
 
 
 async def main():

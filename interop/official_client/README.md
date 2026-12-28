@@ -59,10 +59,11 @@ their output as `official-client-acceptance`, including on check failures.
   [TypeScript SDK 2.6.0 OAuth flow](https://github.com/modelcontextprotocol/typescript-sdk/blob/v2.6.0/docs/clients/oauth.md#finish-the-flow-from-the-callback).
 - `check:events` uses the SDK's `EventsClientExtension` for catalog discovery,
   poll and push delivery, cursor reset, and cancellation over stdio, native
-  HTTP, and Plug on Bandit. It verifies that a replacement stream can use the
-  released subscription slot, start at the current position with a null
-  cursor, and receive a distinct live event. Exceeding capacity returns the SDK's
-  `resourceExhausted` error. The HTTP checks observe the SDK's `Mcp-Name` and
+  HTTP, and Plug on Bandit. The live poll uses a null cursor and drains two
+  event pages before the regular polling interval. A replacement push stream
+  can use the released subscription slot, start at the current position with
+  a null cursor, and receive a distinct live event. Exceeding capacity returns
+  the SDK's `resourceExhausted` error. The HTTP checks observe the SDK's `Mcp-Name` and
   Unicode `Mcp-Param-Region` headers and send separate requests to verify that
   delayed header and authorization refusals use JSON responses. The fixture
   emits heartbeats while idle so Plug can detect a cancelled response on its
