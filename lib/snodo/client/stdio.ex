@@ -51,8 +51,8 @@ defmodule Snodo.Client.Stdio do
   need not be the request whose handler logged. A message that arrives while
   no such request is in flight is dropped.
 
-  A `subscriptions/listen` request opened with `Snodo.Client.listen/3` shares
-  the connection with ordinary requests. The connection process correlates
+  Core subscriptions and extension request streams share the connection
+  with ordinary requests. The connection process correlates
   the acknowledgement, the events, and the terminal response by the
   subscription ID (the request ID, carried in each notification's
   `_meta["io.modelcontextprotocol/subscriptionId"]`), delivers the events to
@@ -140,11 +140,16 @@ defmodule Snodo.Client.Stdio do
   # connection process delivers the stream to the owner on its own.
   @impl Transport
   def listen(pid, message, opts) when is_pid(pid) and is_map(message) do
+    open_stream(pid, message, Keyword.put(opts, :decode, &decode_listen_frame/3))
+  end
+
+  @impl Transport
+  def open_stream(pid, message, opts) when is_pid(pid) and is_map(message) do
     reply_to = Process.alias()
     monitor = Process.monitor(pid)
 
     try do
-      case submit(pid, {:listen, message, reply_to, opts}) do
+      case submit(pid, {:open_stream, message, reply_to, opts}) do
         :ok ->
           receive do
             {^reply_to, {:acknowledged, accepted}} ->
@@ -226,11 +231,11 @@ defmodule Snodo.Client.Stdio do
     {:reply, write(state.port, message), state}
   end
 
-  def handle_call({:listen, _message, _reply_to, _opts}, _from, %{closed: %Error{}} = state) do
+  def handle_call({:open_stream, _message, _reply_to, _opts}, _from, %{closed: %Error{}} = state) do
     {:reply, {:error, state.closed}, state}
   end
 
-  def handle_call({:listen, %{"id" => id} = message, reply_to, opts}, _from, state) do
+  def handle_call({:open_stream, %{"id" => id} = message, reply_to, opts}, _from, state) do
     case write(state.port, message) do
       :ok ->
         owner = Keyword.fetch!(opts, :owner)
@@ -241,8 +246,9 @@ defmodule Snodo.Client.Stdio do
           ref: ref,
           owner_monitor: owner_monitor,
           buffer: Buffer.new(owner, ref, opts),
+          decode: Keyword.fetch!(opts, :decode),
           awaiting:
-            start_timer(%{reply_to: reply_to, deadline: Deadline.new(opts)}, {:listen, id})
+            start_timer(%{reply_to: reply_to, deadline: Deadline.new(opts)}, {:open_stream, id})
         }
 
         state =
@@ -338,12 +344,10 @@ defmodule Snodo.Client.Stdio do
 
   def handle_info({:EXIT, port, _reason}, %{port: port} = state), do: {:noreply, state}
 
-  def handle_info({:request_timeout, {:listen, id}, tag}, state) do
+  def handle_info({:request_timeout, {:open_stream, id}, tag}, state) do
     case state.subscriptions do
       %{^id => %{awaiting: %{timer: {_timer, ^tag}} = awaiting}} ->
-        deliver(awaiting, {:response, {:error, Deadline.error(awaiting.deadline)}})
-        _result = write(state.port, cancellation(id, "Request timed out"))
-        {:noreply, remove_subscription(state, id)}
+        {:noreply, timeout_subscription(state, id, awaiting)}
 
       _other ->
         {:noreply, state}
@@ -487,9 +491,10 @@ defmodule Snodo.Client.Stdio do
         complete(state, id, response)
 
       {:ok,
-       %{"method" => method, "params" => %{"_meta" => %{@subscription_id_key => id}} = params}}
-      when is_map_key(state.subscriptions, id) ->
-        subscription_notification(state, id, method, params)
+       %{"method" => method, "params" => %{"_meta" => %{@subscription_id_key => id}}} =
+           notification}
+      when is_binary(method) and is_map_key(state.subscriptions, id) ->
+        subscription_notification(state, id, notification)
 
       {:ok,
        %{"method" => "notifications/progress", "params" => %{"progressToken" => token} = params}}
@@ -547,70 +552,121 @@ defmodule Snodo.Client.Stdio do
   defp error_response(id, %Error{} = error),
     do: %{"jsonrpc" => "2.0", "id" => id, "error" => Error.to_json_rpc(error)}
 
-  # The acknowledgement answers the waiting listen/3 call; anything else on
-  # the stream after it is an event. An event before the acknowledgement is
-  # queued for the owner all the same.
-  defp subscription_notification(state, id, @acknowledgement, params) do
+  defp decode_listen_frame(:opening, _id, %{
+         "method" => @acknowledgement,
+         "params" => %{"notifications" => accepted}
+       })
+       when is_map(accepted),
+       do: {:acknowledge, accepted}
+
+  defp decode_listen_frame(:opening, _id, %{"method" => @acknowledgement, "params" => params}) do
+    {:error,
+     Transport.connection_error("The server sent an invalid subscription acknowledgement", params)}
+  end
+
+  defp decode_listen_frame(:open, _id, %{"method" => @acknowledgement}), do: :ignore
+
+  defp decode_listen_frame(_phase, _id, %{"method" => method, "params" => params}),
+    do: {:notification, method, params}
+
+  defp subscription_notification(state, id, notification) do
     entry = Map.fetch!(state.subscriptions, id)
 
-    case {entry.awaiting, params} do
-      {nil, _params} ->
+    cond do
+      Buffer.terminal?(entry.buffer) ->
         state
 
-      {awaiting, %{"notifications" => accepted}} when is_map(accepted) ->
-        cancel_timer(awaiting)
-        deliver(awaiting, {:acknowledged, accepted})
-        put_subscription(state, id, %{entry | awaiting: nil})
+      opening_expired?(entry.awaiting) ->
+        timeout_subscription(state, id, entry.awaiting)
 
-      {awaiting, _invalid} ->
-        cancel_timer(awaiting)
+      true ->
+        frame = decode_subscription_frame(entry, id, notification)
 
-        error =
-          Transport.connection_error(
-            "The server sent an invalid subscription acknowledgement",
-            params
-          )
-
-        deliver(awaiting, {:response, {:error, error}})
-        _result = write(state.port, cancellation(id, "Invalid acknowledgement"))
-        remove_subscription(state, id)
+        if opening_expired?(entry.awaiting),
+          do: timeout_subscription(state, id, entry.awaiting),
+          else: subscription_frame(state, id, entry, frame)
     end
   end
 
-  defp subscription_notification(state, id, method, params) do
-    entry = Map.fetch!(state.subscriptions, id)
-    buffer = Buffer.push(entry.buffer, {:notification, method, params})
-    put_subscription(state, id, %{entry | buffer: buffer})
+  defp decode_subscription_frame(entry, id, notification) do
+    phase = if entry.awaiting, do: :opening, else: :open
+    entry.decode.(phase, id, notification)
+  catch
+    kind, reason ->
+      {:error, Transport.connection_error("The stdio stream decoder failed", {kind, reason})}
+  end
+
+  defp subscription_frame(state, _id, _entry, :ignore), do: state
+
+  defp subscription_frame(state, id, %{awaiting: awaiting} = entry, {:acknowledge, accepted})
+       when not is_nil(awaiting) and is_map(accepted) do
+    cancel_timer(awaiting)
+    deliver(awaiting, {:acknowledged, accepted})
+    put_subscription(state, id, %{entry | awaiting: nil})
+  end
+
+  defp subscription_frame(state, id, entry, {:notification, method, params} = frame)
+       when is_binary(method) and is_map(params) do
+    put_subscription(state, id, %{entry | buffer: Buffer.push(entry.buffer, frame)})
+  end
+
+  defp subscription_frame(state, id, _entry, {:terminate, method, params, %Error{} = error})
+       when is_binary(method) and is_map(params) do
+    end_subscription(state, id, {:error, error}, {:notification, method, params})
+  end
+
+  defp subscription_frame(state, id, entry, {:error, %Error{} = error}) do
+    reason = if entry.awaiting, do: "Invalid acknowledgement", else: "Invalid subscription frame"
+    _result = write(state.port, cancellation(id, reason))
+    end_subscription(state, id, {:error, error})
+  end
+
+  defp subscription_frame(state, id, entry, other) do
+    error =
+      Transport.connection_error("The extension decoder returned an invalid stream frame", other)
+
+    subscription_frame(state, id, entry, {:error, error})
+  end
+
+  defp opening_expired?(nil), do: false
+
+  defp opening_expired?(%{deadline: deadline}), do: Deadline.remaining(deadline) == 0
+
+  defp timeout_subscription(state, id, awaiting) do
+    cancel_timer(awaiting)
+    deliver(awaiting, {:response, {:error, Deadline.error(awaiting.deadline)}})
+    _result = write(state.port, cancellation(id, "Request timed out"))
+    remove_subscription(state, id)
   end
 
   defp subscription_response(state, id, response) do
-    case Map.fetch!(state.subscriptions, id) do
-      %{awaiting: nil} ->
-        end_subscription(state, id, Response.terminal(response))
+    %{awaiting: awaiting} = Map.fetch!(state.subscriptions, id)
 
-      %{awaiting: awaiting} ->
-        cancel_timer(awaiting)
-
-        error =
-          case Response.terminal(response) do
-            {:error, error} ->
-              error
-
-            :complete ->
+    if opening_expired?(awaiting) do
+      timeout_subscription(state, id, awaiting)
+    else
+      reason =
+        case {awaiting, Response.terminal(response)} do
+          {%{}, :complete} ->
+            error =
               Transport.connection_error(
                 "The server ended the subscription before acknowledging it",
                 response
               )
-          end
 
-        deliver(awaiting, {:response, {:error, error}})
-        remove_subscription(state, id)
+            {:error, error}
+
+          {_awaiting, reason} ->
+            reason
+        end
+
+      end_subscription(state, id, reason)
     end
   end
 
   # The server has finished; the entry stays until the owner has taken the
   # queued events and the terminal message.
-  defp end_subscription(state, id, close_reason) do
+  defp end_subscription(state, id, close_reason, notification \\ nil) do
     entry = Map.fetch!(state.subscriptions, id)
 
     if entry.awaiting do
@@ -618,7 +674,8 @@ defmodule Snodo.Client.Stdio do
       deliver(entry.awaiting, {:response, {:error, closed_before_acknowledgement(close_reason)}})
       remove_subscription(state, id)
     else
-      put_subscription(state, id, %{entry | buffer: Buffer.close(entry.buffer, close_reason)})
+      buffer = Buffer.close(entry.buffer, close_reason, notification)
+      put_subscription(state, id, %{entry | buffer: buffer})
     end
   end
 
