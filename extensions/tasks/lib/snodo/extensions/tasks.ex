@@ -122,11 +122,7 @@ defmodule Snodo.Extensions.Tasks do
 
   @impl true
   def dispatch(:tasks_get, %{"taskId" => task_id}, %Context{} = context) do
-    with {:ok, store} <- fetch_store(context),
-         {:ok, access} <- authorize(store, context, {:get, task_id}),
-         {:ok, snapshot} <- fetch_task(store, task_id, access) do
-      {:ok, Result.raw(snapshot.task)}
-    end
+    with {:ok, task} <- read_task(context, task_id, @id), do: {:ok, Result.raw(task)}
   end
 
   def dispatch(
@@ -148,6 +144,17 @@ defmodule Snodo.Extensions.Tasks do
          {:ok, runner} <- fetch_runner(context),
          :ok <- normalize_runner_mutation(Runner.cancel(runner, task_id, access)) do
       {:ok, Result.raw(%{})}
+    end
+  end
+
+  @doc false
+  @spec read_task(Context.t(), String.t(), String.t()) ::
+          {:ok, ProtocolTask.t()} | {:error, Error.t()}
+  def read_task(%Context{} = context, task_id, extension_id) do
+    with {:ok, store} <- fetch_store(context, extension_id),
+         {:ok, access} <- authorize(store, context, {:get, task_id}),
+         {:ok, snapshot} <- fetch_task(store, task_id, access) do
+      {:ok, snapshot.task}
     end
   end
 
@@ -487,9 +494,9 @@ defmodule Snodo.Extensions.Tasks do
     %{context | extension_options: options}
   end
 
-  defp task_options(%Context{} = context) do
+  defp task_options(%Context{} = context, extension_id \\ @id) do
     context.extension_options
-    |> Map.get(@id, %{})
+    |> Map.get(extension_id, %{})
     |> normalize_options()
   end
 
@@ -497,8 +504,8 @@ defmodule Snodo.Extensions.Tasks do
   defp normalize_options(options) when is_map(options), do: options
   defp normalize_options(_invalid), do: %{}
 
-  defp fetch_store(context) do
-    case Map.fetch(task_options(context), :store) do
+  defp fetch_store(context, extension_id \\ @id) do
+    case Map.fetch(task_options(context, extension_id), :store) do
       {:ok, store} ->
         try do
           {:ok, Store.validate_ref!(store)}
@@ -655,7 +662,9 @@ defmodule Snodo.Extensions.Tasks do
   defp read_clock(_invalid),
     do: {:error, Error.internal("Task clock must be an arity-0 function")}
 
-  defp validate_task_id(params) do
+  @doc false
+  @spec validate_task_id(map()) :: :ok | {:error, Error.t()}
+  def validate_task_id(params) do
     case Map.fetch(params, "taskId") do
       {:ok, task_id} when is_binary(task_id) and task_id != "" ->
         check_task_id_size(task_id)

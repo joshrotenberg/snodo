@@ -33,6 +33,7 @@ defmodule Snodo.Extension.Registry do
     shape_error: 2
   ]
 
+  @initialize_core_capabilities ~w(tools prompts resources completions logging experimental extensions)
   @extension_id ~r/^(?:(?:[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?)(?:\.(?:[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?))*\/)(?:[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)$/
 
   @type extension_options :: keyword() | map()
@@ -46,11 +47,19 @@ defmodule Snodo.Extension.Registry do
           routes: %{optional({String.t(), String.t()}) => Route.t()},
           versions_by_id: %{optional(String.t()) => MapSet.t(String.t())},
           options_by_id: %{optional(String.t()) => extension_options()},
+          initialize_capabilities: %{optional(String.t()) => {String.t(), map()}},
           ordered_ids: [String.t()]
         }
 
-  @enforce_keys [:by_id, :routes, :versions_by_id, :options_by_id, :ordered_ids]
-  defstruct [:by_id, :routes, :versions_by_id, :options_by_id, :ordered_ids]
+  @enforce_keys [
+    :by_id,
+    :routes,
+    :versions_by_id,
+    :options_by_id,
+    :initialize_capabilities,
+    :ordered_ids
+  ]
+  defstruct @enforce_keys
 
   @doc false
   @spec new([entry()], ProtocolRegistry.t()) :: t()
@@ -68,6 +77,7 @@ defmodule Snodo.Extension.Registry do
       routes: %{},
       versions_by_id: %{},
       options_by_id: %{},
+      initialize_capabilities: %{},
       ordered_ids: []
     }
   end
@@ -87,10 +97,20 @@ defmodule Snodo.Extension.Registry do
   @spec default_advertisement(t()) :: %{optional(String.t()) => map()}
   def default_advertisement(%__MODULE__{} = registry) do
     Map.new(registry.ordered_ids, fn id ->
-      module = Map.fetch!(registry.by_id, id)
-      options = Map.fetch!(registry.options_by_id, id)
-      {id, server_settings(module, options)}
+      {id, default_settings(registry, id)}
     end)
+  end
+
+  defp default_settings(registry, id) do
+    case registry.initialize_capabilities do
+      %{^id => {_name, settings}} ->
+        settings
+
+      _other ->
+        module = Map.fetch!(registry.by_id, id)
+        options = Map.fetch!(registry.options_by_id, id)
+        server_settings(module, options)
+    end
   end
 
   defp server_settings(Snodo.Extension.Declared, settings), do: settings
@@ -389,6 +409,26 @@ defmodule Snodo.Extension.Registry do
     end
   end
 
+  @doc false
+  @spec project_initialize_capabilities(t(), map()) :: map()
+  def project_initialize_capabilities(%__MODULE__{} = registry, capabilities) do
+    Enum.reduce(registry.initialize_capabilities, capabilities, &project_initialize_capability/2)
+  end
+
+  defp project_initialize_capability({id, {name, settings}}, %{"extensions" => extensions} = caps)
+       when is_map_key(extensions, id) do
+    remaining = Map.delete(extensions, id)
+
+    caps =
+      if map_size(remaining) == 0,
+        do: Map.delete(caps, "extensions"),
+        else: Map.put(caps, "extensions", remaining)
+
+    Map.put(caps, name, settings)
+  end
+
+  defp project_initialize_capability(_capability, caps), do: caps
+
   # A declared extension has no methods: it is advertised with its server
   # settings, negotiates to the client's settings, and applies to every
   # enabled protocol version.
@@ -434,9 +474,12 @@ defmodule Snodo.Extension.Registry do
             "extension #{inspect(id)} must declare at least one Snodo.Extension.Method"
     end
 
+    initialize_capabilities = initialize_capabilities!(registry, extension, id, methods, options)
+
     registry = %{
       registry
-      | by_id: Map.put(registry.by_id, id, extension),
+      | initialize_capabilities: initialize_capabilities,
+        by_id: Map.put(registry.by_id, id, extension),
         options_by_id: Map.put(registry.options_by_id, id, options),
         ordered_ids: registry.ordered_ids ++ [id]
     }
@@ -444,6 +487,26 @@ defmodule Snodo.Extension.Registry do
     Enum.reduce(methods, registry, fn method, acc ->
       register_method(acc, id, extension, method, protocol_registry)
     end)
+  end
+
+  defp initialize_capabilities!(registry, extension, id, methods, options) do
+    capabilities = registry.initialize_capabilities
+
+    if function_exported?(extension, :initialize_capability_name, 0) do
+      name = extension.initialize_capability_name()
+      taken? = Enum.any?(capabilities, fn {_id, {existing, _settings}} -> existing == name end)
+
+      unless is_binary(name) and name != "" and String.valid?(name) and
+               name not in @initialize_core_capabilities and not taken? and
+               Enum.all?(methods, &(&1.protocol_version == "2025-11-25")) do
+        raise ArgumentError,
+              "extension #{inspect(id)} must declare a unique initialize capability for 2025-11-25"
+      end
+
+      Map.put(capabilities, id, {name, server_settings(extension, options)})
+    else
+      capabilities
+    end
   end
 
   defp register_method(registry, id, extension, %Method{} = method, protocol_registry) do

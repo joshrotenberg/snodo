@@ -81,9 +81,22 @@ MCP_PORT=3001 mix run ../fixture_server.exs
   input size, and `taskId` lengths, described under [Limits](#limits);
 - client helpers on `Snodo.Client`, described under [Client](#client).
 
-Removed v1 methods (`tasks/list`, `tasks/result`) remain method-not-found. The
-legacy `tools/call.params.task` hint is tolerated and ignored. There is no
-legacy `capabilities.tasks` or `tools/list` task-support decoration.
+On 2026-07-28, `tasks/list` and `tasks/result` return method-not-found.
+
+### Reads over 2025-11-25
+
+Install `{Snodo.Extensions.Tasks.Legacy, store: store_ref}` on a runtime
+that enables 2025-11-25, and give its transport `sessions: true`. Use the
+same store reference as the modern Tasks extension or supply an existing
+store. The legacy session advertises `"tasks": {}` during initialization
+and serves `tasks/get` and `tasks/result` for callers authorized by the
+store's scope policy. Create tasks through the modern extension. Array
+and scalar structured results keep their JSON text content on this dialect.
+
+A pending result is read from the store every 100 ms until the task settles
+or the transport cancels the request. The transport's `:request_timeout`
+defaults to 30 seconds and sends JSON-RPC -32603 on expiry. Cancelling the
+request stops waiting and the task can continue independently.
 
 ## Application setup
 

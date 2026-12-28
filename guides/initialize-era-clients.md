@@ -56,16 +56,17 @@ object. A tool whose input or output schema is not an object is left out of
 dialect is enabled. The 2026-07-28 dialect still lists and calls them.
 Execution errors retain readable content with isError; protocol errors
 remain JSON-RPC errors. Request-bound progress can use SSE; cancellation retains
-the executor's authenticated isolation. Tasks are not implemented. Clients may
-not send `inputResponses` or `requestState`: on a session the server supplies
-them itself.
+the executor's authenticated isolation. The server supplies `inputResponses`
+and `requestState` on a session. For Tasks reads on 2025-11-25, install
+`Snodo.Extensions.Tasks.Legacy` from the Tasks package and enable sessions.
+The adapter reads existing tasks through `tasks/get` and `tasks/result`.
 
 Configured capabilities must be implemented by at least one enabled profile.
 `listChanged` and `subscribe` (with a configured `subscription_source`) are
 advertised by `server/discover` for 2026-07-28, and in the `initialize` result
 only to a client that gets a session; a sessionless client never receives
-those notifications. A surface no enabled dialect implements, such as `tasks`
-on an initialize-era-only runtime, still raises at startup.
+those notifications. Installing the modern Tasks extension requires the
+2026-07-28 dialect. The separate legacy adapter targets 2025-11-25.
 
 ## Sessions
 
