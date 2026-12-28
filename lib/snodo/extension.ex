@@ -25,6 +25,14 @@ defmodule Snodo.Extension do
   extension. `Snodo.Context.extensions` records the result of successful
   negotiation.
 
+  An MCP 2025-11-25 initialize-capability adapter can return `"task"` from
+  `initialize_tool_parameter/1` to own that `tools/call` parameter. Return
+  `nil` to leave task-augmented calls disabled. The owner can contribute
+  fields to visible legacy tool definitions with
+  `initialize_tool_fields/2`. An augmented call runs through the usual
+  middleware. A wire result from that call is validated and shaped by its
+  owner through `shape_initialize_tool_result/2`.
+
   An optional `around_dispatch/4` callback can wrap core
   protocol execution for an advertised, exact-version-compatible extension.
   Its continuation accepts a request context, allowing middleware to pass a
@@ -82,6 +90,10 @@ defmodule Snodo.Extension do
   @callback id() :: String.t()
   @callback server_settings(options :: keyword() | map()) :: map()
   @callback initialize_capability_name() :: String.t()
+  @callback initialize_tool_parameter(settings :: map()) :: String.t() | nil
+  @callback initialize_tool_fields(name :: String.t(), options :: keyword() | map()) :: map()
+  @callback shape_initialize_tool_result(Result.t(), Context.t()) ::
+              {:ok, map()} | {:error, Error.t()}
   @callback methods() :: [Method.t()]
   @callback negotiate(client_settings :: map(), server_settings :: map()) ::
               {:ok, map()} | :not_negotiated | {:error, Error.t()}
@@ -113,6 +125,9 @@ defmodule Snodo.Extension do
 
   @optional_callbacks server_settings: 1,
                       initialize_capability_name: 0,
+                      initialize_tool_parameter: 1,
+                      initialize_tool_fields: 2,
+                      shape_initialize_tool_result: 2,
                       around_dispatch: 4,
                       missing_capability_error: 2,
                       transport_policy: 2,

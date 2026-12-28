@@ -47,7 +47,13 @@ defmodule Snodo.Extension.Registry do
           routes: %{optional({String.t(), String.t()}) => Route.t()},
           versions_by_id: %{optional(String.t()) => MapSet.t(String.t())},
           options_by_id: %{optional(String.t()) => extension_options()},
-          initialize_capabilities: %{optional(String.t()) => {String.t(), map()}},
+          initialize_capabilities: %{
+            optional(String.t()) => %{
+              name: String.t(),
+              settings: map(),
+              tool_parameter: String.t() | nil
+            }
+          },
           ordered_ids: [String.t()]
         }
 
@@ -103,7 +109,7 @@ defmodule Snodo.Extension.Registry do
 
   defp default_settings(registry, id) do
     case registry.initialize_capabilities do
-      %{^id => {_name, settings}} ->
+      %{^id => %{settings: settings}} ->
         settings
 
       _other ->
@@ -415,7 +421,10 @@ defmodule Snodo.Extension.Registry do
     Enum.reduce(registry.initialize_capabilities, capabilities, &project_initialize_capability/2)
   end
 
-  defp project_initialize_capability({id, {name, settings}}, %{"extensions" => extensions} = caps)
+  defp project_initialize_capability(
+         {id, %{name: name, settings: settings}},
+         %{"extensions" => extensions} = caps
+       )
        when is_map_key(extensions, id) do
     remaining = Map.delete(extensions, id)
 
@@ -428,6 +437,88 @@ defmodule Snodo.Extension.Registry do
   end
 
   defp project_initialize_capability(_capability, caps), do: caps
+
+  @doc false
+  @spec initialize_tool_owner(t(), String.t(), map(), String.t()) :: module() | nil
+  def initialize_tool_owner(registry, "2025-11-25", capabilities, parameter) do
+    registry
+    |> initialize_tool_adapters(capabilities)
+    |> Enum.find_value(fn
+      {_id, module, ^parameter} -> module
+      _other -> nil
+    end)
+  end
+
+  def initialize_tool_owner(_registry, _version, _capabilities, _parameter), do: nil
+
+  @doc false
+  @spec project_initialize_tools(t(), map(), Context.t()) :: map()
+  def project_initialize_tools(registry, %{"tools" => tools} = result, %Context{} = context) do
+    adapters = initialize_tool_adapters(registry, context.server_capabilities)
+
+    case adapters do
+      [] ->
+        result
+
+      adapters ->
+        tools = Enum.map(tools, &project_initialize_tool(registry, adapters, &1))
+        %{result | "tools" => tools}
+    end
+  end
+
+  defp project_initialize_tool(registry, adapters, %{"name" => name} = tool) do
+    Enum.reduce(adapters, tool, fn {id, module, _parameter}, definition ->
+      fields = module.initialize_tool_fields(name, Map.fetch!(registry.options_by_id, id))
+      Map.merge(fields, definition)
+    end)
+  end
+
+  defp initialize_tool_adapters(registry, capabilities) do
+    advertised = Map.get(capabilities, "extensions", %{})
+
+    for id <- registry.ordered_ids,
+        Map.has_key?(advertised, id),
+        %{tool_parameter: parameter} when is_binary(parameter) <-
+          [Map.get(registry.initialize_capabilities, id)],
+        do: {id, Map.fetch!(registry.by_id, id), parameter}
+  end
+
+  @doc false
+  @spec shape_initialize_tool_result(t(), Result.t(), Context.t(), String.t()) ::
+          {:ok, map()} | {:error, Error.t()} | :unhandled
+  def shape_initialize_tool_result(registry, result, %Context{} = context, parameter) do
+    owner =
+      initialize_tool_owner(
+        registry,
+        context.protocol_version,
+        context.server_capabilities,
+        parameter
+      )
+
+    case owner do
+      nil ->
+        :unhandled
+
+      module ->
+        safe_callback(
+          module,
+          :shape_initialize_tool_result,
+          [result, context],
+          &normalize_initialize_tool_result/1
+        )
+    end
+  end
+
+  defp normalize_initialize_tool_result({:ok, value}) when is_map(value) do
+    if JSONValue.valid?(value),
+      do: {:ok, value},
+      else: {:error, Error.internal("Initialize tool adapter returned a non-JSON result")}
+  end
+
+  defp normalize_initialize_tool_result({:error, %Error{}} = error), do: error
+
+  defp normalize_initialize_tool_result(_other),
+    do: {:error, Error.internal("Initialize tool adapter returned an invalid result")}
 
   # A declared extension has no methods: it is advertised with its server
   # settings, negotiates to the client's settings, and applies to every
@@ -494,7 +585,7 @@ defmodule Snodo.Extension.Registry do
 
     if function_exported?(extension, :initialize_capability_name, 0) do
       name = extension.initialize_capability_name()
-      taken? = Enum.any?(capabilities, fn {_id, {existing, _settings}} -> existing == name end)
+      taken? = Enum.any?(capabilities, fn {_id, entry} -> entry.name == name end)
 
       unless is_binary(name) and name != "" and String.valid?(name) and
                name not in @initialize_core_capabilities and not taken? and
@@ -503,10 +594,39 @@ defmodule Snodo.Extension.Registry do
               "extension #{inspect(id)} must declare a unique initialize capability for 2025-11-25"
       end
 
-      Map.put(capabilities, id, {name, server_settings(extension, options)})
+      settings = server_settings(extension, options)
+      parameter = initialize_tool_parameter!(capabilities, extension, settings)
+      Map.put(capabilities, id, %{name: name, settings: settings, tool_parameter: parameter})
     else
       capabilities
     end
+  end
+
+  defp initialize_tool_parameter!(capabilities, extension, settings) do
+    if function_exported?(extension, :initialize_tool_parameter, 1) do
+      validate_initialize_tool_parameter!(
+        extension.initialize_tool_parameter(settings),
+        capabilities,
+        extension
+      )
+    end
+  end
+
+  defp validate_initialize_tool_parameter!(nil, _capabilities, _extension), do: nil
+
+  defp validate_initialize_tool_parameter!(parameter, capabilities, extension) do
+    taken? = Enum.any?(capabilities, fn {_id, entry} -> entry.tool_parameter == parameter end)
+    callbacks = [around_dispatch: 4, initialize_tool_fields: 2, shape_initialize_tool_result: 2]
+
+    unless parameter == "task" and not taken? and
+             Enum.all?(callbacks, fn {name, arity} ->
+               function_exported?(extension, name, arity)
+             end) do
+      raise ArgumentError,
+            "extension #{inspect(extension)} must be the sole initialize adapter for the tools/call task parameter and define its callbacks"
+    end
+
+    parameter
   end
 
   defp register_method(registry, id, extension, %Method{} = method, protocol_registry) do

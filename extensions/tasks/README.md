@@ -83,15 +83,31 @@ MCP_PORT=3001 mix run ../fixture_server.exs
 
 On 2026-07-28, `tasks/list` and `tasks/result` return method-not-found.
 
-### Reads over 2025-11-25
+### Tasks over 2025-11-25
 
 Install `{Snodo.Extensions.Tasks.Legacy, store: store_ref}` on a runtime
 that enables 2025-11-25, and give its transport `sessions: true`. Use the
 same store reference as the modern Tasks extension or supply an existing
 store. The legacy session advertises `"tasks": {}` during initialization
 and serves `tasks/get` and `tasks/result` for callers authorized by the
-store's scope policy. Create tasks through the modern extension. Array
-and scalar structured results keep their JSON text content on this dialect.
+store's scope policy. Array and scalar structured results keep their JSON
+text content on this dialect.
+
+To accept task-augmented calls from legacy clients, add `:runner` and a
+list of optional task-capable names to the adapter's options.
+
+```elixir
+{Snodo.Extensions.Tasks.Legacy,
+ store: store_ref, runner: MyApp.TaskRunner, task_tools: ["slow_job"]}
+```
+
+The session advertises `tasks.requests.tools.call` in this configuration.
+Those names advertise optional support in `tools/list`, so a call with
+ordinary arguments still runs synchronously. A call with `params.task`
+returns a nested task handle. A positive `task.ttl` hint can shorten the
+configured `:ttl_ms` (default 3,600,000 ms). The resulting expiration must
+fit the supported timestamp range. Invalid hints return -32602. Use tools
+that can finish without requesting input during the task.
 
 A pending result is read from the store every 100 ms until the task settles
 or the transport cancels the request. The transport's `:request_timeout`

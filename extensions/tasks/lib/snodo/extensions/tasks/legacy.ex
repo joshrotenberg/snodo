@@ -1,18 +1,21 @@
 defmodule Snodo.Extensions.Tasks.Legacy do
   @moduledoc """
-  Reads existing Tasks over MCP 2025-11-25 sessions.
+  Creates and reads Tasks over MCP 2025-11-25 sessions.
 
   Install `{Snodo.Extensions.Tasks.Legacy, store: store_ref}` on a runtime
   that enables `Snodo.Protocol.V2025_11_25`. A mixed-version runtime can use
   the same store reference for this adapter and `Snodo.Extensions.Tasks`.
   Its configured caller scope determines which tasks each client can read.
 
-  The adapter advertises an empty `tasks` capability during session
-  initialization and answers `tasks/get` and `tasks/result`. Create tasks
-  through the modern extension. Result requests wait for pending work at
-  100 ms store polling intervals within the transport's existing request
-  timeout, which defaults to 30 seconds and returns -32603 on expiry.
-  Cancelling the request ends the wait for that client.
+  Supply `:runner` and `:task_tools` to enable task-augmented calls for a
+  list of tool names. Those tools advertise optional task support. A
+  `params.task` object can include a positive `ttl` in milliseconds, bounded
+  by the adapter's `:ttl_ms` (default 3,600,000 ms). Invalid hints return
+  -32602. Use tools that can finish without requesting input during the task.
+
+  Result requests wait for pending work at 100 ms store polling intervals
+  within the transport's existing request timeout, which defaults to 30
+  seconds and returns -32603 on expiry. Cancelling the request ends the wait.
   """
 
   @behaviour Snodo.Extension
@@ -25,18 +28,113 @@ defmodule Snodo.Extensions.Tasks.Legacy do
   alias Snodo.Extensions.Tasks.Task, as: ProtocolTask
   alias Snodo.Protocol.ToolResult
   alias Snodo.Result
+  alias Snodo.Session
 
   @id "io.modelcontextprotocol/tasks-2025-11-25"
   @version "2025-11-25"
   @related_task "io.modelcontextprotocol/related-task"
   @server_info "io.modelcontextprotocol/serverInfo"
   @poll_ms 100
+  @default_ttl_ms 3_600_000
 
   @impl true
   def id, do: @id
 
   @impl true
   def initialize_capability_name, do: "tasks"
+
+  @impl true
+  def server_settings(options) do
+    options = Map.new(options)
+
+    case task_tools!(options) do
+      [] ->
+        %{}
+
+      _tools ->
+        if is_nil(options[:runner]) do
+          raise ArgumentError, "legacy Tasks :task_tools requires a :runner"
+        end
+
+        ttl = Map.get(options, :ttl_ms, @default_ttl_ms)
+
+        unless is_nil(ttl) or (is_integer(ttl) and ttl > 0) do
+          raise ArgumentError, "legacy Tasks :ttl_ms must be a positive integer or nil"
+        end
+
+        %{"requests" => %{"tools" => %{"call" => %{}}}}
+    end
+  end
+
+  defp task_tools!(options) do
+    tools = Map.get(options, :task_tools, [])
+
+    if is_list(tools) and Enum.all?(tools, &(is_binary(&1) and &1 != "")),
+      do: tools,
+      else: raise(ArgumentError, "legacy Tasks :task_tools must be a list of tool names")
+  end
+
+  @impl true
+  def initialize_tool_parameter(%{"requests" => %{"tools" => %{"call" => %{}}}}), do: "task"
+  def initialize_tool_parameter(_settings), do: nil
+
+  @impl true
+  def initialize_tool_fields(name, options) do
+    if name in task_tools!(Map.new(options)),
+      do: %{"execution" => %{"taskSupport" => "optional"}},
+      else: %{}
+  end
+
+  @impl true
+  def around_dispatch(
+        {:tools_call, name} = operation,
+        %{"task" => hint} = params,
+        %Context{session: %Session{ready?: true}} = context,
+        next
+      ) do
+    options = Map.new(Map.fetch!(context.extension_options, @id))
+
+    overrides = fn ->
+      if name in task_tools!(options),
+        do: task_options(hint, options),
+        else: {:error, Error.method_not_found("tools/call")}
+    end
+
+    case Tasks.start_tool_task(operation, params, context, next, @id, overrides) do
+      {:ok, %ProtocolTask{} = task} -> {:ok, Result.wire(task)}
+      response -> response
+    end
+  end
+
+  def around_dispatch({:tools_call, _name}, %{"task" => _hint}, _context, _next),
+    do: {:error, Error.method_not_found("tools/call")}
+
+  def around_dispatch(_operation, _params, context, next), do: next.(context)
+
+  defp task_options(%{} = hint, options) do
+    ttl = Map.get(options, :ttl_ms, @default_ttl_ms)
+
+    case Map.fetch(hint, "ttl") do
+      :error ->
+        {:ok, %{}}
+
+      {:ok, value} when is_integer(value) and value > 0 ->
+        {:ok, %{ttl_ms: min(value, ttl || value)}}
+
+      _invalid ->
+        {:error, Error.invalid_params("Task ttl must be a positive integer")}
+    end
+  end
+
+  defp task_options(_hint, _options), do: {:error, Error.invalid_params("task must be an object")}
+
+  @impl true
+  def shape_initialize_tool_result(%Result{kind: :wire, value: %ProtocolTask{} = task}, _context) do
+    {:ok, %{"task" => task_status(ProtocolTask.validate!(task))}}
+  end
+
+  def shape_initialize_tool_result(_result, _context),
+    do: {:error, Error.internal("Invalid legacy task creation result")}
 
   @impl true
   def methods do
@@ -72,7 +170,12 @@ defmodule Snodo.Extensions.Tasks.Legacy do
   end
 
   @impl true
-  def shape_result(:get, %Result{value: %ProtocolTask{} = task}, _context) do
+  def shape_result(:get, %Result{value: %ProtocolTask{} = task}, _context),
+    do: task_status(task)
+
+  def shape_result(:result, %Result{value: value}, _context), do: value
+
+  defp task_status(task) do
     %{
       "taskId" => task.id,
       "status" => status(task),
@@ -83,8 +186,6 @@ defmodule Snodo.Extensions.Tasks.Legacy do
     |> maybe_put("statusMessage", task.status_message)
     |> maybe_put("pollInterval", task.poll_interval_ms)
   end
-
-  def shape_result(:result, %Result{value: value}, _context), do: value
 
   @impl true
   def shape_error(%Error{} = error, _context), do: Error.to_json_rpc(error)
