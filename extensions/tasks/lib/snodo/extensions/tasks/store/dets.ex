@@ -79,6 +79,7 @@ defmodule Snodo.Extensions.Tasks.Store.Dets do
   alias Snodo.Extensions.Tasks.Store
   alias Snodo.Extensions.Tasks.Store.Dets.Access
   alias Snodo.Extensions.Tasks.Store.Dets.Lease
+  alias Snodo.Extensions.Tasks.Store.Listing
   alias Snodo.Extensions.Tasks.Task, as: ProtocolTask
   alias Snodo.Extensions.Tasks.Transition
   alias Snodo.Extensions.Tasks.Work
@@ -134,6 +135,9 @@ defmodule Snodo.Extensions.Tasks.Store.Dets do
   def get(store, task_id, access) do
     call(store, {:get, task_id, access})
   end
+
+  @impl Snodo.Extensions.Tasks.Store
+  def list_page(store, cursor, size, access), do: Listing.page(store, cursor, size, access)
 
   @impl Snodo.Extensions.Tasks.Store
   def worker_snapshot(store, task_id, lease) do
@@ -192,7 +196,7 @@ defmodule Snodo.Extensions.Tasks.Store.Dets do
     max_active_tasks_per_scope = limit_option!(opts, :max_active_tasks_per_scope)
 
     case open_store(table, path) do
-      {:ok, metadata, active} ->
+      {:ok, metadata, {active, listing_rows}} ->
         {:ok,
          %{
            table: table,
@@ -203,7 +207,9 @@ defmodule Snodo.Extensions.Tasks.Store.Dets do
            clock: clock,
            max_tasks: max_tasks,
            max_active_tasks_per_scope: max_active_tasks_per_scope,
-           active: active
+           active: active,
+           listing: rebuild_listing(metadata, listing_rows),
+           unsettled: %{}
          }}
 
       {:error, reason} ->
@@ -229,15 +235,25 @@ defmodule Snodo.Extensions.Tasks.Store.Dets do
     end
   end
 
-  def handle_call({:create, %ProtocolTask{} = task, %Work{} = work, access}, _from, state) do
-    case create_entry(state, task, work, access) do
-      {:ok, snapshot} = reply ->
-        {:reply, reply, index_task(state, snapshot, access.scope)}
+  def handle_call(
+        {:create, %ProtocolTask{id: task_id} = task, %Work{} = work,
+         %Access{store_id: store_id, boot_epoch: epoch, scope: scope, action: {:create, task_id}} =
+           access},
+        _from,
+        %{store_id: store_id, boot_epoch: epoch} = state
+      ) do
+    case ensure_listing(state, scope) do
+      {:ok, indexed} ->
+        {reply, next} = create_entry(indexed, task, work, access)
+        {:reply, reply, next}
 
-      reply ->
-        {:reply, reply, state}
+      {:error, reason, indexed} ->
+        {:reply, {:error, reason}, indexed}
     end
   end
+
+  def handle_call({:create, _task, _work, _access}, _from, state),
+    do: {:reply, {:error, :unauthorized_action}, state}
 
   def handle_call({:get, task_id, access}, _from, state) do
     reply =
@@ -255,6 +271,24 @@ defmodule Snodo.Extensions.Tasks.Store.Dets do
 
     {:reply, reply, state}
   end
+
+  def handle_call(
+        {:list_batch, position, count, positions,
+         %Access{store_id: store_id, boot_epoch: epoch, action: :list, scope: scope}},
+        _from,
+        %{store_id: store_id, boot_epoch: epoch} = state
+      ) do
+    case ensure_listing(state, scope) do
+      {:ok, indexed} ->
+        {:reply, listed_batch(indexed, scope, position, count, positions), indexed}
+
+      {:error, reason, indexed} ->
+        {:reply, {:error, reason}, indexed}
+    end
+  end
+
+  def handle_call({:list_batch, _position, _count, _positions, _access}, _from, state),
+    do: {:reply, {:error, :unauthorized}, state}
 
   def handle_call({:worker_snapshot, task_id, lease}, _from, state) do
     reply =
@@ -304,8 +338,15 @@ defmodule Snodo.Extensions.Tasks.Store.Dets do
 
   def handle_call(:reap, _from, state) do
     case reap_expired(state) do
-      {:ok, reaped} = reply -> {:reply, reply, unindex_tasks(state, reaped)}
-      reply -> {:reply, reply, state}
+      {:ok, reaped} = reply ->
+        next = state |> unindex_tasks(reaped) |> drop_listing_entries(reaped)
+        {:reply, reply, next}
+
+      {:error, reason, affected} ->
+        {:reply, {:error, reason}, record_unsettled(state, affected)}
+
+      reply ->
+        {:reply, reply, state}
     end
   end
 
@@ -321,6 +362,9 @@ defmodule Snodo.Extensions.Tasks.Store.Dets do
         if ProtocolTask.terminal?(snapshot.task),
           do: {:reply, reply, unindex_tasks(state, [task_id])},
           else: {:reply, reply, state}
+
+      {:uncertain_write, error, scope} ->
+        {:reply, error, record_unsettled(state, [{task_id, scope}])}
 
       _unchanged ->
         {:reply, reply, state}
@@ -380,10 +424,10 @@ defmodule Snodo.Extensions.Tasks.Store.Dets do
 
   defp initialize_open_table(table) do
     with {:ok, metadata} <- read_or_initialize_metadata(table),
-         {:ok, active} <- validate_all_records(table),
+         {:ok, indexes} <- validate_all_records(table),
          next = %{metadata | boot_epoch: metadata.boot_epoch + 1},
          :ok <- persist_metadata(table, next) do
-      {:ok, next, active}
+      {:ok, next, indexes}
     else
       {:error, reason} ->
         _closed = :dets.close(table)
@@ -441,17 +485,16 @@ defmodule Snodo.Extensions.Tasks.Store.Dets do
     persist_json_record(table, @metadata_key, encoded)
   end
 
-  # Validates every record and returns the active-task index: the scope of
-  # each working or input-required task, keyed by task ID.
+  # Validate and collect both indexes in one pass over the durable records.
   defp validate_all_records(table) do
-    case fold_records(table, {:ok, %{}}, fn
-           {@metadata_key, binary}, {:ok, active} ->
-             validate_metadata_record(binary, active)
+    case fold_records(table, {:ok, {%{}, []}}, fn
+           {@metadata_key, binary}, {:ok, indexes} ->
+             validate_metadata_record(binary, indexes)
 
-           {{:task, task_id}, binary}, {:ok, active} when is_binary(task_id) ->
-             index_task_record(task_id, binary, active)
+           {{:task, task_id}, binary}, {:ok, indexes} when is_binary(task_id) ->
+             index_task_record(task_id, binary, indexes)
 
-           {key, _binary}, {:ok, _active} ->
+           {key, _binary}, {:ok, _indexes} ->
              {:error, {:corrupt_store, key, :unknown_record}}
 
            _record, {:error, _reason} = error ->
@@ -462,43 +505,153 @@ defmodule Snodo.Extensions.Tasks.Store.Dets do
     end
   end
 
-  defp validate_metadata_record(binary, active) do
+  defp validate_metadata_record(binary, indexes) do
     case decode_metadata(binary) do
-      {:ok, _metadata} -> {:ok, active}
+      {:ok, _metadata} -> {:ok, indexes}
       {:error, reason} -> {:error, reason}
     end
   end
 
-  defp index_task_record(task_id, binary, active) do
+  defp index_task_record(task_id, binary, {active, rows}) do
     case decode_entry(binary, task_id) do
       {:ok, entry} ->
-        if ProtocolTask.terminal?(entry.snapshot.task),
-          do: {:ok, active},
-          else: {:ok, Map.put(active, task_id, entry.scope)}
+        task = entry.snapshot.task
+
+        next_active =
+          if ProtocolTask.terminal?(task), do: active, else: Map.put(active, task_id, entry.scope)
+
+        {:ok, {next_active, [{task_id, entry.scope, task.created_at} | rows]}}
 
       {:error, reason} ->
         {:error, {:corrupt_store, {:task, task_id}, reason}}
     end
   end
 
-  defp create_entry(state, task, work, access) do
-    if create_access?(access, state, task.id),
-      do: do_create_entry(state, task, work, access, fetch_entry(state.table, task.id)),
-      else: {:error, :unauthorized_action}
+  defp rebuild_listing(metadata, rows) do
+    Listing.rebuild({metadata.store_id, metadata.boot_epoch, make_ref()}, rows)
   end
 
-  defp do_create_entry(_state, _task, _work, _access, {:ok, _entry}),
-    do: {:error, :already_exists}
+  defp ensure_listing(%{listing: %Listing{}} = state, scope) do
+    unsettled = Map.get(state, :unsettled, %{})
 
-  defp do_create_entry(_state, _task, _work, _access, {:error, reason}),
-    do: {:error, reason}
-
-  defp do_create_entry(state, task, work, access, :not_found) do
-    case exceeded_limit(state, access.scope) do
-      nil -> persist_new_entry(state, task, work, access)
-      limit -> {:error, {:capacity_exceeded, limit}}
+    case Enum.reduce(unsettled, {state, nil}, &reconcile_scoped_task(&1, &2, scope)) do
+      {indexed, nil} -> {:ok, indexed}
+      {indexed, error} -> {:error, error, indexed}
     end
   end
+
+  defp ensure_listing(state, _scope) do
+    case validate_all_records(state.table) do
+      {:ok, {active, rows}} ->
+        {:ok,
+         Map.merge(state, %{active: active, listing: rebuild_listing(state, rows), unsettled: %{}})}
+
+      {:error, reason} ->
+        {:error, reason, state}
+    end
+  end
+
+  defp reconcile_scoped_task({id, task_scope}, {state, first_error}, scope)
+       when task_scope == scope do
+    case reconcile_task(state, id) do
+      {:ok, indexed} -> {indexed, first_error}
+      {:error, reason} -> {state, first_error || reason}
+    end
+  end
+
+  defp reconcile_scoped_task(_task, outcome, _scope), do: outcome
+
+  defp reconcile_task(state, id) do
+    case fetch_entry(state.table, id) do
+      {:ok, entry} ->
+        task = entry.snapshot.task
+
+        active =
+          if ProtocolTask.terminal?(task),
+            do: Map.delete(state.active, id),
+            else: Map.put(state.active, id, entry.scope)
+
+        listing = Listing.ensure(state.listing, entry.scope, id)
+
+        {:ok,
+         %{state | active: active, listing: listing, unsettled: Map.delete(state.unsettled, id)}}
+
+      :not_found ->
+        {:ok, state |> unindex_tasks([id]) |> drop_listing_entries([id])}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  defp drop_listing_entries(%{listing: %Listing{}} = state, ids) do
+    listing = Enum.reduce(ids, state.listing, &Listing.delete(&2, &1))
+    unsettled = Map.drop(Map.get(state, :unsettled, %{}), ids)
+    Map.merge(state, %{listing: listing, unsettled: unsettled})
+  end
+
+  defp drop_listing_entries(state, _ids), do: state
+
+  # A write or sync error can still leave a changed record visible in the open table.
+  defp record_unsettled(state, entries) do
+    Map.update(state, :unsettled, Map.new(entries), &Enum.into(entries, &1))
+  end
+
+  defp listed_batch(state, scope, position, count, positions) do
+    with {:ok, now} <- read_clock(state.clock) do
+      Listing.batch(state.listing, scope, position, count, positions, fn id ->
+        fetch_listed_task(state.table, id, scope, now)
+      end)
+    end
+  end
+
+  defp fetch_listed_task(table, id, scope, now) do
+    with {:ok, entry} <- fetch_entry(table, id),
+         true <- entry.scope == scope,
+         false <- expired_task?(entry.snapshot.task, now) do
+      {:ok, entry.snapshot.task}
+    else
+      {:error, _reason} = error -> error
+      _missing_inaccessible_or_expired -> :not_found
+    end
+  end
+
+  defp create_entry(state, task, work, access) do
+    case fetch_entry(state.table, task.id) do
+      {:ok, _entry} ->
+        {{:error, :already_exists}, state}
+
+      {:error, _reason} = error ->
+        {error, state}
+
+      :not_found ->
+        # A failed reap can leave this ID indexed under a previous caller's scope.
+        absent = state |> unindex_tasks([task.id]) |> drop_listing_entries([task.id])
+        create_absent_task(absent, task, work, access)
+    end
+  end
+
+  defp create_absent_task(state, task, work, access) do
+    case exceeded_limit(state, access.scope) do
+      nil ->
+        finish_create(persist_new_entry(state, task, work, access), state, task.id, access.scope)
+
+      limit ->
+        {{:error, {:capacity_exceeded, limit}}, state}
+    end
+  end
+
+  defp finish_create({:ok, snapshot} = reply, state, id, scope) do
+    next = index_task(state, snapshot, scope)
+    listing = Listing.insert(next.listing, scope, id)
+    {reply, %{next | listing: listing}}
+  end
+
+  defp finish_create({:error, {kind, _reason}} = error, state, id, scope)
+       when kind in [:dets_insert_failed, :dets_sync_failed],
+       do: {error, record_unsettled(state, [{id, scope}])}
+
+  defp finish_create(error, state, _id, _scope), do: {error, state}
 
   defp exceeded_limit(state, scope) do
     cond do
@@ -619,12 +772,12 @@ defmodule Snodo.Extensions.Tasks.Store.Dets do
       reaped =
         entries
         |> Enum.filter(fn {_task_id, entry} -> expired_task?(entry.snapshot.task, now) end)
-        |> Enum.map(&elem(&1, 0))
+        |> Enum.map(fn {id, entry} -> {id, entry.scope} end)
         |> Enum.sort()
 
       case delete_entries(state.table, reaped) do
-        :ok -> {:ok, reaped}
-        {:error, reason} -> {:error, reason}
+        :ok -> {:ok, Enum.map(reaped, &elem(&1, 0))}
+        {:error, _reason, _affected} = error -> error
       end
     end
   end
@@ -634,7 +787,13 @@ defmodule Snodo.Extensions.Tasks.Store.Dets do
          {:ok, entry} <- fetch_entry(state.table, task_id),
          :ok <- authorize_transition(authority, entry, state, task_id, event.kind, now),
          :ok <- Event.validate(event) do
-      apply_or_replay(state, task_id, entry, expected_revision, event, now)
+      case apply_or_replay(state, task_id, entry, expected_revision, event, now) do
+        {:error, {kind, _reason}} = error when kind in [:dets_insert_failed, :dets_sync_failed] ->
+          {:uncertain_write, error, entry.scope}
+
+        result ->
+          result
+      end
     else
       :not_found -> :not_found
       {:error, reason} -> {:error, reason}
@@ -786,12 +945,6 @@ defmodule Snodo.Extensions.Tasks.Store.Dets do
   end
 
   defp authorize_read(_access, _entry, _state, _task_id), do: :not_found
-
-  defp create_access?(%Access{} = access, state, task_id) do
-    access_store_matches?(access, state) and access.action == {:create, task_id}
-  end
-
-  defp create_access?(_access, _state, _task_id), do: false
 
   defp access_store_matches?(%Access{} = access, state) do
     access.store_id == state.store_id and access.boot_epoch == state.boot_epoch
@@ -1473,16 +1626,21 @@ defmodule Snodo.Extensions.Tasks.Store.Dets do
   end
 
   defp delete_entries(table, task_ids) do
-    with :ok <- delete_task_records(table, task_ids) do
-      sync_table(table)
+    with {:ok, attempted} <- delete_task_records(table, task_ids) do
+      case sync_table(table) do
+        :ok -> :ok
+        {:error, reason} -> {:error, reason, attempted}
+      end
     end
   end
 
   defp delete_task_records(table, task_ids) do
-    Enum.reduce_while(task_ids, :ok, fn task_id, :ok ->
+    Enum.reduce_while(task_ids, {:ok, []}, fn {task_id, _scope} = entry, {:ok, attempted} ->
+      affected = [entry | attempted]
+
       case delete_record(table, {:task, task_id}) do
-        :ok -> {:cont, :ok}
-        {:error, reason} -> {:halt, {:error, reason}}
+        :ok -> {:cont, {:ok, affected}}
+        {:error, reason} -> {:halt, {:error, reason, affected}}
       end
     end)
   end

@@ -62,7 +62,7 @@ and `requestState` on a session. For Tasks on 2025-11-25, install
 The adapter serves `tasks/get` and `tasks/result`. Set `cancel: true` with
 its runner to enable `tasks/cancel`. Add a list of `:task_tools` to the same
 configuration to enable optional task-augmented calls.
-With the in-memory store, set `list: true` to enable scoped, paginated
+With the Memory or DETS store, set `list: true` to enable scoped, paginated
 `tasks/list`.
 
 Configured capabilities must be implemented by at least one enabled profile.

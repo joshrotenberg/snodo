@@ -50,6 +50,7 @@ defmodule Snodo.Extensions.Tasks.Store.Memory do
   alias Snodo.Extensions.Tasks.Event
   alias Snodo.Extensions.Tasks.Snapshot
   alias Snodo.Extensions.Tasks.Store
+  alias Snodo.Extensions.Tasks.Store.Listing
   alias Snodo.Extensions.Tasks.Store.Memory.Access
   alias Snodo.Extensions.Tasks.Store.Memory.Lease
   alias Snodo.Extensions.Tasks.Task, as: ProtocolTask
@@ -58,8 +59,6 @@ defmodule Snodo.Extensions.Tasks.Store.Memory do
 
   @worker_events [:input_requested, :retry_requested, :completed, :failed]
   @request_events %{update: :input_responses_accepted, cancel: :cancelled}
-  @cursor_prefix "tasks1."
-  @list_scan_batch 100
   @default_limits [max_tasks: 10_000, max_active_tasks_per_scope: 100]
 
   @type server :: GenServer.server()
@@ -91,20 +90,7 @@ defmodule Snodo.Extensions.Tasks.Store.Memory do
   end
 
   @impl Snodo.Extensions.Tasks.Store
-  def list_page(store, cursor, size, access) do
-    with {:ok, position} <- decode_list_cursor(cursor),
-         {:ok, rows, token} <- collect_list_page(store, {:first, position}, size + 1, access, []) do
-      {page, remaining} = Enum.split(rows, size)
-
-      next_cursor =
-        case remaining do
-          [] -> nil
-          [_next] -> encode_list_cursor(token, page)
-        end
-
-      {:ok, Enum.map(page, &elem(&1, 1)), next_cursor}
-    end
-  end
+  def list_page(store, cursor, size, access), do: Listing.page(store, cursor, size, access)
 
   @impl Snodo.Extensions.Tasks.Store
   def worker_snapshot(store, task_id, lease) do
@@ -156,13 +142,15 @@ defmodule Snodo.Extensions.Tasks.Store.Memory do
 
     unless is_function(clock, 0), do: raise(ArgumentError, ":clock must be an arity-0 function")
 
+    store_id = make_ref()
+
     {:ok,
      %{
        entries: %{},
-       listing: :gb_trees.empty(),
+       listing: Listing.new(store_id),
        scope: scope,
        clock: clock,
-       store_id: make_ref(),
+       store_id: store_id,
        max_tasks: limit_option!(opts, :max_tasks),
        max_active_tasks_per_scope: limit_option!(opts, :max_active_tasks_per_scope)
      }}
@@ -203,8 +191,10 @@ defmodule Snodo.Extensions.Tasks.Store.Memory do
           history: []
         }
 
-        indexed = state |> ensure_listing() |> put_in([:entries, task.id], entry)
-        {:reply, {:ok, snapshot}, index_task(indexed, task.id)}
+        indexed = ensure_listing(state)
+        listing = Listing.insert(indexed.listing, access.scope, task.id)
+        next = %{indexed | entries: Map.put(indexed.entries, task.id, entry), listing: listing}
+        {:reply, {:ok, snapshot}, next}
     end
   rescue
     exception -> {:reply, {:error, {:invalid_task, exception}}, state}
@@ -248,25 +238,10 @@ defmodule Snodo.Extensions.Tasks.Store.Memory do
     indexed = ensure_listing(state)
 
     reply =
-      with {:ok, now} <- read_clock(indexed.clock),
-           {:ok, iterator} <- list_iterator(indexed, scope, position, now) do
-        retained = retain_listed_tasks(indexed, scope, positions, now)
-
-        {rows, next} =
-          collect_tasks(
-            iterator,
-            indexed.entries,
-            scope,
-            now,
-            count - length(retained),
-            @list_scan_batch,
-            Enum.reverse(retained)
-          )
-
-        case next do
-          nil -> {:ok, rows, listing_token(indexed)}
-          position -> {:continue, position, Enum.map(rows, &elem(&1, 0))}
-        end
+      with {:ok, now} <- read_clock(indexed.clock) do
+        Listing.batch(indexed.listing, scope, position, count, positions, fn id ->
+          fetch_listed_task(indexed.entries, id, now)
+        end)
       end
 
     {:reply, reply, indexed}
@@ -335,8 +310,10 @@ defmodule Snodo.Extensions.Tasks.Store.Memory do
     case read_clock(state.clock) do
       {:ok, now} ->
         reaped = expired_task_ids(state.entries, now)
-        indexed = Enum.reduce(reaped, ensure_listing(state), &drop_list_entry/2)
-        {:reply, {:ok, reaped}, %{indexed | entries: Map.drop(indexed.entries, reaped)}}
+        indexed = ensure_listing(state)
+        listing = Enum.reduce(reaped, indexed.listing, &Listing.delete(&2, &1))
+        next = %{indexed | entries: Map.drop(indexed.entries, reaped), listing: listing}
+        {:reply, {:ok, reaped}, next}
 
       {:error, reason} ->
         {:reply, {:error, reason}, state}
@@ -592,123 +569,29 @@ defmodule Snodo.Extensions.Tasks.Store.Memory do
     end
   end
 
-  defp ensure_listing(%{listing: _listing} = state), do: state
+  defp ensure_listing(%{listing: %Listing{}} = state), do: state
 
-  # Earlier entries have no insertion counter, so order them by creation time and ID.
+  defp ensure_listing(%{listing: tree} = state) do
+    %{state | listing: Listing.from_tree(state.store_id, tree)}
+  end
+
   defp ensure_listing(state) do
-    state.entries
-    |> Enum.sort_by(fn {id, entry} ->
-      {:ok, created_at, _offset} = DateTime.from_iso8601(entry.snapshot.task.created_at)
-      {DateTime.to_unix(created_at, :microsecond), id}
-    end)
-    |> Enum.reduce(Map.put(state, :listing, :gb_trees.empty()), fn {id, _entry}, indexed ->
-      index_task(indexed, id)
-    end)
+    rows =
+      Enum.map(state.entries, fn {id, entry} ->
+        {id, entry.scope, entry.snapshot.task.created_at}
+      end)
+
+    Map.put(state, :listing, Listing.rebuild(state.store_id, rows))
   end
 
-  defp index_task(state, id) do
-    position = System.unique_integer([:positive, :monotonic])
-    scope = state.entries[id].scope
-
-    state
-    |> put_in([:entries, id, :list_position], position)
-    |> update_in([:listing], &:gb_trees.insert({scope, position}, id, &1))
-  end
-
-  defp drop_list_entry(id, state) do
-    entry = state.entries[id]
-    update_in(state.listing, &:gb_trees.delete({entry.scope, entry.list_position}, &1))
-  end
-
-  defp list_iterator(state, scope, {:first, nil}, _now),
-    do: {:ok, :gb_trees.iterator_from({scope, 0}, state.listing)}
-
-  defp list_iterator(state, scope, {:scan, position}, _now),
-    do: {:ok, :gb_trees.iterator_from({scope, position}, state.listing)}
-
-  defp list_iterator(state, scope, {:first, {token, position}}, now) do
-    with true <- token == listing_token(state),
-         iterator = :gb_trees.iterator_from({scope, position}, state.listing),
-         {{cursor_scope, ^position}, id, next} when cursor_scope == scope <-
-           :gb_trees.next(iterator),
-         false <- expired_task?(state.entries[id].snapshot.task, now) do
-      {:ok, next}
+  defp fetch_listed_task(entries, id, now) do
+    with {:ok, entry} <- fetch_entry(entries, id),
+         false <- expired_task?(entry.snapshot.task, now) do
+      {:ok, entry.snapshot.task}
     else
-      _invalid -> {:error, :invalid_cursor}
+      _missing_or_expired -> :not_found
     end
   end
-
-  # Yield the store between batches, even if many expired entries remain unreaped.
-  defp collect_list_page(store, position, count, access, positions) do
-    case call(store, {:list_batch, position, count, positions, access}) do
-      {:continue, next, retained} ->
-        collect_list_page(store, {:scan, next}, count, access, retained)
-
-      result ->
-        result
-    end
-  end
-
-  defp retain_listed_tasks(state, scope, positions, now) do
-    for position <- positions,
-        {:value, id} <- [:gb_trees.lookup({scope, position}, state.listing)],
-        task = state.entries[id].snapshot.task,
-        not expired_task?(task, now),
-        do: {position, task}
-  end
-
-  defp collect_tasks(_iterator, _entries, _scope, _now, 0, _budget, rows),
-    do: {Enum.reverse(rows), nil}
-
-  defp collect_tasks(iterator, _entries, scope, _now, _count, 0, rows) do
-    next =
-      case :gb_trees.next(iterator) do
-        {{entry_scope, position}, _id, _rest} when entry_scope == scope -> position
-        _outside_scope -> nil
-      end
-
-    {Enum.reverse(rows), next}
-  end
-
-  defp collect_tasks(iterator, entries, scope, now, count, budget, rows) do
-    case :gb_trees.next(iterator) do
-      {{entry_scope, position}, id, next} when entry_scope == scope ->
-        task = entries[id].snapshot.task
-
-        if expired_task?(task, now),
-          do: collect_tasks(next, entries, scope, now, count, budget - 1, rows),
-          else:
-            collect_tasks(next, entries, scope, now, count - 1, budget - 1, [
-              {position, task} | rows
-            ])
-
-      _outside_scope ->
-        {Enum.reverse(rows), nil}
-    end
-  end
-
-  defp encode_list_cursor(token, page) do
-    {position, _task} = List.last(page)
-    @cursor_prefix <> Base.url_encode64(JSON.encode!([token, position]), padding: false)
-  end
-
-  defp listing_token(state),
-    do: Base.url_encode64(:erlang.term_to_binary(state.store_id), padding: false)
-
-  defp decode_list_cursor(nil), do: {:ok, nil}
-
-  defp decode_list_cursor(@cursor_prefix <> encoded)
-       when byte_size(encoded) + byte_size(@cursor_prefix) <= 2_048 do
-    with {:ok, json} <- Base.url_decode64(encoded, padding: false),
-         {:ok, [token, position]} when is_binary(token) and is_integer(position) and position > 0 <-
-           JSON.decode(json) do
-      {:ok, {token, position}}
-    else
-      _invalid -> {:error, :invalid_cursor}
-    end
-  end
-
-  defp decode_list_cursor(_cursor), do: {:error, :invalid_cursor}
 
   defp expired_task_ids(entries, now) do
     entries
