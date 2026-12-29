@@ -13,6 +13,7 @@ defmodule Snodo.Extensions.Events.MixProject do
         {:dialyxir, "~> 1.4.7", only: [:dev, :test], runtime: false}
       ],
       dialyzer: [plt_add_apps: [:mix, :ex_unit], plt_local_path: "priv/plts"],
+      test_ignore_filters: [~r{^test/fixtures/}],
       aliases: [
         quality: [
           "hex.audit",
