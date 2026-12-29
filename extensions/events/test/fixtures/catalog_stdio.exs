@@ -15,24 +15,26 @@ defmodule SnodoEventsTest.CatalogFixture do
         %{reason: reason},
         observer
       ) do
-    send(observer, {:listener_closed, remaining, reason})
+    send(observer, {
+      :subscription_closed,
+      %{"stream" => "listener", "remaining" => remaining, "reason" => Atom.to_string(reason)}
+    })
   end
 
   def handle_event(_name, _measurements, _metadata, _observer), do: :ok
 
-  def observe_listener_close do
+  def observe_close do
     receive do
-      {:listener_closed, remaining, reason} ->
+      {:subscription_closed, report} ->
         receive do
-          {:await_listener_close, caller, ref} ->
-            send(caller, {ref, %{"remaining" => remaining, "reason" => Atom.to_string(reason)}})
+          {:await_close, caller, ref} -> send(caller, {ref, report})
         end
     end
   end
 
-  def await_listener_close(observer) do
+  def await_close(observer) do
     ref = make_ref()
-    send(observer, {:await_listener_close, self(), ref})
+    send(observer, {:await_close, self(), ref})
 
     receive do
       {^ref, report} -> {:ok, report}
@@ -59,11 +61,11 @@ defmodule SnodoEventsTest.CatalogFixture do
 
   def publication_state, do: %{visible?: false, published?: false, waiter: nil}
 
-  def network_events(publication) do
+  def network_events(publication, observer) do
     [
       definition(fn _context -> Agent.get(publication, & &1.visible?) end),
       {descriptor("feed.changed"),
-       authorize: fn _, _ -> :ok end, push: {__MODULE__.Feed, publication}}
+       authorize: fn _, _ -> :ok end, push: {__MODULE__.Feed, {publication, observer}}}
     ]
   end
 
@@ -109,12 +111,12 @@ defmodule SnodoEventsTest.CatalogFixture do
     @behaviour Events.PushSource
 
     @impl true
-    def open(_request, _context, _publication) do
-      {:ok, %{"cursor" => "origin"}, :atomics.new(1, [])}
+    def open(_request, context, _options) do
+      {:ok, %{"cursor" => "origin"}, {context.request_id, :atomics.new(1, [])}}
     end
 
     @impl true
-    def next(pulls, publication) do
+    def next({_id, pulls}, {publication, _observer}) do
       case :atomics.add_get(pulls, 1, 1) do
         1 ->
           event("before-catalog", "first")
@@ -129,7 +131,17 @@ defmodule SnodoEventsTest.CatalogFixture do
     end
 
     @impl true
-    def close(_handle, _reason, _publication), do: :ok
+    def close({id, _pulls}, reason, {_publication, observer}) do
+      send(observer, {
+        :subscription_closed,
+        %{"stream" => "push", "id" => id, "reason" => reason_name(reason)}
+      })
+
+      :ok
+    end
+
+    defp reason_name({reason, _detail}), do: reason_name(reason)
+    defp reason_name(reason) when is_atom(reason), do: Atom.to_string(reason)
 
     defp await_publication(publication) do
       waiter = self()
@@ -183,7 +195,7 @@ defmodule SnodoEventsTest.CatalogFixture do
 
     def call(%{"operation" => "await-close"}, _context) do
       {_hub, _publication, observer} = Agent.get(__MODULE__, & &1)
-      {:ok, report} = SnodoEventsTest.CatalogFixture.await_listener_close(observer)
+      {:ok, report} = SnodoEventsTest.CatalogFixture.await_close(observer)
       {:ok, Snodo.Result.structured(report)}
     end
 
@@ -203,7 +215,7 @@ if System.argv() == ["--serve-catalog"] do
   alias SnodoEventsTest.CatalogFixture.Control
 
   {:ok, _apps} = Application.ensure_all_started(:snodo_events)
-  {:ok, observer} = Task.start_link(&CatalogFixture.observe_listener_close/0)
+  {:ok, observer} = Task.start_link(&CatalogFixture.observe_close/0)
   {:ok, hub} = Hub.start_link(instrumentation: {CatalogFixture, observer})
   {:ok, publication} = Agent.start_link(&CatalogFixture.publication_state/0)
   {:ok, _control} = Agent.start_link(fn -> {hub, publication, observer} end, name: Control)
@@ -211,7 +223,7 @@ if System.argv() == ["--serve-catalog"] do
   opts =
     CatalogFixture.runtime_options(
       list_changed: true,
-      events: CatalogFixture.network_events(publication)
+      events: CatalogFixture.network_events(publication, observer)
     )
 
   runtime =
