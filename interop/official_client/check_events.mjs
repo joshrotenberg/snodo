@@ -262,8 +262,10 @@ async function verifyPlugSubscriptionCapacity(client, events, wire, fixtureOutpu
   assert.equal(close.reason, "disconnected");
 
   const replacement = await listen();
+  const listenRequest = wire.sent.findLast((message) => message.method === "subscriptions/listen");
+  const listenExchange = exchanges.find(({ body }) => body.id === listenRequest?.id);
   try {
-    const listenRequest = wire.sent.findLast((message) => message.method === "subscriptions/listen");
+    assert.ok(listenExchange, "expected an HTTP exchange for the acknowledged listener");
     const acknowledgement = await wire.received.waitFor((message) =>
       message.method === "notifications/subscriptions/acknowledged" &&
       message.params?._meta?.[subscriptionKey] === listenRequest.id);
@@ -274,8 +276,48 @@ async function verifyPlugSubscriptionCapacity(client, events, wire, fixtureOutpu
     const reply = await wire.received.waitFor((message) => message.id === refused.id);
     assert.equal(reply.error.code, -32025);
     assert.deepEqual(reply.error.data, { limit: "subscriptions", max: 1 });
+    assert.equal(listenExchange.signal.aborted, false);
   } finally {
     await replacement.close();
+  }
+
+  assert.equal(await replacement.closed, "local");
+  assert.equal(listenExchange.signal.aborted, true);
+  assert.ok(wire.sent.some((message) =>
+    message.method === "notifications/cancelled" && message.params.requestId === listenRequest.id));
+
+  const reopened = await openPushAfterListenerClose(events, options);
+  const reopenedRequest = wire.sent.findLast((message) => message.method === "events/stream");
+  try {
+    const { value } = await within(reopened[Symbol.asyncIterator]().next(), 5_000);
+    assert.equal(value.eventId, "live-before-gap");
+  } finally {
+    await reopened.cancel();
+  }
+  const reopenedClose = await fixtureOutput.closed.waitFor((value) => value.id === reopenedRequest.id);
+  assert.equal(reopenedClose.reason, "disconnected");
+}
+
+async function openPushAfterListenerClose(events, options) {
+  // The SDK closes the local stream before Plug observes the disconnect and releases its slot.
+  const deadline = performance.now() + 5_000;
+  let quotaError;
+  for (;;) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw quotaError ?? new Error("Plug subscription capacity wait timed out");
+
+    const opening = events.subscribe(options);
+    try {
+      return await within(opening, remaining);
+    } catch (error) {
+      if (error.kind !== "resourceExhausted" || error.data?.limit !== "subscriptions") {
+        // The SDK can still return a handle after the local timeout.
+        void opening.then((subscription) => subscription.cancel()).catch(() => {});
+        throw error;
+      }
+      quotaError = error;
+      await delay(25);
+    }
   }
 }
 
@@ -606,7 +648,7 @@ async function http(name) {
         const request = new Request(input, init);
         if (["events/poll", "events/stream", "subscriptions/listen"].includes(request.headers.get("mcp-method"))) {
           const body = await request.clone().json();
-          const exchange = { headers: new Headers(request.headers), body };
+          const exchange = { headers: new Headers(request.headers), body, signal: request.signal };
           exchanges.push(exchange);
           if (body.method === "events/stream" && body.params.name === retiringType) {
             request.signal.addEventListener("abort", () => timeline.push(retiringHttpAbort), { once: true });

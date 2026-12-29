@@ -601,6 +601,7 @@ case System.argv() do
            runtime: EventsFixture.runtime(Snodo.Subscription.Hub.source(hub)),
            executor: executor,
            disconnect_probe_ms: 10,
+           subscription_keepalive_ms: 50,
            max_subscriptions: 1},
         ip: {127, 0, 0, 1},
         port: 0,
