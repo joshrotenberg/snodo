@@ -65,23 +65,61 @@ defmodule EventsFixture do
     def check(_request, principal), do: {:ok, principal}
   end
 
-  def runtime(extension \\ extension()) do
+  defmodule CatalogContinue do
+    @moduledoc false
+    use Snodo.Tool, name: "catalog_continue", description: "Release the post-catalog event"
+
+    @impl true
+    def call(_arguments, _context) do
+      catalog_added = Agent.get(__MODULE__, & &1)
+
+      case :atomics.compare_exchange(catalog_added, 1, 1, 2) do
+        :ok ->
+          {:ok, Snodo.Result.text("released")}
+
+        _phase ->
+          {:error, Snodo.Error.invalid_params("Catalog event is not ready to release")}
+      end
+    end
+  end
+
+  def runtime do
+    # The descriptor starts hidden, becomes visible, then waits for a release before delivery.
+    catalog_added = :atomics.new(1, [])
+    {:ok, _control} = Agent.start_link(fn -> catalog_added end, name: CatalogContinue)
+    router = Snodo.Router.register_tool(Snodo.Router.new(), CatalogContinue)
+    runtime(extension(catalog_added), router)
+  end
+
+  def runtime(extension), do: runtime(extension, Snodo.Router.new())
+
+  defp runtime(extension, router) do
     Snodo.Server.Runtime.new(
-      router: Snodo.Router.new(),
+      router: router,
       protocols: [Snodo.Protocol.V2026_07_28],
       server_info: %{"name" => "events-acceptance", "version" => "1"},
       extensions: [extension]
     )
   end
 
-  def extension do
+  defp extension(catalog_added) do
     {:ok, leases} = Agent.start_link(fn -> %{} end)
     retired = :atomics.new(1, [])
 
     Snodo.Extensions.Events.extension(
       events: [
         {descriptor("counter.changed"),
-         [authorize: &authorize/2, visible?: &visible?/1, push: {__MODULE__, []}]},
+         [
+           authorize: &authorize/2,
+           visible?: &visible?/1,
+           push: {__MODULE__, [catalog_added: catalog_added]}
+         ]},
+        {descriptor("catalog.added"),
+         [
+           authorize: &authorize/2,
+           visible?: fn _context -> :atomics.get(catalog_added, 1) > 0 end,
+           poll: &poll/2
+         ]},
         {descriptor("cursorless.changed"),
          [authorize: &authorize/2, push: {__MODULE__, [replay: false]}]},
         {descriptor("santé.changed"), [authorize: &authorize/2, poll: &poll/2]},
@@ -409,6 +447,7 @@ defmodule EventsFixture do
       region: region,
       live?: live?,
       retired: Keyword.get(opts, :retired),
+      catalog_added: Keyword.get(opts, :catalog_added),
       checkpoint: if(live?, do: "after-resume", else: "caught-up"),
       pulls: :atomics.new(1, [])
     }
@@ -454,6 +493,7 @@ defmodule EventsFixture do
         {:gap, "after-gap"}
 
       {4, true} ->
+        _phase = :atomics.compare_exchange(handle.catalog_added, 1, 0, 1)
         {:event, occurrence("resumed", handle.region) |> Map.put("cursor", handle.checkpoint)}
 
       {3, false} ->
@@ -462,7 +502,20 @@ defmodule EventsFixture do
       {5, true} ->
         {:position, handle.checkpoint}
 
-      {_position, _live?} ->
+      {_position, true} ->
+        case :atomics.compare_exchange(handle.catalog_added, 1, 2, 3) do
+          :ok ->
+            {:event,
+             occurrence("catalog-continued", handle.region) |> Map.put("cursor", "after-catalog")}
+
+          3 ->
+            idle_position("after-catalog")
+
+          _phase ->
+            idle_position(handle.checkpoint)
+        end
+
+      {_position, false} ->
         idle_position(handle.checkpoint)
     end
   end

@@ -19,6 +19,7 @@ const elixir = process.env.SNODO_ELIXIR ?? "elixir";
 const env = { ...process.env, ERL_FLAGS: process.env.ERL_FLAGS ?? "+S 4:4" };
 const protocol = "2026-07-28";
 const subscriptionKey = "io.modelcontextprotocol/subscriptionId";
+const addedType = "catalog.added";
 const cursorlessType = "cursorless.changed";
 const retiringType = "retiring.changed";
 const retiringHttpAbort = Symbol("retiring HTTP request aborted");
@@ -256,7 +257,7 @@ async function verifyRemovedPush(client, events, wire, fixtureOutput) {
     assert.equal(refresh.length, 1);
     const refreshed = await wire.received.waitFor((message) => message.id === refresh[0].id);
     assert.deepEqual(refreshed.result.events.map((event) => event.name),
-      ["counter.changed", cursorlessType, "live.changed", pollEvent]);
+      [addedType, "counter.changed", cursorlessType, "live.changed", pollEvent]);
     await fixtureOutput.closed.waitFor((value) => value.id === stream.id, 10_000);
     // A later stdout response gives the stdio observer a checkpoint after completion.
     await within(client.discover(), 5_000);
@@ -402,6 +403,25 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
     assert.equal(resumedEvent.params.eventId, resumed.eventId);
     assert.equal(heartbeat.params.cursor, resumed.cursor);
 
+    const updatedCatalog = await within(events.list(), 5_000);
+    const additions = updatedCatalog.events.filter((descriptor) => descriptor.name === addedType);
+    assert.deepEqual(additions.map((descriptor) => descriptor.delivery), [["poll"]]);
+    assert.deepEqual(updatedCatalog.events.filter((descriptor) => descriptor.name !== addedType), catalog.events);
+
+    const continuedResult = await within(client.callTool({ name: "catalog_continue", arguments: {} }), 5_000);
+    assert.equal(Boolean(continuedResult.isError), false);
+    const { value: continued } = await within(iterator.next(), 5_000);
+    assert.equal(continued.eventId, "catalog-continued");
+    assert.equal(continued.cursor, "after-catalog");
+    const continuedEvent = await wire.received.waitFor((message) =>
+      belongsToReplacement(message) && message.method === "notifications/events/event" &&
+      message.params.eventId === continued.eventId);
+    assert.equal(continuedEvent.params.cursor, continued.cursor);
+    const liveHeartbeat = await wire.received.waitFor((message) =>
+      belongsToReplacement(message) && message.method === "notifications/events/heartbeat" &&
+      message.params.cursor === continued.cursor);
+    assert.ok(wire.received.values.indexOf(liveHeartbeat) > wire.received.values.indexOf(continuedEvent));
+
     await assert.rejects(events.subscribe({ ...options, arguments: { region: "over-quota" } }),
       (error) => error.kind === "resourceExhausted");
     quotaRequest = wire.sent.find((message) => message.method === "events/stream" &&
@@ -439,12 +459,15 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
     assert.deepEqual(liveFrames.filter((message) => message.method === "notifications/events/active"), [active, gap]);
     assert.deepEqual(liveFrames.filter((message) => belongsToReplacement(message) &&
       message.method === "notifications/events/error"), [error]);
+    assert.equal(liveFrames.some((message) => belongsToReplacement(message) &&
+      message.method === "notifications/events/terminated"), false);
     assert.deepEqual(liveGaps, ["after-gap"]);
     assert.deepEqual(reports.map((error) => error.cause?.code), [pushError.code, pushError.code]);
   } finally {
     await replacement.cancel();
   }
-  await fixtureOutput.closed.waitFor((value) => value.id === replacementRequest.id, 10_000);
+  const replacementClose = await fixtureOutput.closed.waitFor((value) => value.id === replacementRequest.id, 10_000);
+  assert.equal(replacementClose.reason, name === "stdio" ? "cancelled" : "disconnected");
   assert.deepEqual(wire.sent.filter((message) => message.method === "events/stream"),
     [request, replacementRequest, quotaRequest]);
   await verifyCursorlessPush(events, wire, fixtureOutput);
@@ -453,6 +476,7 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
   return {
     transport: name, poll: "polled", pollGap: pollGaps[0], push: "pushed", gap: gaps[0], heartbeat: "caught-up",
     livePoll: ["live-1", "live-2"], livePushCursor: "live-after", livePushGap: liveGaps[0],
+    addedType,
     cursorlessPush: true, cancellation: close.reason, quota: "resourceExhausted", removedType: "notFound",
     mirroredHeaders: Boolean(http),
   };
