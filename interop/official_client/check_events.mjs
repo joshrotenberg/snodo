@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import { Client, ProtocolError, SdkHttpError, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { EventsClientExtension, verifyWebhookRequest } from "@modelcontextprotocol/client/ext/events";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import * as z from "zod/v4";
 
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const fixture = path.join(project, "interop/official_client/events_fixture.exs");
@@ -381,6 +382,7 @@ async function verifyPlugSubscriptionCapacity(client, events, wire, fixtureOutpu
     assert.equal(reply.error.code, -32025);
     assert.deepEqual(reply.error.data, { limit: "subscriptions", max: 1 });
     assert.equal(listenExchange.signal.aborted, false);
+    await verifyPlugCatalogRefresh(client, events, wire, listenExchange);
   } finally {
     await replacement.close();
   }
@@ -400,6 +402,37 @@ async function verifyPlugSubscriptionCapacity(client, events, wire, fixtureOutpu
   }
   const reopenedClose = await fixtureOutput.closed.waitFor((value) => value.id === reopenedRequest.id);
   assert.equal(reopenedClose.reason, "disconnected");
+}
+
+async function verifyPlugCatalogRefresh(client, events, wire, listenExchange) {
+  const before = await events.list();
+  const namesBefore = before.events.map((event) => event.name);
+  assert.ok(!namesBefore.includes(retiringType));
+
+  const method = "notifications/events/list_changed";
+  const notices = observe();
+  client.setNotificationHandler(method, {
+    params: z.object({ _meta: z.object({ [subscriptionKey]: z.union([z.string(), z.number()]) }) }),
+  }, (params) => notices.record(params));
+  try {
+    const refresh = notices.waitFor(() => true, 5_000).then((notice) => {
+      const id = listenExchange.body.id;
+      assert.equal(notice._meta[subscriptionKey], id);
+      const frame = sseFrames(listenExchange.sse ?? "").find((message) => message.method === method);
+      assert.equal(frame?.params?._meta?.[subscriptionKey], id, "expected the notice on the listener response");
+      return events.list();
+    });
+    const [refreshed, restored] = await Promise.all([
+      refresh, within(client.callTool({ name: "catalog_restore", arguments: {} }), 5_000),
+    ]);
+    assert.deepEqual(restored.content, [{ type: "text", text: "restored" }]);
+    assert.deepEqual(refreshed.events.map((event) => event.name),
+      [...namesBefore, retiringType].sort());
+    const frames = wire.received.values.filter((message) => message.method === method);
+    assert.equal(frames.length, 1, "expected one catalog notice across SDK responses");
+  } finally {
+    client.removeNotificationHandler(method);
+  }
 }
 
 async function openPushAfterListenerClose(events, options) {
@@ -693,7 +726,7 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
     livePushCursor: "live-after", livePushGap: liveGaps[0],
     addedType,
     cursorlessPush: true, cancellation: close.reason, quota: "resourceExhausted", removedType: "notFound",
-    ...(name === "plug" && { mixedSubscriptionQuota: true }),
+    ...(name === "plug" && { mixedSubscriptionQuota: true, catalogNotificationRefresh: true }),
     mirroredHeaders: Boolean(http),
   };
 }
@@ -763,6 +796,17 @@ async function http(name) {
           const response = await fetch(input, init);
           exchange.status = response.status;
           exchange.contentType = response.headers.get("content-type");
+          if (body.method === "subscriptions/listen" && /^text\/event-stream\b/u.test(exchange.contentType)) {
+            exchange.sse = "";
+            const decoder = new TextDecoder();
+            const observed = response.body.pipeThrough(new TransformStream({
+              transform(chunk, controller) {
+                exchange.sse += decoder.decode(chunk, { stream: true });
+                controller.enqueue(chunk);
+              },
+            }));
+            return new Response(observed, response);
+          }
           return response;
         }
         return fetch(input, init);
@@ -783,18 +827,21 @@ async function http(name) {
     });
     assert.equal(response.status, 200);
     assert.match(response.headers.get("content-type"), /^text\/event-stream\b/);
-    const records = (await response.text()).replace(/\r\n?/gu, "\n").split("\n\n");
-    records.pop(); // SSE dispatches only records followed by a blank line.
-    const frames = records.flatMap((frame) => {
-      const data = frame.split("\n")
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).replace(/^ /u, ""))
-        .join("\n");
-      return data ? [JSON.parse(data)] : [];
-    });
-    verifyTerminatedFrames(frames, retirement.body.id);
+    verifyTerminatedFrames(sseFrames(await response.text()), retirement.body.id);
   });
   return result;
+}
+
+function sseFrames(text) {
+  const records = text.replace(/\r\n?/gu, "\n").split("\n\n");
+  records.pop(); // SSE dispatches only records followed by a blank line.
+  return records.flatMap((frame) => {
+    const data = frame.split("\n")
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).replace(/^ /u, ""))
+      .join("\n");
+    return data ? [JSON.parse(data)] : [];
+  });
 }
 
 async function withWebhookReceiver(check, acknowledgement) {

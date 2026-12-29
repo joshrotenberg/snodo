@@ -33,6 +33,7 @@ defmodule EventsFixture do
   @moduledoc false
 
   alias Snodo.Error
+  alias Snodo.Extensions.Events
 
   alias Snodo.Extensions.Events.Webhook.{
     Delivery,
@@ -42,6 +43,7 @@ defmodule EventsFixture do
     Worker
   }
 
+  alias Snodo.Subscription.Hub
   alias Snodo.Transport.StreamableHTTP.Server
 
   @behaviour Snodo.Extensions.Events.PushSource
@@ -83,17 +85,35 @@ defmodule EventsFixture do
     end
   end
 
-  def runtime(subscription_source \\ nil) do
+  defmodule CatalogRestore do
+    @moduledoc false
+    use Snodo.Tool,
+      name: "catalog_restore",
+      description: "Restore the retired event and notify listeners"
+
+    @impl true
+    def call(_arguments, _context) do
+      {hub, retired} = Agent.get(__MODULE__, & &1)
+      :ok = :atomics.put(retired, 1, 0)
+      {:ok, _report} = Hub.publish(hub, Events.list_changed_event())
+      {:ok, Snodo.Result.text("restored")}
+    end
+  end
+
+  def runtime(hub \\ nil) do
     # The descriptor starts hidden, becomes visible, then waits for a release before delivery.
     catalog_added = :atomics.new(1, [])
+    retired = :atomics.new(1, [])
     {:ok, _control} = Agent.start_link(fn -> catalog_added end, name: CatalogContinue)
     router = Snodo.Router.register_tool(Snodo.Router.new(), CatalogContinue)
 
-    runtime(
-      extension(catalog_added, not is_nil(subscription_source)),
-      router,
-      subscription_source
-    )
+    if hub do
+      {:ok, _control} = Agent.start_link(fn -> {hub, retired} end, name: CatalogRestore)
+      router = Snodo.Router.register_tool(router, CatalogRestore)
+      runtime(extension(catalog_added, retired, true), router, Hub.source(hub))
+    else
+      runtime(extension(catalog_added, retired, false), router, nil)
+    end
   end
 
   defp runtime(extension, router, subscription_source) do
@@ -106,9 +126,8 @@ defmodule EventsFixture do
     )
   end
 
-  defp extension(catalog_added, list_changed) do
+  defp extension(catalog_added, retired, list_changed) do
     {:ok, leases} = Agent.start_link(fn -> %{} end)
-    retired = :atomics.new(1, [])
     shared_event = occurrence("shared-live", "All regions")
 
     Snodo.Extensions.Events.extension(
@@ -648,7 +667,7 @@ case System.argv() do
       Bandit.start_link(
         plug:
           {Snodo.Transport.Plug,
-           runtime: EventsFixture.runtime(Snodo.Subscription.Hub.source(hub)),
+           runtime: EventsFixture.runtime(hub),
            executor: executor,
            disconnect_probe_ms: 10,
            subscription_keepalive_ms: 50,
