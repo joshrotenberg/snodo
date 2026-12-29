@@ -109,19 +109,16 @@ async function checkSnodo(...args) {
   return JSON.parse(stdout);
 }
 
-async function checkHttp() {
-  const handler = createMcpHandler(buildServer);
+async function checkHttp(build, check, handleRequest) {
+  const handler = createMcpHandler(build);
   const listener = createServer(toNodeHandler({
-    async fetch(request, context) {
-      if (request.method === "POST") checkLivePollCursor(await request.clone().json());
-      return handler.fetch(request, context);
-    },
+    fetch: (request, context) => handleRequest(request, () => handler.fetch(request, context)),
   }, { onerror: console.error }));
   listener.listen(0, "127.0.0.1");
   await once(listener, "listening");
   try {
     const { port } = listener.address();
-    return await checkSnodo("--http", `http://127.0.0.1:${port}/mcp`);
+    return await check(`http://127.0.0.1:${port}/mcp`);
   } finally {
     try {
       await handler.close();
@@ -132,6 +129,128 @@ async function checkHttp() {
       });
     }
   }
+}
+
+function silenceAfterHeartbeat(response, state) {
+  assert.equal(response.headers.get("content-type"), "text/event-stream");
+  let pending = "";
+  let checkpoint;
+  const frames = new TransformStream({
+    transform(chunk, controller) {
+      if (state.silenced) return;
+
+      pending += chunk;
+      let boundary;
+      while ((boundary = /\r?\n\r?\n/u.exec(pending))) {
+        const end = boundary.index + boundary[0].length;
+        const frame = pending.slice(0, end);
+        pending = pending.slice(end);
+
+        if (checkpoint !== undefined) {
+          // Establish frame loss before the caller starts timing silence from the checkpoint.
+          state.silenced = true;
+          pending = "";
+          controller.enqueue(checkpoint);
+          break;
+        }
+
+        const data = /^data: (.+)$/mu.exec(frame);
+        const message = data && JSON.parse(data[1]);
+        if (message?.method === "notifications/events/heartbeat" &&
+            message.params.cursor === state.resumeCursor) {
+          checkpoint = frame;
+        } else {
+          controller.enqueue(frame);
+        }
+      }
+    },
+  });
+  const body = response.body.pipeThrough(new TextDecoderStream())
+    .pipeThrough(frames).pipeThrough(new TextEncoderStream());
+  return new Response(body, response);
+}
+
+async function checkSilentPush() {
+  const extension = new EventsExtension({ checkIntervalMs: 50, heartbeatMs: 350 });
+  const unsubscribe = new EventEmitter();
+  const scenarios = new Map([
+    ["replay.changed", { startCursor: "before", resumeCursor: "after-heartbeat", requests: [], opened: [], released: [] }],
+    ["cursorless.changed", { startCursor: null, resumeCursor: null, requests: [], opened: [], released: [] }],
+  ]);
+
+  for (const [name, state] of scenarios) {
+    const streams = new Map();
+    extension.registerEvent(name, {
+      inputSchema: z.object({}),
+      payloadSchema: z.object({}),
+      delivery: { push: true, webhook: false },
+      onSubscribe({ subscriptionId }) {
+        state.opened.push(subscriptionId);
+        streams.set(subscriptionId, { resumed: state.requests.length === 2, checks: 0 });
+      },
+      onUnsubscribe({ subscriptionId }) {
+        streams.delete(subscriptionId);
+        state.released.push(subscriptionId);
+        unsubscribe.emit(name);
+      },
+      check({ subscriptionId }, _args, cursor) {
+        const stream = streams.get(subscriptionId);
+        const eventId = stream.resumed ? "resumed" : "initial";
+        if (state.startCursor === null) {
+          assert.equal(cursor, null);
+          stream.checks++;
+          return { cursor: null, events: stream.checks === 2 ? [{ eventId, data: {} }] : [] };
+        }
+        if (cursor === "before") return { cursor: "after-event", events: [{ eventId, data: {} }] };
+        if (stream.resumed && cursor === state.resumeCursor) {
+          return { cursor: "after-resume", events: [{ eventId, data: {} }] };
+        }
+        return { cursor: cursor === "after-event" ? state.resumeCursor : cursor, events: [] };
+      },
+    });
+  }
+
+  const build = () => {
+    const server = new McpServer(
+      { name: "official-typescript-events-reconnect", version: "1.0.0" }, { extensions: [extension] },
+    );
+    server.registerTool("wait-for-stream-release", {
+      inputSchema: z.object({ name: z.enum([...scenarios.keys()]), count: z.int().min(1).max(2) }),
+      outputSchema: z.object({ released: z.int() }),
+    }, async ({ name, count }) => {
+      const state = scenarios.get(name);
+      const signal = AbortSignal.timeout(4_000);
+      while (state.released.length < count) await once(unsubscribe, name, { signal });
+      assert.equal(state.opened.length, count);
+      assert.deepEqual(state.released, state.opened);
+      return { content: [], structuredContent: { released: state.released.length } };
+    });
+    return server;
+  };
+
+  return checkHttp(build, async (endpoint) => {
+    const result = await checkSnodo("--reconnect-http", endpoint);
+    for (const [name, state] of scenarios) {
+      assert.deepEqual(
+        state.requests.map((request) => request.params.cursor), [state.startCursor, state.resumeCursor], name,
+      );
+      assert.notEqual(state.requests[0].id, state.requests[1].id);
+      assert.equal(state.silenced, true, `expected a discarded SDK frame for ${name}`);
+      assert.equal(state.opened.length, 2);
+      assert.equal(new Set(state.opened).size, 2);
+      assert.deepEqual(state.released, state.opened);
+    }
+    return result;
+  }, async (request, forward) => {
+    if (request.method !== "POST") return forward();
+    const message = await request.clone().json();
+    const state = message.method === "events/stream" && scenarios.get(message.params?.name);
+    if (!state) return forward();
+    const first = state.requests.length === 0;
+    state.requests.push(message);
+    const response = await forward();
+    return first ? silenceAfterHeartbeat(response, state) : response;
+  });
 }
 
 if (process.argv[2] === "--serve-stdio") {
@@ -148,6 +267,10 @@ if (process.argv[2] === "--serve-stdio") {
   };
 } else {
   const stdio = await checkSnodo("--stdio", process.execPath, fileURLToPath(import.meta.url));
-  const http = await checkHttp();
-  console.log(JSON.stringify({ stdio, http }));
+  const http = await checkHttp(buildServer, (endpoint) => checkSnodo("--http", endpoint), async (request, forward) => {
+    if (request.method === "POST") checkLivePollCursor(await request.clone().json());
+    return forward();
+  });
+  const reconnect = await checkSilentPush();
+  console.log(JSON.stringify({ stdio, http, reconnect }));
 }
