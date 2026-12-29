@@ -67,6 +67,9 @@ their output as `official-client-acceptance`, including on check failures.
   polling interval. The replay poll also drains an empty advancing
   `hasMore` page before the configured poll floor and waits for the floor
   after an empty truncated page, advancing the cursor in both cases.
+  A cursorless `hasMore` page containing only a repeat also waits for the
+  floor. Only the original occurrence reaches that iterator, while a second
+  subscription with the same arguments receives the same event ID independently.
   A replacement push stream
   can use the released subscription slot, start at the current position with
   a null cursor, and receive live events. A retention gap during that stream

@@ -109,6 +109,7 @@ defmodule EventsFixture do
   defp extension(catalog_added, list_changed) do
     {:ok, leases} = Agent.start_link(fn -> %{} end)
     retired = :atomics.new(1, [])
+    shared_event = occurrence("shared-live", "All regions")
 
     Snodo.Extensions.Events.extension(
       list_changed: list_changed,
@@ -129,7 +130,7 @@ defmodule EventsFixture do
          [authorize: &authorize/2, push: {__MODULE__, [replay: false]}]},
         {descriptor("santé.changed"), [authorize: &authorize/2, poll: &poll/2]},
         {descriptor("live.changed"),
-         [authorize: &authorize/2, poll: {:live, &live_poll(&1, &2, leases)}]},
+         [authorize: &authorize/2, poll: {:live, &live_poll(&1, &2, leases, shared_event)}]},
         {descriptor("retiring.changed"),
          [
            authorize: &authorize/2,
@@ -439,7 +440,12 @@ defmodule EventsFixture do
     {:ok, %{"events" => [], "cursor" => cursor || "before", "nextPollMs" => 30_000}}
   end
 
-  defp live_poll(%{"arguments" => %{"region" => region} = arguments}, context, leases) do
+  defp live_poll(
+         %{"arguments" => %{"region" => region} = arguments},
+         context,
+         leases,
+         shared_event
+       ) do
     key = {context.auth, arguments}
 
     position =
@@ -449,11 +455,30 @@ defmodule EventsFixture do
       end)
 
     {events, more?, interval} =
-      case position do
-        0 -> {[], false, 1_000}
-        1 -> {[occurrence("live-1", region)], true, 60_000}
-        2 -> {[occurrence("live-2", region)], false, 60_000}
-        _ -> {[], false, 60_000}
+      case {region, position} do
+        {"Dedup region", page} when page in [0, 1] ->
+          {[shared_event], true, 60_000}
+
+        {"Dedup region", 2} ->
+          {[occurrence("after-duplicate", region)], false, 60_000}
+
+        {"Dedup region", 3} ->
+          {[shared_event], false, 60_000}
+
+        {"Dedup region", _position} ->
+          {[], false, 60_000}
+
+        {_region, 0} ->
+          {[], false, 1_000}
+
+        {_region, 1} ->
+          {[occurrence("live-1", region)], true, 60_000}
+
+        {_region, 2} ->
+          {[occurrence("live-2", region)], false, 60_000}
+
+        _ ->
+          {[], false, 60_000}
       end
 
     {:ok, %{"events" => events, "cursor" => nil, "hasMore" => more?, "nextPollMs" => interval}}
