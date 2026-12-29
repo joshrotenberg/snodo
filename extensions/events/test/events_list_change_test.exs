@@ -6,6 +6,7 @@ defmodule Snodo.Extensions.EventsListChangeTest do
   alias Snodo.Client
   alias Snodo.Client.Subscription
   alias Snodo.Extensions.Events
+  alias Snodo.Extensions.Events.Client, as: EventsClient
   alias Snodo.Extensions.Events.Webhook.SubscriptionStore
   alias Snodo.Server.Runtime
   alias Snodo.Subscription.Hub
@@ -62,6 +63,54 @@ defmodule Snodo.Extensions.EventsListChangeTest do
   end
 
   for transport <- [:stdio, :http] do
+    @tag transport: transport
+    test "cancelling Events push frees a shared subscription slot over #{transport}", %{
+      transport: transport
+    } do
+      {client, reveal, complete, await_close} = connect_catalog(transport, max_subscriptions: 2)
+
+      try do
+        assert {:ok, %{"events" => [%{"name" => "feed.changed"} = feed]}} =
+                 Client.request(client, "events/list")
+
+        assert {:ok, selected} = Client.listen(client, @filter)
+        assert selected.accepted == @filter
+        push = open_feed(client, feed)
+        selected_id = selected.id
+        push_id = push.id
+        assert selected_id != push_id
+
+        assert_push_capacity(client, feed)
+
+        assert {:error,
+                %Snodo.Error{code: -32_603, message: "Server subscription capacity exhausted"}} =
+                 Client.listen(client, @filter)
+
+        assert :ok = Subscription.close(push)
+        reason = close_reason(transport)
+
+        assert {:ok, %{"stream" => "push", "id" => ^push_id, "reason" => ^reason}} =
+                 await_close.()
+
+        assert {:ok, replacement} = Client.listen(client, %{"eventsListChanged" => false})
+        assert replacement.accepted == %{}
+        assert replacement.id not in [selected_id, push_id]
+        assert_push_capacity(client, feed)
+
+        assert :ok = reveal.()
+
+        assert {:notification, "notifications/events/list_changed",
+                %{"_meta" => %{@subscription_id => ^selected_id}}} =
+                 Subscription.next(selected, 1_000)
+
+        assert :ok = complete.()
+        assert {:closed, :complete} = Subscription.next(selected, 1_000)
+        assert {:closed, :complete} = Subscription.next(replacement, 1_000)
+      after
+        Client.close(client)
+      end
+    end
+
     @tag transport: transport
     test "cancelling one catalog listener leaves the other listener and push active over #{transport}",
          %{
@@ -240,6 +289,11 @@ defmodule Snodo.Extensions.EventsListChangeTest do
   defp close_reason(:stdio), do: "cancelled"
   defp close_reason(:http), do: "disconnected"
 
+  defp assert_push_capacity(client, feed) do
+    assert {:error, %Snodo.Error{code: -32_025, data: %{"limit" => "subscriptions", "max" => 2}}} =
+             EventsClient.open_push(client, feed, %{})
+  end
+
   # Deliver every notification on the push response so the test sees misrouted methods.
   defp decode_push_frame(:opening, id, %{
          "method" => "notifications/events/active",
@@ -267,7 +321,9 @@ defmodule Snodo.Extensions.EventsListChangeTest do
      )}
   end
 
-  defp connect_catalog(:http) do
+  defp connect_catalog(transport, opts \\ [])
+
+  defp connect_catalog(:http, opts) do
     publication = start_supervised!({Agent, &CatalogFixture.publication_state/0})
     observer = start_supervised!({Task, &CatalogFixture.observe_close/0})
 
@@ -277,7 +333,7 @@ defmodule Snodo.Extensions.EventsListChangeTest do
         instrumentation: {CatalogFixture, observer}
       )
 
-    server = start_supervised!({Server, runtime: runtime, port: 0})
+    server = start_supervised!({Server, [runtime: runtime, port: 0] ++ opts})
 
     {:ok, client} =
       Client.connect({:http, Server.url(server)}, client_capabilities: @client_capabilities)
@@ -290,14 +346,20 @@ defmodule Snodo.Extensions.EventsListChangeTest do
      fn -> CatalogFixture.await_close(observer) end}
   end
 
-  defp connect_catalog(:stdio) do
+  defp connect_catalog(:stdio, opts) do
     elixir = System.find_executable("elixir")
     core = Snodo.Client |> :code.which() |> List.to_string() |> Path.dirname()
     events = Path.expand(Mix.Project.compile_path())
 
+    arguments =
+      case Keyword.fetch(opts, :max_subscriptions) do
+        {:ok, limit} -> ["--serve-catalog", Integer.to_string(limit)]
+        :error -> ["--serve-catalog"]
+      end
+
     {:ok, client} =
       Client.connect(
-        {:stdio, elixir, ["-pa", core, "-pa", events, @stdio_fixture, "--serve-catalog"]},
+        {:stdio, elixir, ["-pa", core, "-pa", events, @stdio_fixture | arguments]},
         client_capabilities: @client_capabilities
       )
 
