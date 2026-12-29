@@ -382,24 +382,10 @@ async function http(name) {
   });
 }
 
-async function webhookRoutes() {
+async function withWebhookReceiver(check, acknowledgement) {
   const callback = "https://receiver.example.invalid/events";
   const events = new EventsClientExtension({ webhook: { url: callback } });
   const receive = events.createWebhookHandler();
-  let releaseAcknowledgement;
-  const acknowledgement = new Promise((resolve) => { releaseAcknowledgement = resolve; });
-  let recordGapRefresh;
-  const firstGapRefresh = new Promise((resolve) => { recordGapRefresh = resolve; });
-  let releaseGapRefresh;
-  const gapCheckpoint = new Promise((resolve) => { releaseGapRefresh = resolve; });
-  let activeSubscription;
-  let phase = "initial";
-  const checkpointReached = () => { phase = "pending"; };
-  const gapReceived = () => { phase = "gap-reported"; };
-  const acknowledge = () => {
-    phase = "acknowledged";
-    releaseAcknowledgement();
-  };
 
   const receiver = createServer(async (incoming, outgoing) => {
     if (incoming.method !== "POST" || incoming.url !== "/events") {
@@ -423,8 +409,31 @@ async function webhookRoutes() {
   receiver.listen(0, "127.0.0.1");
   await once(receiver, "listening");
 
-  return withCleanup(async () => {
-    const port = String(receiver.address().port);
+  return withCleanup(() => check(events, String(receiver.address().port)), async () => {
+    const closed = once(receiver, "close");
+    receiver.close();
+    receiver.closeAllConnections();
+    await closed;
+  });
+}
+
+async function webhookRoutes() {
+  let releaseAcknowledgement;
+  const acknowledgement = new Promise((resolve) => { releaseAcknowledgement = resolve; });
+  let recordGapRefresh;
+  const firstGapRefresh = new Promise((resolve) => { recordGapRefresh = resolve; });
+  let releaseGapRefresh;
+  const gapCheckpoint = new Promise((resolve) => { releaseGapRefresh = resolve; });
+  let activeSubscription;
+  let phase = "initial";
+  const checkpointReached = () => { phase = "pending"; };
+  const gapReceived = () => { phase = "gap-reported"; };
+  const acknowledge = () => {
+    phase = "acknowledged";
+    releaseAcknowledgement();
+  };
+
+  return withWebhookReceiver((events, port) => {
     return withHttpFixture(["--webhook-routes", port], async (endpoint, _output, child, lines) => {
       const exchanges = observe();
       const transport = new StreamableHTTPClientTransport(endpoint, {
@@ -468,12 +477,7 @@ async function webhookRoutes() {
         return client.close();
       });
     });
-  }, async () => {
-    const closed = once(receiver, "close");
-    receiver.close();
-    receiver.closeAllConnections();
-    await closed;
-  });
+  }, acknowledgement);
 }
 
 async function verifyWebhookRoutes(
@@ -654,15 +658,71 @@ async function webhook() {
   return { event: delivered.kind, retry: true, rotation: true, gap: true, terminated: true, verification: true };
 }
 
+async function webhookTermination() {
+  return withWebhookReceiver((events, port) =>
+    withHttpFixture(["--webhook-termination", port], async (endpoint, _output, child, lines) => {
+      const exchanges = [];
+      const transport = new StreamableHTTPClientTransport(endpoint, {
+        fetch: async (input, init) => {
+          const request = new Request(input, init);
+          const method = request.headers.get("mcp-method");
+          if (method !== "events/subscribe" && method !== "events/unsubscribe") {
+            return fetch(input, init);
+          }
+          const exchange = { method };
+          exchanges.push(exchange);
+          const response = await fetch(input, init);
+          exchange.body = await response.clone().json();
+          return response;
+        },
+      });
+      const client = new Client({ name: "snodo-webhook-termination-check", version: "1.0.0" }, {
+        extensions: [events], versionNegotiation: { mode: { pin: protocol } },
+      });
+      const options = {
+        name: "counter.changed", delivery: "webhook", arguments: { region }, cursor: "before",
+      };
+
+      return withCleanup(async () => {
+        await client.connect(transport, { signal: AbortSignal.timeout(10_000) });
+        const subscription = await within(events.subscribe(options), 5_000);
+        await withCleanup(async () => {
+          assert.equal(subscription.deliveryMode, "webhook");
+          const { id, refreshBefore } = exchanges[0].body.result;
+          const refreshDeadline = Date.parse(refreshBefore);
+          assert.ok(Number.isFinite(refreshDeadline));
+          const removed = once(lines, "line", { signal: AbortSignal.timeout(4_000) })
+            .then(([line]) => JSON.parse(line));
+          const ended = assert.rejects(within(subscription[Symbol.asyncIterator]().next(), 4_000),
+            (error) => error.kind === "forbidden" && error.data?.reason === "fixture retired access");
+          child.stdin.write("terminate\n");
+          const [result] = await Promise.all([removed, ended]);
+          assert.deepEqual(result, { webhook_terminated: id });
+
+          // Wait inside the subscription scope so cleanup cannot stop a retained refresh timer.
+          await delay(Math.max(0, refreshDeadline - Date.now()));
+          assert.deepEqual(exchanges.map(({ method }) => method), ["events/subscribe"]);
+        }, () => subscription.cancel());
+
+        assert.deepEqual(exchanges.map(({ method }) => method), ["events/subscribe"]);
+        await assert.rejects(within(events.subscribe(options), 4_000),
+          (error) => error.kind === "forbidden");
+        assert.deepEqual(exchanges.map(({ method }) => method), ["events/subscribe", "events/subscribe"]);
+        return { transport: "http", terminated: "forbidden", freshSubscribe: "forbidden" };
+      }, () => client.close());
+    }));
+}
+
 const args = process.argv.slice(2);
-const modes = ["stdio", "http", "plug", "webhook", "webhook-routes"];
+const modes = ["stdio", "http", "plug", "webhook", "webhook-routes", "webhook-termination"];
 assert.ok(args.length === 0 || (args.length === 1 && modes.some((mode) => args[0] === `--${mode}`)),
-  "usage: npm run check:events -- [--stdio|--http|--plug|--webhook|--webhook-routes]");
+  `usage: npm run check:events -- [${modes.map((mode) => `--${mode}`).join("|")}]`);
 const selected = args.length === 0 ? modes : [args[0].slice(2)];
 const results = { events: [] };
 for (const mode of selected) {
   if (mode === "webhook") results.webhookMessages = await webhook();
   else if (mode === "webhook-routes") results.webhookRoutes = await webhookRoutes();
+  else if (mode === "webhook-termination") results.webhookTermination = await webhookTermination();
   else results.events.push(await (mode === "stdio" ? stdio() : http(mode)));
 }
 process.stdout.write(JSON.stringify(results) + "\n");
