@@ -490,7 +490,7 @@ defmodule EventsFixture do
           {[], false, 60_000}
 
         {_region, 0} ->
-          {[], false, 1_000}
+          {[], false, 3_500}
 
         {_region, 1} ->
           {[occurrence("live-1", region)], true, 60_000}

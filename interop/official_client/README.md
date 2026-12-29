@@ -65,8 +65,9 @@ their output as `official-client-acceptance`, including on check failures.
   `onerror` and receives the next event on the same stream. A stale poll
   cursor yields a truncated empty batch. The SDK reports the fresh cursor
   through `onGap` and uses it on the next poll to resume delivery. The live
-  poll uses a null cursor and drains two event pages before the regular
-  polling interval. The HTTP harness omits the normally null cursor from
+  poll uses a null cursor and waits for the server's 3.5-second interval
+  before polling again, with the SDK floor set to two seconds. It then drains
+  two event pages. The HTTP harness omits the normally null cursor from
   the first event page. The SDK still delivers both events and sends null
   on its next poll without reporting a gap. The replay poll also drains an
   empty advancing `hasMore` page before the configured poll floor and waits

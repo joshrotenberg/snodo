@@ -158,22 +158,30 @@ async function verifyLivePoll(events, wire, omitCursor) {
     const requests = wire.sent.filter((message) =>
       message.method === "events/poll" && message.params.name === "live.changed");
     assert.equal(requests.length, 3);
+    const replies = await Promise.all(requests.map(({ id }) =>
+      wire.received.waitFor((message) => message.id === id)));
 
-    const batches = [];
-    for (const [index, request] of requests.entries()) {
-      assert.equal(request.params.cursor, null);
-      const { result } = await wire.received.waitFor((message) => message.id === request.id);
+    const batches = replies.map(({ result }, index) => {
+      assert.equal(requests[index].params.cursor, null);
       const hasCursor = !omitCursor || index !== 1;
       assert.equal(Object.hasOwn(result, "cursor"), hasCursor);
       assert.equal(result.cursor, hasCursor ? null : undefined);
       assert.equal(result.truncated, false);
-      batches.push([result.events.map((event) => event.eventId), result.hasMore, result.nextPollMs]);
-    }
+      return [result.events.map((event) => event.eventId), result.hasMore, result.nextPollMs];
+    });
     assert.deepEqual(batches, [
-      [[], false, 1_000],
+      [[], false, 3_500],
       [["live-1"], true, 60_000],
       [["live-2"], false, 60_000],
     ]);
+
+    const [initial] = replies;
+    const waitMs = wire.times.get(requests[1]) - wire.times.get(initial);
+    const expectedWaitMs = initial.result.nextPollMs;
+    // Allow scheduling slack without accepting an added client floor.
+    assert.ok(waitMs >= expectedWaitMs - 100 && waitMs <= expectedWaitMs + 1_500,
+      `live poll waited ${Math.round(waitMs)}ms after the server requested ${expectedWaitMs}ms`);
+    return Math.round(waitMs);
   } finally {
     await poll.cancel();
   }
@@ -571,7 +579,7 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
   }
 
   const omitLivePollCursor = name === "http";
-  await verifyLivePoll(events, wire, omitLivePollCursor);
+  const livePollWaitMs = await verifyLivePoll(events, wire, omitLivePollCursor);
   await verifyEmptyPollPages(events, wire);
   await verifyCursorlessPollDedup(events, wire);
 
@@ -729,7 +737,7 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
 
   return {
     transport: name, poll: "polled", pollGap: pollGaps[0], push: "pushed", gap: gaps[0], heartbeat: "caught-up",
-    livePoll: ["live-1", "live-2"], emptyPollPages: true, cursorlessPollDedup: true,
+    livePoll: ["live-1", "live-2"], livePollWaitMs, emptyPollPages: true, cursorlessPollDedup: true,
     ...(omitLivePollCursor && { omittedPollCursor: true }),
     livePushCursor: "live-after", livePushGap: liveGaps[0],
     addedType,
