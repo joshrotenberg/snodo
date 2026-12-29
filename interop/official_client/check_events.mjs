@@ -26,6 +26,7 @@ const retiringHttpAbort = Symbol("retiring HTTP request aborted");
 const region = "Région 1";
 const expectedHeader = "=?base64?" + Buffer.from(region).toString("base64") + "?=";
 const pollEvent = "santé.changed";
+const pollIntervalFloorMs = 2_000;
 
 function observe() {
   const values = [];
@@ -61,9 +62,11 @@ function observeStderr(stream) {
 function observeTraffic(transport, timeline = []) {
   const received = observe();
   const sent = [];
+  const times = new WeakMap();
   const onmessage = transport.onmessage.bind(transport);
   transport.onmessage = (message, ...args) => {
     const snapshot = structuredClone(message);
+    times.set(snapshot, performance.now());
     timeline.push(snapshot);
     received.record(snapshot);
     return onmessage(message, ...args);
@@ -71,11 +74,12 @@ function observeTraffic(transport, timeline = []) {
   const send = transport.send.bind(transport);
   transport.send = (message, ...args) => {
     const snapshot = structuredClone(message);
+    times.set(snapshot, performance.now());
     timeline.push(snapshot);
     sent.push(snapshot);
     return send(message, ...args);
   };
-  return { sent, received, timeline };
+  return { sent, received, timeline, times };
 }
 
 function within(promise, timeout) {
@@ -123,7 +127,7 @@ async function verifyRefusal(endpoint, exchange, {
 }
 
 async function exercise(transport, name, fixtureOutput, http) {
-  const events = new EventsClientExtension();
+  const events = new EventsClientExtension({ pollIntervalFloorMs });
   const client = new Client({ name: "snodo-events-check", version: "1.0.0" }, {
     extensions: [events], versionNegotiation: { mode: { pin: protocol } },
   });
@@ -163,6 +167,45 @@ async function verifyLivePoll(events, wire) {
       [["live-1"], true, 60_000],
       [["live-2"], false, 60_000],
     ]);
+  } finally {
+    await poll.cancel();
+  }
+}
+
+async function verifyEmptyPollPages(events, wire) {
+  const start = wire.sent.length;
+  const gaps = [];
+  const poll = await events.subscribe({
+    name: pollEvent, delivery: "poll", arguments: { region }, cursor: "empty-start",
+    onGap: (cursor) => gaps.push(cursor),
+  });
+
+  try {
+    const { value } = await within(poll[Symbol.asyncIterator]().next(), 6_000);
+    assert.equal(value.eventId, "after-empty-pages");
+    assert.deepEqual(value.data, { region });
+
+    const requests = wire.sent.slice(start).filter((message) => message.method === "events/poll");
+    assert.deepEqual(requests.map((message) => message.params.cursor),
+      ["empty-start", "empty-filtered", "empty-reset"]);
+    const [filtered, truncated] = await Promise.all(requests.slice(0, 2).map((request) =>
+      wire.received.waitFor((message) => message.id === request.id)));
+    assert.deepEqual(filtered.result, {
+      resultType: "complete", events: [], cursor: "empty-filtered",
+      truncated: false, hasMore: true, nextPollMs: 60_000,
+    });
+    assert.deepEqual(truncated.result, {
+      resultType: "complete", events: [], cursor: "empty-reset",
+      truncated: true, hasMore: true, nextPollMs: 60_000,
+    });
+
+    const drainMs = wire.times.get(requests[1]) - wire.times.get(filtered);
+    const backoffMs = wire.times.get(requests[2]) - wire.times.get(truncated);
+    // Leave room for CI scheduling delays while distinguishing immediate drain from the floor.
+    assert.ok(drainMs < 1_000, `empty advancing page waited ${drainMs}ms before the next poll`);
+    assert.ok(backoffMs >= pollIntervalFloorMs - 100 && backoffMs < pollIntervalFloorMs + 1_000,
+      `empty truncated page waited ${backoffMs}ms around a ${pollIntervalFloorMs}ms floor`);
+    assert.deepEqual(gaps, ["empty-reset"]);
   } finally {
     await poll.cancel();
   }
@@ -428,6 +471,7 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
   }
 
   await verifyLivePoll(events, wire);
+  await verifyEmptyPollPages(events, wire);
 
   const gaps = [];
   const reports = [];
@@ -583,7 +627,7 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
 
   return {
     transport: name, poll: "polled", pollGap: pollGaps[0], push: "pushed", gap: gaps[0], heartbeat: "caught-up",
-    livePoll: ["live-1", "live-2"], livePushCursor: "live-after", livePushGap: liveGaps[0],
+    livePoll: ["live-1", "live-2"], emptyPollPages: true, livePushCursor: "live-after", livePushGap: liveGaps[0],
     addedType,
     cursorlessPush: true, cancellation: close.reason, quota: "resourceExhausted", removedType: "notFound",
     ...(name === "plug" && { mixedSubscriptionQuota: true }),

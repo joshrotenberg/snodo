@@ -410,6 +410,31 @@ defmodule EventsFixture do
      %{"events" => [occurrence("polled", region)], "cursor" => "after", "nextPollMs" => 30_000}}
   end
 
+  defp poll(%{"cursor" => "empty-start"}, _context) do
+    {:ok,
+     %{"events" => [], "cursor" => "empty-filtered", "hasMore" => true, "nextPollMs" => 60_000}}
+  end
+
+  defp poll(%{"cursor" => "empty-filtered"}, _context) do
+    {:ok,
+     %{
+       "events" => [],
+       "cursor" => "empty-reset",
+       "truncated" => true,
+       "hasMore" => true,
+       "nextPollMs" => 60_000
+     }}
+  end
+
+  defp poll(%{"cursor" => "empty-reset", "arguments" => %{"region" => region}}, _context) do
+    {:ok,
+     %{
+       "events" => [occurrence("after-empty-pages", region)],
+       "cursor" => "empty-head",
+       "nextPollMs" => 60_000
+     }}
+  end
+
   defp poll(%{"cursor" => cursor}, _context) do
     {:ok, %{"events" => [], "cursor" => cursor || "before", "nextPollMs" => 30_000}}
   end

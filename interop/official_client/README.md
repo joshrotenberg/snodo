@@ -64,7 +64,10 @@ their output as `official-client-acceptance`, including on check failures.
   cursor yields a truncated empty batch. The SDK reports the fresh cursor
   through `onGap` and uses it on the next poll to resume delivery. The live
   poll uses a null cursor and drains two event pages before the regular
-  polling interval. A replacement push stream
+  polling interval. The replay poll also drains an empty advancing
+  `hasMore` page before the configured poll floor and waits for the floor
+  after an empty truncated page, advancing the cursor in both cases.
+  A replacement push stream
   can use the released subscription slot, start at the current position with
   a null cursor, and receive live events. A retention gap during that stream
   sends a second `active` with the same subscription ID. The SDK reports the
