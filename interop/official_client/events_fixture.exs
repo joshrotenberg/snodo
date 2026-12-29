@@ -33,7 +33,15 @@ defmodule EventsFixture do
   @moduledoc false
 
   alias Snodo.Error
-  alias Snodo.Extensions.Events.Webhook.{Message, SubscriptionKey, SubscriptionStore, Worker}
+
+  alias Snodo.Extensions.Events.Webhook.{
+    Delivery,
+    Message,
+    SubscriptionKey,
+    SubscriptionStore,
+    Worker
+  }
+
   alias Snodo.Transport.StreamableHTTP.Server
 
   @behaviour Snodo.Extensions.Events.PushSource
@@ -44,6 +52,7 @@ defmodule EventsFixture do
   @webhook_event "counter.changed"
   @default_webhook_ttl_ms 3_600_000
   @reported_grant_ms 1_500
+  @gap_grant_ms 8_000
 
   defmodule LocalPrincipal do
     @moduledoc false
@@ -88,9 +97,16 @@ defmodule EventsFixture do
 
   def webhook_routes(receiver_port) when receiver_port in 1..65_535 do
     {:ok, _apps} = Application.ensure_all_started(:inets)
-    {:ok, store} = SubscriptionStore.start_link(clock: &webhook_clock/0)
+    reported_grant = :atomics.new(1, [])
+    :ok = :atomics.put(reported_grant, 1, @reported_grant_ms)
+    {:ok, store} = SubscriptionStore.start_link(clock: fn -> webhook_clock(reported_grant) end)
     {:ok, workers} = DynamicSupervisor.start_link(strategy: :one_for_one)
     starts = :atomics.new(1, [])
+
+    delivery = [
+      authorize: fn _key -> :ok end,
+      send: fn @webhook_url, attempt -> send_to_receiver(receiver_port, attempt) end
+    ]
 
     extension =
       Snodo.Extensions.Events.extension(
@@ -106,12 +122,12 @@ defmodule EventsFixture do
               DynamicSupervisor.start_child(
                 workers,
                 {Worker,
-                 store: store,
-                 record: record,
-                 cursor: replay["cursor"],
-                 attempt_timeout_ms: 8_000,
-                 authorize: fn _key -> :ok end,
-                 send: fn @webhook_url, attempt -> send_to_receiver(receiver_port, attempt) end}
+                 [
+                   store: store,
+                   record: record,
+                   cursor: replay["cursor"],
+                   attempt_timeout_ms: 8_000
+                 ] ++ delivery}
               )
 
             {:ok, false}
@@ -138,7 +154,16 @@ defmodule EventsFixture do
         "emit\n" ->
           worker = emit_webhook_event(store, key)
           IO.puts(JSON.encode!(%{webhook_checkpoint: "after"}))
-          IO.read(:stdio, :eof)
+
+          case IO.read(:stdio, :line) do
+            "arm-gap\n" ->
+              :ok = :atomics.put(reported_grant, 1, @gap_grant_ms)
+              serve_webhook_gap(store, key, worker, delivery)
+
+            :eof ->
+              :ok
+          end
+
           worker
 
         :eof ->
@@ -151,10 +176,12 @@ defmodule EventsFixture do
     :ok = GenServer.stop(listener)
   end
 
-  # Keep real monotonic lease expiry. Advertise a short wall-clock grant so
-  # the SDK schedules a refresh within the fixture's time budget.
-  defp webhook_clock do
-    wall_time = System.system_time(:millisecond) - @default_webhook_ttl_ms + @reported_grant_ms
+  # Keep real monotonic lease expiry. Control when the SDK schedules refreshes
+  # through the advertised wall-clock grant.
+  defp webhook_clock(reported_grant) do
+    wall_time =
+      System.system_time(:millisecond) - @default_webhook_ttl_ms + :atomics.get(reported_grant, 1)
+
     {System.monotonic_time(:millisecond), wall_time}
   end
 
@@ -165,6 +192,30 @@ defmodule EventsFixture do
     :ok = Worker.enqueue(worker, event)
     :ok = Worker.checkpoint(worker, "after")
     worker
+  end
+
+  defp serve_webhook_gap(store, key, worker, delivery) do
+    case IO.read(:stdio, :line) do
+      "gap\n" ->
+        "after" = Worker.cursor(worker)
+        {:ok, record} = SubscriptionStore.get(store, key)
+        {:ok, message} = Message.new(key.id, %{"type" => "gap", "cursor" => "after-gap"})
+        :acknowledged = Delivery.attempt(store, record, message, delivery)
+        IO.puts(JSON.encode!(%{webhook_gap: "after-gap"}))
+
+        case IO.read(:stdio, :line) do
+          "checkpoint\n" ->
+            :ok = Worker.checkpoint(worker, "after-gap")
+            IO.puts(JSON.encode!(%{webhook_checkpoint: "after-gap"}))
+            IO.read(:stdio, :eof)
+
+          :eof ->
+            :ok
+        end
+
+      :eof ->
+        :ok
+    end
   end
 
   # This fixture adapter routes the fixed approved URL to the test receiver.

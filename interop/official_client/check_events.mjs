@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -387,8 +388,14 @@ async function webhookRoutes() {
   const receive = events.createWebhookHandler();
   let releaseAcknowledgement;
   const acknowledgement = new Promise((resolve) => { releaseAcknowledgement = resolve; });
+  let recordGapRefresh;
+  const firstGapRefresh = new Promise((resolve) => { recordGapRefresh = resolve; });
+  let releaseGapRefresh;
+  const gapCheckpoint = new Promise((resolve) => { releaseGapRefresh = resolve; });
+  let activeSubscription;
   let phase = "initial";
   const checkpointReached = () => { phase = "pending"; };
+  const gapReceived = () => { phase = "gap-reported"; };
   const acknowledge = () => {
     phase = "acknowledged";
     releaseAcknowledgement();
@@ -425,12 +432,19 @@ async function webhookRoutes() {
           const request = new Request(input, init);
           const method = request.headers.get("mcp-method");
           const sentPhase = phase;
+          const subscriptionRequest = method === "events/subscribe" || method === "events/unsubscribe";
+          const sentParams = subscriptionRequest ? (await request.clone().json()).params : undefined;
+          if (method === "events/subscribe" && sentPhase === "gap-reported") {
+            recordGapRefresh(sentParams?.cursor);
+            await gapCheckpoint;
+          }
           const response = await fetch(input, init);
-          if (method === "events/subscribe" || method === "events/unsubscribe") {
+          if (subscriptionRequest) {
             exchanges.record({
               method, sentPhase, receivedPhase: phase, name: request.headers.get("mcp-name"),
               region: request.headers.get("mcp-param-region"),
-              status: response.status, body: await response.clone().json(),
+              statusBeforeReply: activeSubscription?.deliveryStatus,
+              sentCursor: sentParams?.cursor, status: response.status, body: await response.clone().json(),
             });
           }
           return response;
@@ -443,10 +457,14 @@ async function webhookRoutes() {
       return withCleanup(async () => {
         await client.connect(transport, { signal: AbortSignal.timeout(10_000) });
         return within(
-          verifyWebhookRoutes(events, exchanges, child.stdin, lines, checkpointReached, acknowledge), 20_000,
+          verifyWebhookRoutes(events, exchanges, child.stdin, lines, {
+            checkpointReached, acknowledge, gapReceived, firstGapRefresh, releaseGapRefresh,
+            observeSubscription: (subscription) => { activeSubscription = subscription; },
+          }), 20_000,
         );
       }, () => {
         acknowledge();
+        releaseGapRefresh();
         return client.close();
       });
     });
@@ -459,16 +477,23 @@ async function webhookRoutes() {
 }
 
 async function verifyWebhookRoutes(
-  events, exchanges, fixtureInput, fixtureLines, checkpointReached, acknowledge,
+  events, exchanges, fixtureInput, fixtureLines,
+  { checkpointReached, acknowledge, gapReceived, firstGapRefresh, releaseGapRefresh, observeSubscription },
 ) {
   const name = "counter.changed";
+  const gaps = observe();
   const listed = (await events.list()).events;
   assert.deepEqual(listed.map((event) => [event.name, event.delivery]), [[name, ["webhook"]]]);
 
   const subscription = await events.subscribe({
     name, delivery: "webhook", arguments: { region }, cursor: "before",
+    onGap: (cursor) => {
+      gapReceived();
+      gaps.record(cursor);
+    },
   });
-  await withCleanup(async () => {
+  observeSubscription(subscription);
+  const { continuation } = await withCleanup(async () => {
     assert.equal(subscription.deliveryMode, "webhook");
     assert.equal(subscription.cursor, "before");
     const initial = await exchanges.waitFor((item) => item.method === "events/subscribe");
@@ -477,7 +502,8 @@ async function verifyWebhookRoutes(
 
     const checkpoint = once(fixtureLines, "line", { signal: AbortSignal.timeout(4_000) })
       .then(([line]) => JSON.parse(line));
-    const delivered = subscription[Symbol.asyncIterator]().next();
+    const iterator = subscription[Symbol.asyncIterator]();
+    const delivered = iterator.next();
     fixtureInput.write("emit\n");
     const [source, { value }] = await Promise.all([checkpoint, delivered]);
     assert.equal(source.webhook_checkpoint, "after");
@@ -516,11 +542,56 @@ async function verifyWebhookRoutes(
         assert.equal(item.body.result.cursor, "before");
       }
     }
+
+    fixtureInput.write("arm-gap\n");
+    const armed = await exchanges.waitFor((item) =>
+      item.method === "events/subscribe" && Date.parse(item.body.result?.refreshBefore) - Date.now() > 6_000);
+    const acceptSignal = AbortSignal.timeout(4_000);
+    while (subscription.deliveryStatus === armed.statusBeforeReply) {
+      await delay(5, undefined, { signal: acceptSignal });
+    }
+    // The pinned SDK refreshes at 75% of the eight-second grant. Deliver
+    // the gap inside that window with the last refresh already applied.
+    const gapTimeout = Math.max(1, Math.min(4_000, Date.parse(armed.body.result.refreshBefore) - Date.now() - 2_000));
+    const gapAcknowledged = once(fixtureLines, "line", { signal: AbortSignal.timeout(gapTimeout) })
+      .then(([line]) => JSON.parse(line));
+    const gapReported = gaps.waitFor((cursor) => cursor === "after-gap", gapTimeout).catch((error) => {
+      throw new Error("Webhook gap was not reported through onGap", { cause: error });
+    });
+    fixtureInput.write("gap\n");
+    const [gapReply] = await Promise.all([gapAcknowledged, gapReported]);
+    assert.deepEqual(gapReply, { webhook_gap: "after-gap" });
+    assert.deepEqual(gaps.values, ["after-gap"]);
+
+    // Inspect both cursors before the server can reply with the new checkpoint.
+    assert.equal(await within(firstGapRefresh, 8_000), "after-gap");
+    // The public cursor stays behind while the consumer holds the first event.
+    assert.equal(subscription.cursor, "before");
+    const continuation = iterator.next();
+    // Observe both outcomes while the fixture releases the held refresh.
+    continuation.catch(() => {});
+    assert.equal(subscription.cursor, "after-gap");
+
+    const gapCheckpoint = once(fixtureLines, "line", { signal: AbortSignal.timeout(4_000) })
+      .then(([line]) => JSON.parse(line));
+    fixtureInput.write("checkpoint\n");
+    assert.deepEqual(await gapCheckpoint, { webhook_checkpoint: "after-gap" });
+    releaseGapRefresh();
+
+    const afterGap = await exchanges.waitFor((item) =>
+      item.method === "events/subscribe" && item.sentPhase === "gap-reported");
+    assert.equal(afterGap.sentCursor, "after-gap");
+    assert.equal(afterGap.body.result.id, initial.body.result.id);
+    assert.equal(afterGap.body.result.cursor, "after-gap");
+    assert.equal(afterGap.body.result.truncated, false);
+    return { continuation };
   }, () => {
     acknowledge();
+    releaseGapRefresh();
     return subscription.cancel();
   });
 
+  assert.equal((await within(continuation, 4_000)).done, true);
   const removed = await exchanges.waitFor((item) => item.method === "events/unsubscribe");
   assert.ok(removed.body.result);
   for (const exchange of exchanges.values) {
@@ -529,7 +600,7 @@ async function verifyWebhookRoutes(
     assert.equal(exchange.region, expectedHeader);
   }
 
-  return { transport: "http", event: "webhook-event", pendingCursor: "before", refreshCursor: "after", deliveryStatus: true, unsubscribed: true };
+  return { transport: "http", event: "webhook-event", pendingCursor: "before", refreshCursor: "after", gapCursor: "after-gap", deliveryStatus: true, unsubscribed: true };
 }
 
 async function webhook() {
