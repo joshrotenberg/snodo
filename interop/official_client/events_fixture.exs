@@ -402,7 +402,7 @@ defmodule EventsFixture do
       region: region,
       live?: live?,
       retired: Keyword.get(opts, :retired),
-      checkpoint: if(live?, do: "live-after", else: "caught-up"),
+      checkpoint: if(live?, do: "after-resume", else: "caught-up"),
       pulls: :atomics.new(1, [])
     }
 
@@ -433,7 +433,16 @@ defmodule EventsFixture do
       {2, false} ->
         {:event, occurrence("pushed", handle.region) |> Map.put("cursor", "after")}
 
-      {3, _live?} ->
+      {3, true} ->
+        {:gap, "after-gap"}
+
+      {4, true} ->
+        {:event, occurrence("resumed", handle.region) |> Map.put("cursor", handle.checkpoint)}
+
+      {3, false} ->
+        {:position, handle.checkpoint}
+
+      {5, true} ->
         {:position, handle.checkpoint}
 
       {_position, _live?} ->
