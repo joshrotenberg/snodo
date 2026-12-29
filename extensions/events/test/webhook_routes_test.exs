@@ -247,6 +247,22 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
     refute Process.alive?(worker)
   end
 
+  test "a webhook source without replay grants a null cursor without truncation", fixture do
+    open = opener(fixture, self(), fn @url, _request -> {:ok, 204} end, nil)
+    runtime = runtime(fixture, open: open)
+    params = Map.put(subscribe(), "cursor", "old")
+
+    assert %{"result" => %{"id" => id, "cursor" => nil, "truncated" => false}} =
+             dispatch(runtime, @subscribe, params)
+
+    assert_receive {:opened, _worker, %{"cursor" => "old"}}
+
+    assert %{"result" => %{"id" => ^id, "cursor" => nil, "truncated" => false}} =
+             dispatch(runtime, @subscribe, params)
+
+    assert %{"result" => %{}} = dispatch(runtime, @unsubscribe, unsubscribe())
+  end
+
   test "failed source activation removes the lease", fixture do
     broken = fn _record, _replay, _context -> {:error, Error.internal("Upstream unavailable")} end
     runtime = runtime(fixture, open: broken)
@@ -653,12 +669,12 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
     end)
   end
 
-  defp opener(fixture, observer, sender) do
+  defp opener(fixture, observer, sender, cursor \\ "source-start") do
     fn record, replay, _context ->
       options = [
         store: fixture.store,
         record: record,
-        cursor: "source-start",
+        cursor: cursor,
         observer: observer,
         authorize: fn _ -> :ok end,
         send: sender

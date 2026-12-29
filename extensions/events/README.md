@@ -171,6 +171,7 @@ error. Set `"truncated" => true` when replay starts after the requested
 position, including when applying `"maxAgeMs"` moves the start forward.
 A null request cursor starts at the source's current position. A source
 without history returns a null cursor for the lifetime of the stream.
+An active notification with a null cursor carries `"truncated" => false`.
 
 `next(handle, options)` may block for another event. Return one of:
 
@@ -178,7 +179,7 @@ without history returns a null cursor for the lifetime of the stream.
 | --- | --- |
 | `{:event, occurrence}` | An event notification. Include the position after this event in `"cursor"`. |
 | `{:position, cursor}` | A heartbeat with a new safe-to-persist position when no event matched. |
-| `{:gap, cursor}` | A new active notification with a reset cursor and `"truncated" => true`. |
+| `{:gap, cursor}` | A new active notification with a reset cursor. A replay cursor carries `"truncated" => true`. |
 | `{:error, error}` | A recoverable error notification carrying a `Snodo.Error`. The next pull continues the stream. |
 | `{:terminated, error}` | A termination notification carrying a `Snodo.Error`, followed by stream completion. |
 | `:closed` | Graceful stream completion. |
@@ -411,6 +412,7 @@ The opener receives the admitted lease record, the normalized
 request context. It starts a supervised `Worker` and attaches the source
 before returning `{:ok, truncated?}`. The opener runs in a task with a
 five-second timeout. The worker buffers occurrences until activation succeeds.
+A subscribe result with a null cursor carries `"truncated" => false`.
 Return an `Snodo.Error` in an `{:error, error}` tuple if startup fails. The
 route removes the failed lease and closes an already attached worker. The
 store also cleans up unfinished startup if the request process terminates.

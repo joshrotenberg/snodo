@@ -410,7 +410,11 @@ defmodule Snodo.Extensions.Events.Push.Relay do
   end
 
   defp active(cursor, truncated?, heartbeat_ms) do
-    %{"cursor" => cursor, "truncated" => truncated?, "heartbeatMs" => heartbeat_ms}
+    %{
+      "cursor" => cursor,
+      "truncated" => truncated? and not is_nil(cursor),
+      "heartbeatMs" => heartbeat_ms
+    }
   end
 
   defp wire_error(%Error{code: code, message: message, data: data} = error)
