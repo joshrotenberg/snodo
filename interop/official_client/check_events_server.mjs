@@ -18,9 +18,10 @@ const cancelled = [];
 const advanced = new Set();
 const livePolls = new Map();
 const polledRegions = new Set();
+const unicodePollName = "santé.changed";
 
 for (const [name, region, push] of [
-  ["health.changed", z.string(), false],
+  [unicodePollName, z.string(), false],
   ["regional.changed", z.string().meta({ "x-mcp-header": "Region" }), true],
 ]) {
   events.registerEvent(name, {
@@ -268,7 +269,14 @@ if (process.argv[2] === "--serve-stdio") {
 } else {
   const stdio = await checkSnodo("--stdio", process.execPath, fileURLToPath(import.meta.url));
   const http = await checkHttp(buildServer, (endpoint) => checkSnodo("--http", endpoint), async (request, forward) => {
-    if (request.method === "POST") checkLivePollCursor(await request.clone().json());
+    if (request.method === "POST") {
+      const message = await request.clone().json();
+      checkLivePollCursor(message);
+      if (message.method === "events/poll" && message.params.name === unicodePollName) {
+        const nameHeader = `=?base64?${Buffer.from(unicodePollName).toString("base64")}?=`;
+        assert.equal(request.headers.get("mcp-name"), nameHeader);
+      }
+    }
     return forward();
   });
   const reconnect = await checkSilentPush();
