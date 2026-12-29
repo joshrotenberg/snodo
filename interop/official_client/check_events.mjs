@@ -19,6 +19,7 @@ const elixir = process.env.SNODO_ELIXIR ?? "elixir";
 const env = { ...process.env, ERL_FLAGS: process.env.ERL_FLAGS ?? "+S 4:4" };
 const protocol = "2026-07-28";
 const subscriptionKey = "io.modelcontextprotocol/subscriptionId";
+const cursorlessType = "cursorless.changed";
 const retiringType = "retiring.changed";
 const retiringHttpAbort = Symbol("retiring HTTP request aborted");
 const region = "Région 1";
@@ -166,6 +167,52 @@ async function verifyLivePoll(events, wire) {
   }
 }
 
+async function verifyCursorlessPush(events, wire, fixtureOutput) {
+  const sentStart = wire.sent.length;
+  const receivedStart = wire.received.values.length;
+  const gaps = [];
+  const push = await events.subscribe({
+    name: cursorlessType, delivery: "push", arguments: { region },
+    onGap: (cursor) => gaps.push(cursor),
+  });
+  const request = wire.sent.slice(sentStart).find((message) => message.method === "events/stream");
+  try {
+    assert.ok(request);
+    assert.equal(request.params.name, cursorlessType);
+    assert.equal(request.params.cursor ?? null, null);
+    const iterator = push[Symbol.asyncIterator]();
+    const { value: before } = await within(iterator.next(), 5_000);
+    const { value: after } = await within(iterator.next(), 5_000);
+    assert.deepEqual([before.eventId, after.eventId], ["live-before-gap", "live-after-gap"]);
+    assert.deepEqual([before.cursor, after.cursor], [null, null]);
+    assert.deepEqual(after.data, { region });
+
+    const belongsToStream = (message) => message.params?._meta?.[subscriptionKey] === request.id;
+    const heartbeat = await wire.received.waitFor((message) =>
+      belongsToStream(message) && message.method === "notifications/events/heartbeat");
+    const frames = wire.received.values.filter(belongsToStream);
+    assert.deepEqual(frames.slice(0, 5).map((message) => message.method), [
+      "notifications/events/active", "notifications/events/event", "notifications/events/active",
+      "notifications/events/event", "notifications/events/heartbeat",
+    ]);
+    const [active, first, gap, second] = frames;
+    const position = {
+      cursor: null, truncated: false, heartbeatMs: 30_000, _meta: { [subscriptionKey]: request.id },
+    };
+    assert.deepEqual([active.params, gap.params], [position, position]);
+    assert.deepEqual([first.params.eventId, second.params.eventId], [before.eventId, after.eventId]);
+    assert.equal(heartbeat.params.cursor, null);
+    assert.deepEqual(wire.received.values.slice(receivedStart).filter((message) =>
+      message.method === "notifications/events/active"), [active, gap]);
+    assert.deepEqual(gaps, []);
+  } finally {
+    await push.cancel();
+  }
+  await fixtureOutput.closed.waitFor((value) => value.id === request.id, 10_000);
+  assert.deepEqual(wire.sent.slice(sentStart).filter((message) => message.method === "events/stream"),
+    [request]);
+}
+
 function verifyTerminatedFrames(frames, id) {
   assert.deepEqual(frames.map((message) => message.method ?? message.id), [
     "notifications/events/active", "notifications/events/terminated", id,
@@ -209,7 +256,7 @@ async function verifyRemovedPush(client, events, wire, fixtureOutput) {
     assert.equal(refresh.length, 1);
     const refreshed = await wire.received.waitFor((message) => message.id === refresh[0].id);
     assert.deepEqual(refreshed.result.events.map((event) => event.name),
-      ["counter.changed", "live.changed", pollEvent]);
+      ["counter.changed", cursorlessType, "live.changed", pollEvent]);
     await fixtureOutput.closed.waitFor((value) => value.id === stream.id, 10_000);
     // A later stdout response gives the stdio observer a checkpoint after completion.
     await within(client.discover(), 5_000);
@@ -235,6 +282,7 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
   const catalog = await events.list();
   assert.deepEqual(catalog.events.map((event) => [event.name, event.delivery]), [
     ["counter.changed", ["push"]],
+    [cursorlessType, ["push"]],
     ["live.changed", ["poll"]],
     ["retiring.changed", ["push"]],
     [pollEvent, ["poll"]],
@@ -399,12 +447,13 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
   await fixtureOutput.closed.waitFor((value) => value.id === replacementRequest.id, 10_000);
   assert.deepEqual(wire.sent.filter((message) => message.method === "events/stream"),
     [request, replacementRequest, quotaRequest]);
+  await verifyCursorlessPush(events, wire, fixtureOutput);
   await verifyRemovedPush(client, events, wire, fixtureOutput);
 
   return {
     transport: name, poll: "polled", pollGap: pollGaps[0], push: "pushed", gap: gaps[0], heartbeat: "caught-up",
     livePoll: ["live-1", "live-2"], livePushCursor: "live-after", livePushGap: liveGaps[0],
-    cancellation: close.reason, quota: "resourceExhausted", removedType: "notFound",
+    cursorlessPush: true, cancellation: close.reason, quota: "resourceExhausted", removedType: "notFound",
     mirroredHeaders: Boolean(http),
   };
 }

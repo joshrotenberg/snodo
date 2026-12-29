@@ -82,6 +82,8 @@ defmodule EventsFixture do
       events: [
         {descriptor("counter.changed"),
          [authorize: &authorize/2, visible?: &visible?/1, push: {__MODULE__, []}]},
+        {descriptor("cursorless.changed"),
+         [authorize: &authorize/2, push: {__MODULE__, [replay: false]}]},
         {descriptor("santé.changed"), [authorize: &authorize/2, poll: &poll/2]},
         {descriptor("live.changed"),
          [authorize: &authorize/2, poll: {:live, &live_poll(&1, &2, leases)}]},
@@ -390,6 +392,11 @@ defmodule EventsFixture do
   end
 
   @impl true
+  def open(%{"arguments" => %{"region" => region}}, context, replay: false) do
+    {:ok, %{"cursor" => nil, "truncated" => true},
+     %{id: context.request_id, region: region, replay?: false, pulls: :atomics.new(1, [])}}
+  end
+
   def open(%{"arguments" => %{"region" => region}, "cursor" => cursor}, context, opts) do
     live? = is_nil(cursor)
 
@@ -422,6 +429,16 @@ defmodule EventsFixture do
      }}
   end
 
+  def next(%{replay?: false} = handle, _opts) do
+    case :atomics.add_get(handle.pulls, 1, 1) do
+      1 -> {:event, occurrence("live-before-gap", handle.region)}
+      2 -> {:gap, nil}
+      3 -> {:event, occurrence("live-after-gap", handle.region)}
+      4 -> {:position, nil}
+      _ -> idle_position(nil)
+    end
+  end
+
   def next(handle, _opts) do
     case {:atomics.add_get(handle.pulls, 1, 1), handle.live?} do
       {1, _live?} ->
@@ -446,11 +463,15 @@ defmodule EventsFixture do
         {:position, handle.checkpoint}
 
       {_position, _live?} ->
-        # Keep writing so Plug can detect an aborted response after delivery.
-        receive do
-        after
-          250 -> {:position, handle.checkpoint}
-        end
+        idle_position(handle.checkpoint)
+    end
+  end
+
+  # Keep writing so Plug can detect an aborted response after delivery.
+  defp idle_position(cursor) do
+    receive do
+    after
+      250 -> {:position, cursor}
     end
   end
 

@@ -69,6 +69,9 @@ their output as `official-client-acceptance`, including on check failures.
   a null cursor, and receive live events. A retention gap during that stream
   sends a second `active` with the same subscription ID. The SDK reports the
   new cursor through `onGap` and delivers the next event on the same iterator.
+  A separate non-replayable type has a null cursor. Its second `active` keeps
+  `truncated` false when the source reports a gap, and the same SDK iterator
+  receives the next event without an `onGap` callback.
   Exceeding capacity returns
   the SDK's `resourceExhausted` error. When the fixture removes a type during
   a push subscription, the server sends a termination followed by a final

@@ -235,6 +235,7 @@ async def events(transport: str):
             catalog = await client.request(EVENTS_LIST, types.RequestParams())
             assert sorted((entry["name"], entry["delivery"]) for entry in catalog.events) == [
                 ("counter.changed", ["push"]),
+                ("cursorless.changed", ["push"]),
                 ("live.changed", ["poll"]),
                 ("retiring.changed", ["push"]),
                 (EVENT_POLL_NAME, ["poll"]),
