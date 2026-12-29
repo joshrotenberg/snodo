@@ -28,7 +28,9 @@ their output as `official-client-acceptance`, including on check failures.
 `npm run check` runs these checks in order:
 
 - `check:baseline`: stdio discovery, tool definition decoding, echo, cancellation,
-  and a successful call after cancellation.
+  and a successful call after cancellation. When discovery omits Events, the
+  SDK refuses to list event types or subscribe without sending an
+  `events/*` request.
 - `check:mrtr`: eight automatically retried workflows over both stdio and native
   Streamable HTTP. These cover tools, resources, prompts, signed state replacement
   and discard, fresh request IDs, changed-argument rejection, form elicitation,

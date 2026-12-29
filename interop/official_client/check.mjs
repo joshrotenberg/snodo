@@ -1,7 +1,9 @@
+import assert from "node:assert/strict";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { Client } from "@modelcontextprotocol/client";
+import { Client, SdkError, SdkErrorCode } from "@modelcontextprotocol/client";
+import { EVENTS_EXTENSION_ID, EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -10,9 +12,10 @@ const elixir = process.env.SNODO_ELIXIR ?? "elixir";
 const ebin =
   process.env.SNODO_EBIN ?? path.join(project, "_build/dev/lib/snodo/ebin");
 
+const events = new EventsClientExtension();
 const client = new Client(
   { name: "snodo-official-client-check", version: "1.0.0" },
-  { versionNegotiation: { mode: { pin: "2026-07-28" } } },
+  { extensions: [events], versionNegotiation: { mode: { pin: "2026-07-28" } } },
 );
 
 const transport = new StdioClientTransport({
@@ -26,12 +29,29 @@ const transport = new StdioClientTransport({
   stderr: "pipe",
 });
 
+const sentMethods = [];
+const send = transport.send.bind(transport);
+transport.send = (message, ...args) => {
+  if (typeof message.method === "string") sentMethods.push(message.method);
+  return send(message, ...args);
+};
+
+let summary;
 try {
   await client.connect(transport);
 
   if (client.getProtocolEra() !== "modern") {
     throw new Error(`expected modern era, got ${client.getProtocolEra()}`);
   }
+
+  const discovery = client.getDiscoverResult();
+  assert.ok(discovery, "expected a discovery result from the stdio server");
+  assert.equal(Object.hasOwn(discovery.capabilities.extensions ?? {}, EVENTS_EXTENSION_ID), false);
+  assert.equal(events.supported, false);
+  const unsupported = (error) =>
+    error instanceof SdkError && error.code === SdkErrorCode.CapabilityNotSupported;
+  await assert.rejects(() => events.list(), unsupported);
+  await assert.rejects(() => events.subscribe({ name: "counter.changed", delivery: "poll" }), unsupported);
 
   const listed = await client.listTools();
   const echo = listed.tools.find((tool) => tool.name === "echo");
@@ -92,16 +112,19 @@ try {
     );
   }
 
-  process.stdout.write(
-    `${JSON.stringify({
-      era: client.getProtocolEra(),
-      tools: listed.tools.length,
-      text: first.text,
-      nonAsciiRoundTrip: true,
-      cancelled,
-      afterCancel: afterFirst.text,
-    })}\n`,
-  );
+  summary = {
+    era: client.getProtocolEra(),
+    tools: listed.tools.length,
+    text: first.text,
+    nonAsciiRoundTrip: true,
+    cancelled,
+    afterCancel: afterFirst.text,
+    eventsWithoutExtension: "unsupported",
+  };
 } finally {
   await client.close();
 }
+
+assert.ok(sentMethods.includes("tools/list"), "expected to observe an outgoing tool request");
+assert.deepEqual(sentMethods.filter((method) => method.startsWith("events/")), []);
+process.stdout.write(`${JSON.stringify(summary)}\n`);
