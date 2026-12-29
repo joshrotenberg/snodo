@@ -511,6 +511,11 @@ defmodule EventsFixture do
      %{id: context.request_id, region: region, replay?: false, pulls: :atomics.new(1, [])}}
   end
 
+  def open(%{"arguments" => %{"region" => "Silent region"}, "cursor" => cursor}, context, _opts) do
+    handle = %{id: context.request_id, silent_cursor: cursor, pulls: :atomics.new(1, [])}
+    {:ok, %{"cursor" => cursor, "truncated" => false}, handle}
+  end
+
   def open(%{"arguments" => %{"region" => region}, "cursor" => cursor}, context, opts) do
     live? = is_nil(cursor)
 
@@ -551,6 +556,27 @@ defmodule EventsFixture do
       3 -> {:event, occurrence("live-after-gap", handle.region)}
       4 -> {:position, nil}
       _ -> idle_position(nil)
+    end
+  end
+
+  def next(%{silent_cursor: cursor} = handle, _opts) do
+    case {cursor, :atomics.add_get(handle.pulls, 1, 1)} do
+      {"before", 1} ->
+        {:event,
+         occurrence("before-silence", "Silent region") |> Map.put("cursor", "after-event")}
+
+      {"before", _position} ->
+        idle_position("after-heartbeat")
+
+      {"after-heartbeat", 1} ->
+        {:event,
+         occurrence("after-silence", "Silent region") |> Map.put("cursor", "after-resume")}
+
+      {"after-heartbeat", _position} ->
+        idle_position("after-resume")
+
+      {_cursor, _position} ->
+        idle_position(cursor)
     end
   end
 
@@ -652,12 +678,14 @@ case System.argv() do
   ["--stdio"] ->
     :ok = Snodo.Transport.Stdio.serve(EventsFixture.runtime(), max_subscriptions: 1)
 
-  ["--http"] ->
+  [mode] when mode in ["--http", "--silent-push-http"] ->
+    max_subscriptions = if mode == "--silent-push-http", do: 2, else: 1
+
     {:ok, listener} =
       Snodo.Transport.StreamableHTTP.Server.start_link(
         runtime: EventsFixture.runtime(),
         port: 0,
-        max_subscriptions: 1
+        max_subscriptions: max_subscriptions
       )
 
     IO.puts(JSON.encode!(%{url: Snodo.Transport.StreamableHTTP.Server.url(listener)}))
