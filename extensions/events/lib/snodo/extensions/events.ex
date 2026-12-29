@@ -214,10 +214,16 @@ defmodule Snodo.Extensions.Events do
   end
 
   @impl true
-  def transport_policy(%Snodo.Envelope{method: method}, policy)
-      when method in ["events/poll", "events/stream"] do
-    Request.named_http_policy(policy, if(method == "events/stream", do: :sse, else: :json))
-  end
+  def transport_policy(%Snodo.Envelope{method: "events/poll", params: %{"name" => name}}, policy)
+      when is_binary(name) and byte_size(name) > 0,
+      do: Request.named_http_policy(policy, :json)
+
+  # A malformed poll name has no value to mirror. Poll validation reports InvalidParams.
+  def transport_policy(%Snodo.Envelope{method: "events/poll"}, policy),
+    do: %{policy | stream_mode: :json}
+
+  def transport_policy(%Snodo.Envelope{method: "events/stream"}, policy),
+    do: Request.named_http_policy(policy, :sse)
 
   def transport_policy(_envelope, policy), do: policy
 
