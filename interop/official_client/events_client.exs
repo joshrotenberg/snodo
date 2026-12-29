@@ -205,11 +205,66 @@ check_reconnect = fn client ->
   end
 end
 
+check_schema_replacement = fn client ->
+  name = "retyped.changed"
+  id_key = "io.modelcontextprotocol/subscriptionId"
+
+  {:ok, %{"events" => [%{"name" => ^name} = original]}} = Client.request(client, "events/list")
+  "string" = get_in(original, ["payloadSchema", "properties", "value", "type"])
+  {:ok, first} = EventsClient.open_push(client, original, %{}, cursor: "before")
+  first_id = first.id
+  error_data = %{"feature" => "payloadSchema", "reason" => "schema_changed"}
+
+  try do
+    {:notification, "notifications/events/event",
+     %{"eventId" => "old", "cursor" => "old-head", "data" => %{"value" => "one"}}} =
+      Subscription.next(first, 5_000)
+
+    {:ok, %{"content" => [%{"type" => "text", "text" => "replaced"}]}} =
+      Client.call_tool(client, "replace-event-schema", %{})
+
+    {:notification, "notifications/events/terminated",
+     %{
+       "error" => %{"code" => -32_026, "data" => ^error_data, "message" => message},
+       "_meta" => %{^id_key => ^first_id}
+     }} = Subscription.next(first, 5_000)
+
+    {:closed,
+     {:error, %{__struct__: Snodo.Error, code: -32_026, data: ^error_data, message: ^message}}} =
+      Subscription.next(first, 5_000)
+  after
+    :ok = Subscription.close(first)
+  end
+
+  {:ok, %{"events" => [%{"name" => ^name} = current]}} = Client.request(client, "events/list")
+  "number" = get_in(current, ["payloadSchema", "properties", "value", "type"])
+  {:ok, reopened} = EventsClient.open_push(client, current, %{}, cursor: nil)
+
+  try do
+    reopened_id = reopened.id
+    true = reopened_id != first_id
+    %{"cursor" => "new-head", "_meta" => %{^id_key => ^reopened_id}} = reopened.accepted
+
+    {:notification, "notifications/events/event",
+     %{
+       "eventId" => "new",
+       "cursor" => "after-replacement",
+       "data" => %{"value" => 2},
+       "_meta" => %{^id_key => ^reopened_id}
+     }} = Subscription.next(reopened, 5_000)
+  after
+    :ok = Subscription.close(reopened)
+  end
+
+  %{event: name, reason: error_data["reason"], cursor: "after-replacement"}
+end
+
 {transport, target} =
   case System.argv() do
     ["--stdio", node, fixture] -> {:stdio, {:stdio, node, [fixture, "--serve-stdio"]}}
     ["--http", endpoint] -> {:http, {:http, endpoint}}
     ["--reconnect-http", endpoint] -> {:reconnect_http, {:http, endpoint}}
+    ["--schema-http", endpoint] -> {:schema_http, {:http, endpoint}}
   end
 
 {:ok, client} = Client.connect(target, timeout: 5_000, probe_timeout: 5_000)
@@ -218,9 +273,11 @@ try do
   "2026-07-28" = client.protocol
 
   result =
-    if transport == :reconnect_http,
-      do: check_reconnect.(client),
-      else: check_delivery.(client, transport)
+    case transport do
+      :reconnect_http -> check_reconnect.(client)
+      :schema_http -> check_schema_replacement.(client)
+      _transport -> check_delivery.(client, transport)
+    end
 
   IO.puts(JSON.encode!(result))
 after

@@ -254,6 +254,58 @@ async function checkSilentPush() {
   });
 }
 
+async function checkSchemaReplacement() {
+  const extension = new EventsExtension({ checkIntervalMs: 50 });
+  const name = "retyped.changed";
+  const register = (replacement) => extension.registerEvent(name, {
+    inputSchema: z.object({}),
+    payloadSchema: z.object({ value: replacement ? z.number() : z.string() }),
+    delivery: { push: true, webhook: false },
+    check(_context, _args, cursor) {
+      if (!replacement && cursor === "before") {
+        return { cursor: "old-head", events: [{ eventId: "old", data: { value: "one" } }] };
+      }
+      if (replacement && cursor === null) return { cursor: "new-head", events: [] };
+      if (replacement && cursor === "new-head") {
+        return { cursor: "after-replacement", events: [{ eventId: "new", data: { value: 2 } }] };
+      }
+      return { cursor, events: [] };
+    },
+  });
+  register(false);
+
+  const build = () => {
+    const server = new McpServer(
+      { name: "official-typescript-events-replacement", version: "1.0.0" }, { extensions: [extension] },
+    );
+    server.registerTool("replace-event-schema", {}, () => {
+      register(true);
+      return { content: [{ type: "text", text: "replaced" }] };
+    });
+    return server;
+  };
+
+  const requests = [];
+  return checkHttp(build, async (endpoint) => {
+    const result = await checkSnodo("--schema-http", endpoint);
+    assert.deepEqual(requests.map((message) => message.method), [
+      "events/list", "events/stream", "tools/call", "events/list", "events/stream",
+    ]);
+    const [, first, replacement, , second] = requests;
+    assert.equal(replacement.params.name, "replace-event-schema");
+    assert.deepEqual([first.params.name, second.params.name], [name, name]);
+    assert.deepEqual([first.params.cursor, second.params.cursor], ["before", null]);
+    assert.notEqual(first.id, second.id);
+    return result;
+  }, async (request, forward) => {
+    if (request.method === "POST") {
+      const body = await request.clone().json();
+      if (["events/list", "events/stream", "tools/call"].includes(body.method)) requests.push(body);
+    }
+    return forward();
+  });
+}
+
 if (process.argv[2] === "--serve-stdio") {
   const transport = new StdioServerTransport();
   serveStdio(buildServer, { transport });
@@ -280,5 +332,6 @@ if (process.argv[2] === "--serve-stdio") {
     return forward();
   });
   const reconnect = await checkSilentPush();
-  console.log(JSON.stringify({ stdio, http, reconnect }));
+  const schemaReplacement = await checkSchemaReplacement();
+  console.log(JSON.stringify({ stdio, http, reconnect, schemaReplacement }));
 }
