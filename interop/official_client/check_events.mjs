@@ -216,19 +216,30 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
     assert.equal(descriptor.inputSchema.properties.region["x-mcp-header"], "Region");
   }
 
+  const pollGaps = [];
   const poll = await events.subscribe({
-    name: "health.changed", delivery: "poll", cursor: "before",
-    maxAgeMs: 300_000, arguments: { region },
+    name: "health.changed", delivery: "poll", cursor: "stale",
+    maxAgeMs: 300_000, arguments: { region }, onGap: (cursor) => pollGaps.push(cursor),
   });
 
   try {
-    const { value } = await poll[Symbol.asyncIterator]().next();
+    const { value } = await within(poll[Symbol.asyncIterator]().next(), 5_000);
     assert.equal(value.eventId, "polled");
     assert.deepEqual(value.data, { region });
-    const pollRequest = wire.sent.find((message) => message.method === "events/poll");
-    assert.ok(pollRequest);
-    const pollReply = await wire.received.waitFor((message) => message.id === pollRequest.id);
-    assert.equal(pollReply.result.cursor, "after");
+    assert.deepEqual(pollGaps, ["before"]);
+
+    const requests = wire.sent.filter((message) =>
+      message.method === "events/poll" && message.params.name === "health.changed");
+    assert.deepEqual(requests.map((message) => message.params.cursor), ["stale", "before"]);
+
+    const stale = await wire.received.waitFor((message) => message.id === requests[0].id);
+    assert.deepEqual(stale.result, {
+      resultType: "complete", events: [], cursor: "before", truncated: true,
+      hasMore: false, nextPollMs: 1_000,
+    });
+    const resumed = await wire.received.waitFor((message) => message.id === requests[1].id);
+    assert.equal(resumed.result.cursor, "after");
+    assert.equal(resumed.result.truncated, false);
   } finally {
     await poll.cancel();
   }
@@ -310,7 +321,7 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
   await verifyRemovedPush(events, wire, fixtureOutput);
 
   return {
-    transport: name, poll: "polled", push: "pushed", gap: gaps[0], heartbeat: "caught-up",
+    transport: name, poll: "polled", pollGap: pollGaps[0], push: "pushed", gap: gaps[0], heartbeat: "caught-up",
     livePoll: ["live-1", "live-2"], livePushCursor: "live-after",
     cancellation: close.reason, quota: "resourceExhausted", removedType: "notFound",
     mirroredHeaders: Boolean(http),

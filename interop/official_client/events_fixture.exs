@@ -356,6 +356,10 @@ defmodule EventsFixture do
 
   defp visible?(_context), do: true
 
+  defp poll(%{"cursor" => "stale"}, _context) do
+    {:ok, %{"events" => [], "cursor" => "before", "truncated" => true, "nextPollMs" => 1_000}}
+  end
+
   defp poll(%{"cursor" => "before", "arguments" => %{"region" => region}}, _context) do
     {:ok,
      %{"events" => [occurrence("polled", region)], "cursor" => "after", "nextPollMs" => 30_000}}
