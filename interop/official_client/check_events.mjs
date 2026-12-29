@@ -139,8 +139,11 @@ async function exercise(transport, name, fixtureOutput, http) {
   }, () => client.close());
 }
 
-async function verifyLivePoll(events, wire) {
-  const poll = await events.subscribe({ name: "live.changed", delivery: "poll", arguments: { region } });
+async function verifyLivePoll(events, wire, omitCursor) {
+  const gaps = [];
+  const poll = await events.subscribe({
+    name: "live.changed", delivery: "poll", arguments: { region }, onGap: (cursor) => gaps.push(cursor),
+  });
 
   try {
     const iterator = poll[Symbol.asyncIterator]();
@@ -150,16 +153,19 @@ async function verifyLivePoll(events, wire) {
       assert.deepEqual(value.data, { region });
     }
     assert.equal(poll.cursor, null);
+    assert.deepEqual(gaps, []);
 
     const requests = wire.sent.filter((message) =>
       message.method === "events/poll" && message.params.name === "live.changed");
     assert.equal(requests.length, 3);
 
     const batches = [];
-    for (const request of requests) {
+    for (const [index, request] of requests.entries()) {
       assert.equal(request.params.cursor, null);
       const { result } = await wire.received.waitFor((message) => message.id === request.id);
-      assert.equal(result.cursor, null);
+      const hasCursor = !omitCursor || index !== 1;
+      assert.equal(Object.hasOwn(result, "cursor"), hasCursor);
+      assert.equal(result.cursor, hasCursor ? null : undefined);
       assert.equal(result.truncated, false);
       batches.push([result.events.map((event) => event.eventId), result.hasMore, result.nextPollMs]);
     }
@@ -564,7 +570,8 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
     await poll.cancel();
   }
 
-  await verifyLivePoll(events, wire);
+  const omitLivePollCursor = name === "http";
+  await verifyLivePoll(events, wire, omitLivePollCursor);
   await verifyEmptyPollPages(events, wire);
   await verifyCursorlessPollDedup(events, wire);
 
@@ -723,6 +730,7 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
   return {
     transport: name, poll: "polled", pollGap: pollGaps[0], push: "pushed", gap: gaps[0], heartbeat: "caught-up",
     livePoll: ["live-1", "live-2"], emptyPollPages: true, cursorlessPollDedup: true,
+    ...(omitLivePollCursor && { omittedPollCursor: true }),
     livePushCursor: "live-after", livePushGap: liveGaps[0],
     addedType,
     cursorlessPush: true, cancellation: close.reason, quota: "resourceExhausted", removedType: "notFound",
@@ -796,6 +804,10 @@ async function http(name) {
           const response = await fetch(input, init);
           exchange.status = response.status;
           exchange.contentType = response.headers.get("content-type");
+          if (name === "http" && body.method === "events/poll" &&
+              body.params.name === "live.changed" && body.params.arguments?.region === region) {
+            return omitPollCursor(response);
+          }
           if (body.method === "subscriptions/listen" && /^text\/event-stream\b/u.test(exchange.contentType)) {
             exchange.sse = "";
             const decoder = new TextDecoder();
@@ -830,6 +842,19 @@ async function http(name) {
     verifyTerminatedFrames(sseFrames(await response.text()), retirement.body.id);
   });
   return result;
+}
+
+async function omitPollCursor(response) {
+  const reply = await response.clone().json();
+  if (reply.result?.events?.[0]?.eventId !== "live-1") return response;
+
+  // Snodo emits an explicit null. Model a peer that leaves the field out.
+  assert.equal(reply.result.cursor, null);
+  delete reply.result.cursor;
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  headers.delete("content-encoding");
+  return new Response(Buffer.from(JSON.stringify(reply)), { status: response.status, headers });
 }
 
 function sseFrames(text) {
