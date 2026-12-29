@@ -6,6 +6,41 @@ defmodule SnodoEventsTest.CatalogFixture do
   alias Snodo.Router
   alias Snodo.Subscription.Hub
 
+  @behaviour Snodo.Instrumentation
+
+  @impl true
+  def handle_event(
+        [:snodo, :subscription, :close],
+        %{subscriptions: remaining},
+        %{reason: reason},
+        observer
+      ) do
+    send(observer, {:listener_closed, remaining, reason})
+  end
+
+  def handle_event(_name, _measurements, _metadata, _observer), do: :ok
+
+  def observe_listener_close do
+    receive do
+      {:listener_closed, remaining, reason} ->
+        receive do
+          {:await_listener_close, caller, ref} ->
+            send(caller, {ref, %{"remaining" => remaining, "reason" => Atom.to_string(reason)}})
+        end
+    end
+  end
+
+  def await_listener_close(observer) do
+    ref = make_ref()
+    send(observer, {:await_listener_close, self(), ref})
+
+    receive do
+      {^ref, report} -> {:ok, report}
+    after
+      2_000 -> {:error, :timeout}
+    end
+  end
+
   def runtime_options(events_opts) do
     [
       router: Router.new(),
@@ -128,17 +163,17 @@ defmodule SnodoEventsTest.CatalogFixture do
 
     use Snodo.Tool,
       name: "catalog_control",
-      description: "Reveal the catalog or complete listeners"
+      description: "Reveal the catalog, observe cancellation, or complete listeners"
 
     input_schema(%{
       "type" => "object",
-      "properties" => %{"operation" => %{"enum" => ["reveal", "complete"]}},
+      "properties" => %{"operation" => %{"enum" => ["reveal", "await-close", "complete"]}},
       "required" => ["operation"]
     })
 
     @impl true
     def call(%{"operation" => "reveal"}, _context) do
-      {hub, publication} = Agent.get(__MODULE__, & &1)
+      {hub, publication, _observer} = Agent.get(__MODULE__, & &1)
 
       {:ok, %{matched: matched}} =
         SnodoEventsTest.CatalogFixture.reveal_for_network(hub, publication)
@@ -146,8 +181,14 @@ defmodule SnodoEventsTest.CatalogFixture do
       {:ok, Snodo.Result.structured(%{"matched" => matched})}
     end
 
+    def call(%{"operation" => "await-close"}, _context) do
+      {_hub, _publication, observer} = Agent.get(__MODULE__, & &1)
+      {:ok, report} = SnodoEventsTest.CatalogFixture.await_listener_close(observer)
+      {:ok, Snodo.Result.structured(report)}
+    end
+
     def call(%{"operation" => "complete"}, _context) do
-      {hub, _publication} = Agent.get(__MODULE__, & &1)
+      {hub, _publication, _observer} = Agent.get(__MODULE__, & &1)
       :ok = SnodoEventsTest.CatalogFixture.complete_listeners(hub)
       {:ok, Snodo.Result.text("completed")}
     end
@@ -162,9 +203,10 @@ if System.argv() == ["--serve-catalog"] do
   alias SnodoEventsTest.CatalogFixture.Control
 
   {:ok, _apps} = Application.ensure_all_started(:snodo_events)
-  {:ok, hub} = Hub.start_link()
+  {:ok, observer} = Task.start_link(&CatalogFixture.observe_listener_close/0)
+  {:ok, hub} = Hub.start_link(instrumentation: {CatalogFixture, observer})
   {:ok, publication} = Agent.start_link(&CatalogFixture.publication_state/0)
-  {:ok, _control} = Agent.start_link(fn -> {hub, publication} end, name: Control)
+  {:ok, _control} = Agent.start_link(fn -> {hub, publication, observer} end, name: Control)
 
   opts =
     CatalogFixture.runtime_options(
