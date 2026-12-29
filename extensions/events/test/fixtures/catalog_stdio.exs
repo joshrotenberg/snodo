@@ -14,7 +14,8 @@ defmodule SnodoEventsTest.CatalogFixture do
         %{subscriptions: remaining},
         %{reason: reason},
         observer
-      ) do
+      )
+      when reason in [:cancelled, :disconnected] do
     send(observer, {
       :subscription_closed,
       %{"stream" => "listener", "remaining" => remaining, "reason" => Atom.to_string(reason)}
@@ -24,11 +25,22 @@ defmodule SnodoEventsTest.CatalogFixture do
   def handle_event(_name, _measurements, _metadata, _observer), do: :ok
 
   def observe_close do
+    report =
+      receive do
+        {:subscription_closed, report} ->
+          report
+
+        {:push_closed, relay, report} ->
+          # The relay releases its subscription slot after the source close callback.
+          monitor = Process.monitor(relay)
+
+          receive do
+            {:DOWN, ^monitor, :process, ^relay, _reason} -> report
+          end
+      end
+
     receive do
-      {:subscription_closed, report} ->
-        receive do
-          {:await_close, caller, ref} -> send(caller, {ref, report})
-        end
+      {:await_close, caller, ref} -> send(caller, {ref, report})
     end
   end
 
@@ -133,7 +145,8 @@ defmodule SnodoEventsTest.CatalogFixture do
     @impl true
     def close({id, _pulls}, reason, {_publication, observer}) do
       send(observer, {
-        :subscription_closed,
+        :push_closed,
+        self(),
         %{"stream" => "push", "id" => id, "reason" => reason_name(reason)}
       })
 
@@ -207,7 +220,7 @@ defmodule SnodoEventsTest.CatalogFixture do
   end
 end
 
-if System.argv() == ["--serve-catalog"] do
+if match?(["--serve-catalog" | _], System.argv()) do
   alias Snodo.Router
   alias Snodo.Server.Runtime
   alias Snodo.Subscription.Hub
@@ -234,5 +247,11 @@ if System.argv() == ["--serve-catalog"] do
       )
     )
 
-  :ok = Snodo.Transport.Stdio.serve(runtime)
+  transport_opts =
+    case System.argv() do
+      ["--serve-catalog"] -> []
+      ["--serve-catalog", limit] -> [max_subscriptions: String.to_integer(limit)]
+    end
+
+  :ok = Snodo.Transport.Stdio.serve(runtime, transport_opts)
 end
