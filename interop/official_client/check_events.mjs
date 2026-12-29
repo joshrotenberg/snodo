@@ -884,6 +884,140 @@ function sseFrames(text) {
   });
 }
 
+function silencePushAfterHeartbeat(response, silence) {
+  assert.match(response.headers.get("content-type"), /^text\/event-stream\b/);
+  const reader = response.body.getReader();
+  const observed = new ReadableStream({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          silence.endedAt = performance.now();
+          controller.close();
+        } else {
+          controller.enqueue(value);
+        }
+      } catch (error) {
+        silence.endedAt = performance.now();
+        controller.error(error);
+      }
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
+  let pending = "";
+  let muted = false;
+  const frames = new TransformStream({
+    transform(chunk, controller) {
+      pending += chunk;
+      let boundary;
+      while ((boundary = /\r?\n\r?\n/u.exec(pending))) {
+        const end = boundary.index + boundary[0].length;
+        const frame = pending.slice(0, end);
+        pending = pending.slice(end);
+        const [message] = sseFrames(frame);
+        const heartbeat = message?.method === "notifications/events/heartbeat";
+        if (muted) {
+          if (heartbeat) silence.droppedAt ??= performance.now();
+        } else {
+          controller.enqueue(frame);
+          muted = heartbeat && message.params.cursor === "after-heartbeat";
+        }
+      }
+    },
+  });
+  const body = observed.pipeThrough(new TextDecoderStream())
+    .pipeThrough(frames).pipeThrough(new TextEncoderStream());
+  return new Response(body, response);
+}
+
+async function verifySilentPush(events, wire, fixtureOutput, silence) {
+  const eventName = "counter.changed";
+  const push = await events.subscribe({
+    name: eventName, delivery: "push", arguments: { region: "Silent region" }, cursor: "before",
+  });
+  let reopenedId;
+  const result = await withCleanup(async () => {
+    const iterator = push[Symbol.asyncIterator]();
+    const { value: initial } = await within(iterator.next(), 4_000);
+    assert.deepEqual([initial.eventId, initial.cursor], ["before-silence", "after-event"]);
+
+    const first = wire.sent.find((message) => message.method === "events/stream");
+    assert.ok(first);
+    const active = await wire.received.waitFor((message) =>
+      message.method === "notifications/events/active" && message.params._meta[subscriptionKey] === first.id);
+    assert.equal(active.params.heartbeatMs, 1_000);
+    const checkpoint = await wire.received.waitFor((message) =>
+      message.method === "notifications/events/heartbeat" &&
+      message.params._meta[subscriptionKey] === first.id && message.params.cursor === "after-heartbeat");
+    const reopened = await wire.received.waitFor((message) =>
+      message.method === "notifications/events/active" && message.params._meta[subscriptionKey] !== first.id, 9_000);
+    reopenedId = reopened.params._meta[subscriptionKey];
+
+    const requests = wire.sent.filter((message) => message.method === "events/stream");
+    assert.deepEqual(requests.map((message) => message.params.cursor), ["before", "after-heartbeat"]);
+    assert.equal(requests[1].id, reopenedId);
+    assert.ok(silence.droppedAt < silence.abortedAt,
+      "expected to suppress a heartbeat before the SDK closed the first stream");
+    assert.ok(silence.endedAt === undefined || silence.endedAt >= silence.abortedAt,
+      "expected the upstream body to stay open until the SDK aborted");
+    const silentMs = silence.abortedAt - wire.times.get(checkpoint);
+    const watchdogMs = 3 * active.params.heartbeatMs;
+    assert.ok(silentMs >= watchdogMs - 100 && silentMs <= watchdogMs + 800,
+      `SDK closed the silent stream after ${Math.round(silentMs)}ms`);
+    await fixtureOutput.closed.waitFor(({ id }) => id === first.id);
+
+    const { value: resumed } = await within(iterator.next(), 4_000);
+    assert.deepEqual([resumed.eventId, resumed.cursor], ["after-silence", "after-resume"]);
+    assert.deepEqual(resumed.data, { region: "Silent region" });
+    const resumedFrame = await wire.received.waitFor((message) =>
+      message.method === "notifications/events/event" && message.params.eventId === resumed.eventId);
+    assert.equal(resumedFrame.params._meta[subscriptionKey], reopenedId);
+    return { resumedFrom: requests[1].params.cursor, silenceMs: Math.round(silentMs) };
+  }, async () => {
+    await push.cancel();
+    if (reopenedId !== undefined) {
+      await fixtureOutput.closed.waitFor(({ id }) => id === reopenedId);
+    }
+  });
+  assert.equal(wire.sent.filter((message) => message.method === "events/stream").length, 2);
+  return result;
+}
+
+async function silentPush() {
+  return withHttpFixture(["--silent-push-http"], async (endpoint, output) => {
+    const silence = {};
+    let streams = 0;
+    const transport = new StreamableHTTPClientTransport(endpoint, {
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        if (request.headers.get("mcp-method") !== "events/stream") return fetch(input, init);
+
+        // The pinned SDK does not expose a heartbeat hint. Ask the real server for a short grant.
+        const body = await request.clone().json();
+        body.params.heartbeatMs = 1_000;
+        const headers = new Headers(request.headers);
+        headers.delete("content-length");
+        const first = ++streams === 1;
+        if (first) request.signal.addEventListener("abort", () => {
+          silence.abortedAt = performance.now();
+        }, { once: true });
+        const response = await fetch(new Request(request, { headers, body: JSON.stringify(body) }));
+        return first ? silencePushAfterHeartbeat(response, silence) : response;
+      },
+    });
+    const events = new EventsClientExtension();
+    const client = new Client({ name: "snodo-silent-push-check", version: "1.0.0" }, {
+      extensions: [events], versionNegotiation: { mode: { pin: protocol } },
+    });
+    return withCleanup(async () => {
+      await client.connect(transport, { signal: AbortSignal.timeout(10_000) });
+      return within(verifySilentPush(events, observeTraffic(transport), output, silence), 20_000);
+    }, () => client.close());
+  });
+}
+
 async function withWebhookReceiver(check, acknowledgement) {
   const callback = "https://receiver.example.invalid/events";
   const events = new EventsClientExtension({ webhook: { url: callback } });
@@ -1278,13 +1412,17 @@ async function webhookTermination() {
 }
 
 const args = process.argv.slice(2);
-const modes = ["stdio", "http", "plug", "webhook", "webhook-routes", "webhook-termination", "webhook-cursorless"];
+const modes = [
+  "stdio", "http", "plug", "silent-push", "webhook",
+  "webhook-routes", "webhook-termination", "webhook-cursorless",
+];
 assert.ok(args.length === 0 || (args.length === 1 && modes.some((mode) => args[0] === `--${mode}`)),
   `usage: npm run check:events -- [${modes.map((mode) => `--${mode}`).join("|")}]`);
 const selected = args.length === 0 ? modes : [args[0].slice(2)];
 const results = { events: [] };
 for (const mode of selected) {
-  if (mode === "webhook") results.webhookMessages = await webhook();
+  if (mode === "silent-push") results.silentPush = await silentPush();
+  else if (mode === "webhook") results.webhookMessages = await webhook();
   else if (mode === "webhook-routes") results.webhookRoutes = await webhookRoutes();
   else if (mode === "webhook-termination") results.webhookTermination = await webhookTermination();
   else if (mode === "webhook-cursorless") results.webhookCursorless = await webhookRoutes(true);
