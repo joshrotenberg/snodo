@@ -69,6 +69,10 @@ their output as `official-client-acceptance`, including on check failures.
   a null cursor, and receive live events. A retention gap during that stream
   sends a second `active` with the same subscription ID. The SDK reports the
   new cursor through `onGap` and delivers the next event on the same iterator.
+  An additional event type becomes visible during that stream. A fresh
+  catalog read includes the new type alongside the original descriptors,
+  then the fixture releases an event that arrives on the original iterator
+  and push request.
   A separate non-replayable type has a null cursor. Its second `active` keeps
   `truncated` false when the source reports a gap, and the same SDK iterator
   receives the next event without an `onGap` callback.
