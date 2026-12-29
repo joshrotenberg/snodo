@@ -83,30 +83,35 @@ defmodule EventsFixture do
     end
   end
 
-  def runtime do
+  def runtime(subscription_source \\ nil) do
     # The descriptor starts hidden, becomes visible, then waits for a release before delivery.
     catalog_added = :atomics.new(1, [])
     {:ok, _control} = Agent.start_link(fn -> catalog_added end, name: CatalogContinue)
     router = Snodo.Router.register_tool(Snodo.Router.new(), CatalogContinue)
-    runtime(extension(catalog_added), router)
+
+    runtime(
+      extension(catalog_added, not is_nil(subscription_source)),
+      router,
+      subscription_source
+    )
   end
 
-  def runtime(extension), do: runtime(extension, Snodo.Router.new())
-
-  defp runtime(extension, router) do
+  defp runtime(extension, router, subscription_source) do
     Snodo.Server.Runtime.new(
       router: router,
       protocols: [Snodo.Protocol.V2026_07_28],
       server_info: %{"name" => "events-acceptance", "version" => "1"},
+      subscription_source: subscription_source,
       extensions: [extension]
     )
   end
 
-  defp extension(catalog_added) do
+  defp extension(catalog_added, list_changed) do
     {:ok, leases} = Agent.start_link(fn -> %{} end)
     retired = :atomics.new(1, [])
 
     Snodo.Extensions.Events.extension(
+      list_changed: list_changed,
       events: [
         {descriptor("counter.changed"),
          [
@@ -187,7 +192,7 @@ defmodule EventsFixture do
 
     {:ok, listener} =
       Server.start_link(
-        runtime: runtime(extension),
+        runtime: runtime(extension, Snodo.Router.new(), nil),
         port: 0,
         request_gate: {LocalPrincipal, principal: @webhook_principal}
       )
@@ -587,12 +592,13 @@ case System.argv() do
 
   ["--plug"] ->
     {:ok, executor} = Snodo.Server.Executor.start_link()
+    {:ok, hub} = Snodo.Subscription.Hub.start_link()
 
     {:ok, listener} =
       Bandit.start_link(
         plug:
           {Snodo.Transport.Plug,
-           runtime: EventsFixture.runtime(),
+           runtime: EventsFixture.runtime(Snodo.Subscription.Hub.source(hub)),
            executor: executor,
            disconnect_probe_ms: 10,
            max_subscriptions: 1},

@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { Client, ProtocolError, SdkHttpError, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { EventsClientExtension, verifyWebhookRequest } from "@modelcontextprotocol/client/ext/events";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 
@@ -212,6 +212,71 @@ async function verifyCursorlessPush(events, wire, fixtureOutput) {
   await fixtureOutput.closed.waitFor((value) => value.id === request.id, 10_000);
   assert.deepEqual(wire.sent.slice(sentStart).filter((message) => message.method === "events/stream"),
     [request]);
+}
+
+async function verifyPlugSubscriptionCapacity(client, events, wire, fixtureOutput, exchanges) {
+  const options = { name: cursorlessType, delivery: "push", arguments: { region } };
+  const filter = { eventsListChanged: true };
+  const listen = () => client.listen(filter, { timeout: 5_000 });
+  const push = await events.subscribe(options);
+  const pushRequest = wire.sent.findLast((message) => message.method === "events/stream");
+
+  try {
+    const { value } = await within(push[Symbol.asyncIterator]().next(), 5_000);
+    assert.equal(value.eventId, "live-before-gap");
+
+    await assert.rejects(listen, (error) => {
+      const refused = wire.sent.findLast((message) => message.method === "subscriptions/listen");
+      const exchange = exchanges.find(({ body }) => body.id === refused.id);
+      assert.ok(exchange, "expected an HTTP response to the refused listener");
+
+      // Plug can commit SSE headers while the executor is still running.
+      const sse = exchange.status === 200;
+      const mediaType = exchange.contentType?.split(";", 1)[0].trim().toLowerCase();
+      if (sse) {
+        assert.equal(mediaType, "text/event-stream");
+        assert.ok(error instanceof ProtocolError);
+      } else {
+        assert.equal(exchange.status, 503);
+        assert.equal(mediaType, "application/json");
+        assert.ok(error instanceof SdkHttpError);
+        assert.equal(error.data.status, exchange.status);
+      }
+      const reply = sse
+        ? wire.received.values.find((message) => message.id === refused.id)
+        : JSON.parse(error.data.text);
+      assert.ok(reply, "expected a subscription capacity error from Plug");
+      assert.equal(reply.id, refused.id);
+      assert.deepEqual(reply.error, { code: -32603, message: "Server subscription capacity exhausted" });
+      if (sse) {
+        assert.equal(error.code, reply.error.code);
+        assert.equal(error.message, reply.error.message);
+      }
+      return true;
+    });
+  } finally {
+    await push.cancel();
+  }
+
+  const close = await fixtureOutput.closed.waitFor((value) => value.id === pushRequest.id);
+  assert.equal(close.reason, "disconnected");
+
+  const replacement = await listen();
+  try {
+    const listenRequest = wire.sent.findLast((message) => message.method === "subscriptions/listen");
+    const acknowledgement = await wire.received.waitFor((message) =>
+      message.method === "notifications/subscriptions/acknowledged" &&
+      message.params?._meta?.[subscriptionKey] === listenRequest.id);
+    assert.deepEqual(acknowledgement.params.notifications, filter);
+
+    await assert.rejects(events.subscribe(options), (error) => error.kind === "resourceExhausted");
+    const refused = wire.sent.findLast((message) => message.method === "events/stream");
+    const reply = await wire.received.waitFor((message) => message.id === refused.id);
+    assert.equal(reply.error.code, -32025);
+    assert.deepEqual(reply.error.data, { limit: "subscriptions", max: 1 });
+  } finally {
+    await replacement.close();
+  }
 }
 
 function verifyTerminatedFrames(frames, id) {
@@ -472,12 +537,14 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
     [request, replacementRequest, quotaRequest]);
   await verifyCursorlessPush(events, wire, fixtureOutput);
   await verifyRemovedPush(client, events, wire, fixtureOutput);
+  if (name === "plug") await verifyPlugSubscriptionCapacity(client, events, wire, fixtureOutput, http.exchanges);
 
   return {
     transport: name, poll: "polled", pollGap: pollGaps[0], push: "pushed", gap: gaps[0], heartbeat: "caught-up",
     livePoll: ["live-1", "live-2"], livePushCursor: "live-after", livePushGap: liveGaps[0],
     addedType,
     cursorlessPush: true, cancellation: close.reason, quota: "resourceExhausted", removedType: "notFound",
+    ...(name === "plug" && { mixedSubscriptionQuota: true }),
     mirroredHeaders: Boolean(http),
   };
 }
@@ -537,12 +604,17 @@ async function http(name) {
     const transport = new StreamableHTTPClientTransport(endpoint, {
       fetch: async (input, init) => {
         const request = new Request(input, init);
-        if (["events/poll", "events/stream"].includes(request.headers.get("mcp-method"))) {
+        if (["events/poll", "events/stream", "subscriptions/listen"].includes(request.headers.get("mcp-method"))) {
           const body = await request.clone().json();
-          exchanges.push({ headers: new Headers(request.headers), body });
+          const exchange = { headers: new Headers(request.headers), body };
+          exchanges.push(exchange);
           if (body.method === "events/stream" && body.params.name === retiringType) {
             request.signal.addEventListener("abort", () => timeline.push(retiringHttpAbort), { once: true });
           }
+          const response = await fetch(input, init);
+          exchange.status = response.status;
+          exchange.contentType = response.headers.get("content-type");
+          return response;
         }
         return fetch(input, init);
       },
