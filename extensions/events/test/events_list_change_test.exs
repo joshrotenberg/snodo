@@ -1,3 +1,5 @@
+Code.require_file("fixtures/catalog_stdio.exs", __DIR__)
+
 defmodule Snodo.Extensions.EventsListChangeTest do
   use ExUnit.Case, async: true
 
@@ -5,14 +7,16 @@ defmodule Snodo.Extensions.EventsListChangeTest do
   alias Snodo.Client.Subscription
   alias Snodo.Extensions.Events
   alias Snodo.Extensions.Events.Webhook.SubscriptionStore
-  alias Snodo.Protocol.V2026_07_28
-  alias Snodo.Router
   alias Snodo.Server.Runtime
   alias Snodo.Subscription.Hub
+  alias Snodo.Transport.StreamableHTTP.Server
+  alias SnodoEventsTest.CatalogFixture
 
   @id "io.modelcontextprotocol/events"
   @subscription_id "io.modelcontextprotocol/subscriptionId"
   @filter %{"eventsListChanged" => true}
+  @client_capabilities %{"extensions" => %{@id => %{}}}
+  @stdio_fixture Path.join(__DIR__, "fixtures/catalog_stdio.exs")
 
   test "an opted-in listener can refresh its catalog after a visibility change" do
     store = start_supervised!(SubscriptionStore)
@@ -28,10 +32,10 @@ defmodule Snodo.Extensions.EventsListChangeTest do
       runtime(
         list_changed: true,
         webhooks: webhooks,
-        events: [definition(fn _context -> Agent.get(availability, & &1) end)]
+        events: [CatalogFixture.definition(fn _context -> Agent.get(availability, & &1) end)]
       )
 
-    {:ok, client} = Client.direct(runtime, client_capabilities: %{"extensions" => %{@id => %{}}})
+    {:ok, client} = Client.direct(runtime, client_capabilities: @client_capabilities)
 
     assert {:ok, %{"capabilities" => %{"extensions" => %{@id => %{"listChanged" => true}}}}} =
              Client.discover(client)
@@ -46,8 +50,7 @@ defmodule Snodo.Extensions.EventsListChangeTest do
     assert {:ok, unnegotiated} = Client.listen(undeclared, @filter)
     assert unnegotiated.accepted == %{}
 
-    Agent.update(availability, fn false -> true end)
-    assert {:ok, %{matched: 1}} = Hub.publish(hub, Events.list_changed_event())
+    assert {:ok, %{matched: 1}} = CatalogFixture.reveal(hub, availability)
 
     assert {:notification, "notifications/events/list_changed", params} =
              Subscription.next(subscription, 1_000)
@@ -58,9 +61,45 @@ defmodule Snodo.Extensions.EventsListChangeTest do
              Client.request(client, "events/list")
   end
 
+  for transport <- [:stdio, :http] do
+    @tag transport: transport
+    test "only the opted-in listener receives catalog changes over #{transport}", %{
+      transport: transport
+    } do
+      {client, reveal} = connect_catalog(transport)
+
+      try do
+        assert {:ok, %{"capabilities" => %{"extensions" => %{@id => %{"listChanged" => true}}}}} =
+                 Client.discover(client)
+
+        assert {:ok, %{"events" => []}} = Client.request(client, "events/list")
+        assert {:ok, selected} = Client.listen(client, @filter)
+        assert selected.accepted == @filter
+        assert {:ok, unselected} = Client.listen(client, %{"eventsListChanged" => false})
+        assert unselected.accepted == %{}
+        assert selected.id != unselected.id
+
+        assert :ok = reveal.()
+        selected_id = selected.id
+
+        assert {:notification, "notifications/events/list_changed",
+                %{"_meta" => %{@subscription_id => ^selected_id}}} =
+                 Subscription.next(selected, 1_000)
+
+        assert {:closed, :complete} = Subscription.next(selected, 1_000)
+        assert {:closed, :complete} = Subscription.next(unselected, 1_000)
+
+        assert {:ok, %{"events" => [%{"name" => "catalog.ready"}]}} =
+                 Client.request(client, "events/list")
+      after
+        Client.close(client)
+      end
+    end
+  end
+
   test "a catalog without the option omits the filter and rejects malformed values" do
     {hub, runtime} = runtime(events: [])
-    {:ok, client} = Client.direct(runtime, client_capabilities: %{"extensions" => %{@id => %{}}})
+    {:ok, client} = Client.direct(runtime, client_capabilities: @client_capabilities)
 
     assert {:ok, %{"capabilities" => %{"extensions" => %{@id => %{}}}}} =
              Client.discover(client)
@@ -84,7 +123,7 @@ defmodule Snodo.Extensions.EventsListChangeTest do
           {[events: []], [capabilities: %{"extensions" => %{@id => %{"listChanged" => true}}}]}
         ] do
       assert_raise ArgumentError, ~r/requires a configured subscription_source/, fn ->
-        Runtime.new(runtime_options(events_opts) ++ runtime_opts)
+        Runtime.new(CatalogFixture.runtime_options(events_opts) ++ runtime_opts)
       end
     end
   end
@@ -94,7 +133,7 @@ defmodule Snodo.Extensions.EventsListChangeTest do
 
     assert_raise ArgumentError, "Events listChanged capability must be a boolean", fn ->
       Runtime.new(
-        runtime_options(events: []) ++
+        CatalogFixture.runtime_options(events: []) ++
           [
             subscription_source: Hub.source(hub),
             capabilities: %{"extensions" => %{@id => %{"listChanged" => "true"}}}
@@ -105,28 +144,51 @@ defmodule Snodo.Extensions.EventsListChangeTest do
 
   defp runtime(events_opts) do
     hub = start_supervised!(Hub)
-    {hub, Runtime.new(runtime_options(events_opts) ++ [subscription_source: Hub.source(hub)])}
+
+    {hub,
+     Runtime.new(
+       CatalogFixture.runtime_options(events_opts) ++ [subscription_source: Hub.source(hub)]
+     )}
   end
 
-  defp runtime_options(events_opts) do
-    [
-      router: Router.new(),
-      protocols: [V2026_07_28],
-      server_info: %{"name" => "events-list-change", "version" => "1"},
-      extensions: [Events.extension(events_opts)]
-    ]
+  defp connect_catalog(:http) do
+    availability = start_supervised!({Agent, fn -> false end})
+
+    {hub, runtime} =
+      runtime(
+        list_changed: true,
+        events: [CatalogFixture.definition(fn _context -> Agent.get(availability, & &1) end)]
+      )
+
+    server = start_supervised!({Server, runtime: runtime, port: 0})
+
+    {:ok, client} =
+      Client.connect({:http, Server.url(server)}, client_capabilities: @client_capabilities)
+
+    {client,
+     fn ->
+       assert {:ok, %{matched: 1}} = CatalogFixture.reveal_and_complete(hub, availability)
+       :ok
+     end}
   end
 
-  defp definition(visible?) do
-    descriptor = %{
-      "name" => "catalog.ready",
-      "inputSchema" => %{"type" => "object"},
-      "payloadSchema" => %{"type" => "object"}
-    }
+  defp connect_catalog(:stdio) do
+    elixir = System.find_executable("elixir")
+    core = Snodo.Client |> :code.which() |> List.to_string() |> Path.dirname()
+    events = Path.expand(Mix.Project.compile_path())
 
-    {descriptor,
-     visible?: visible?,
-     authorize: fn _, _ -> :ok end,
-     poll: fn _, _ -> {:ok, %{"events" => [], "cursor" => "head"}} end}
+    {:ok, client} =
+      Client.connect(
+        {:stdio, elixir, ["-pa", core, "-pa", events, @stdio_fixture, "--serve-catalog"]},
+        client_capabilities: @client_capabilities
+      )
+
+    {client,
+     fn ->
+       assert {:ok, %{"structuredContent" => %{"matched" => 1}}} =
+                Client.call_tool(client, "reveal_catalog", %{})
+
+       :ok
+     end}
   end
 end
