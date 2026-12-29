@@ -21,6 +21,7 @@ const protocol = "2026-07-28";
 const subscriptionKey = "io.modelcontextprotocol/subscriptionId";
 const region = "Région 1";
 const expectedHeader = "=?base64?" + Buffer.from(region).toString("base64") + "?=";
+const pollEvent = "santé.changed";
 
 function observe() {
   const values = [];
@@ -99,9 +100,11 @@ async function withCleanup(check, cleanup) {
   }
 }
 
-async function verifyRefusal(endpoint, exchange, { mirror, argument = region, code, status }) {
+async function verifyRefusal(endpoint, exchange, {
+  header = "mcp-param-region", mirror, argument = region, code, status, message,
+}) {
   const headers = new Headers(exchange.headers);
-  headers.set("mcp-param-region", mirror);
+  headers.set(header, mirror);
   const body = structuredClone(exchange.body);
   body.id = `rejected-${code}`;
   body.params.arguments.region = argument;
@@ -113,6 +116,7 @@ async function verifyRefusal(endpoint, exchange, { mirror, argument = region, co
   const reply = await response.json();
   assert.equal(reply.id, body.id);
   assert.equal(reply.error.code, code);
+  if (message !== undefined) assert.equal(reply.error.message, message);
 }
 
 async function exercise(transport, name, fixtureOutput, http) {
@@ -189,7 +193,7 @@ async function verifyRemovedPush(events, wire, fixtureOutput) {
     assert.equal(refresh.length, 1);
     const refreshed = await wire.received.waitFor((message) => message.id === refresh[0].id);
     assert.deepEqual(refreshed.result.events.map((event) => event.name),
-      ["counter.changed", "health.changed", "live.changed"]);
+      ["counter.changed", "live.changed", pollEvent]);
     const recovery = [frames[1], refresh[0], refreshed, iteratorRejected];
     assert.deepEqual(wire.timeline.filter((entry) => recovery.includes(entry)), recovery);
 
@@ -208,9 +212,9 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
   const catalog = await events.list();
   assert.deepEqual(catalog.events.map((event) => [event.name, event.delivery]), [
     ["counter.changed", ["push"]],
-    ["health.changed", ["poll"]],
     ["live.changed", ["poll"]],
     ["retiring.changed", ["push"]],
+    [pollEvent, ["poll"]],
   ]);
   for (const descriptor of catalog.events) {
     assert.equal(descriptor.inputSchema.properties.region["x-mcp-header"], "Region");
@@ -218,7 +222,7 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
 
   const pollGaps = [];
   const poll = await events.subscribe({
-    name: "health.changed", delivery: "poll", cursor: "stale",
+    name: pollEvent, delivery: "poll", cursor: "stale",
     maxAgeMs: 300_000, arguments: { region }, onGap: (cursor) => pollGaps.push(cursor),
   });
 
@@ -229,7 +233,7 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
     assert.deepEqual(pollGaps, ["before"]);
 
     const requests = wire.sent.filter((message) =>
-      message.method === "events/poll" && message.params.name === "health.changed");
+      message.method === "events/poll" && message.params.name === pollEvent);
     assert.deepEqual(requests.map((message) => message.params.cursor), ["stale", "before"]);
 
     const stale = await wire.received.waitFor((message) => message.id === requests[0].id);
@@ -301,10 +305,22 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
       (error) => error.kind === "resourceExhausted");
 
     if (http) {
-      for (const method of ["events/poll", "events/stream"]) {
-        const exchange = http.exchanges.find((candidate) => candidate.body.method === method);
+      for (const [method, eventName] of [
+        ["events/poll", pollEvent], ["events/poll", "live.changed"], ["events/stream", "counter.changed"],
+      ]) {
+        const exchange = http.exchanges.find((candidate) =>
+          candidate.body.method === method && candidate.body.params.name === eventName);
         assert.ok(exchange);
-        assert.equal(exchange.headers.get("mcp-name"), exchange.body.params.name);
+        if (eventName === pollEvent) {
+          const nameHeader = `=?base64?${Buffer.from(pollEvent).toString("base64")}?=`;
+          assert.equal(exchange.headers.get("mcp-name"), nameHeader);
+          await verifyRefusal(http.endpoint, exchange, {
+            header: "mcp-name", mirror: `=?base64?${Buffer.from("réseau.changed").toString("base64")}?=`,
+            code: -32020, status: 400, message: "mcp-name does not match the request body",
+          });
+        } else {
+          assert.equal(exchange.headers.get("mcp-name"), eventName);
+        }
         assert.equal(exchange.headers.get("mcp-param-region"), expectedHeader);
         assert.equal(exchange.body.params.arguments.region, region);
       }

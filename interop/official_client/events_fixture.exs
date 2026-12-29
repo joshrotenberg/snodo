@@ -82,7 +82,7 @@ defmodule EventsFixture do
       events: [
         {descriptor("counter.changed"),
          [authorize: &authorize/2, visible?: &visible?/1, push: {__MODULE__, []}]},
-        {descriptor("health.changed"), [authorize: &authorize/2, poll: &poll/2]},
+        {descriptor("santé.changed"), [authorize: &authorize/2, poll: &poll/2]},
         {descriptor("live.changed"),
          [authorize: &authorize/2, poll: {:live, &live_poll(&1, &2, leases)}]},
         {descriptor("retiring.changed"),

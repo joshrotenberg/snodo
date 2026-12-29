@@ -67,11 +67,13 @@ their output as `official-client-acceptance`, including on check failures.
   a null cursor, and receive a distinct live event. Exceeding capacity returns
   the SDK's `resourceExhausted` error. When the fixture removes a type during
   a push subscription, the SDK receives the termination, refreshes the
-  catalog, and ends the subscription with `notFound`. The HTTP checks observe the SDK's `Mcp-Name` and
-  Unicode `Mcp-Param-Region` headers and send separate requests to verify that
-  delayed header and authorization refusals use JSON responses. The fixture
-  emits heartbeats while idle so Plug can detect a cancelled response on its
-  next write. The SDK's standalone receiver verifier also checks
+  catalog, and ends the subscription with `notFound`. The HTTP checks verify
+  a Base64 `Mcp-Name` for the Unicode poll event and a JSON refusal when the
+  decoded name differs. They also observe Unicode `Mcp-Param-Region`
+  headers and verify that delayed header and authorization refusals use
+  JSON responses. The fixture emits heartbeats while idle so Plug can
+  detect a cancelled response on its next write. The SDK's standalone
+  receiver verifier also checks
   signed event and control bodies, retries, secret rotation, and rejection
   when the signed body bytes change. A separate webhook lifecycle check uses
   the SDK to subscribe over HTTP and receive a signed event through a
@@ -89,9 +91,11 @@ their output as `official-client-acceptance`, including on check failures.
   an event without replay, two sets of arguments each get an empty initial
   batch, a live event on the next poll, and an empty batch after delivery.
   The initial request omits the cursor and later requests send an explicit
-  null. Each response returns a null cursor. The annotated event preserves Unicode
-  arguments through the HTTP mirror. The same poll without the advertised
-  schema returns `-32020`. The server reports the targeted source release when
+  null. Each response returns a null cursor. The HTTP check observes Snodo's
+  Base64 `Mcp-Name` on a poll with a Unicode event name. The annotated event
+  preserves Unicode arguments through the HTTP mirror. The same poll
+  without the advertised schema returns `-32020`. The server reports the
+  targeted source release when
   HTTP closes its stream or stdio sends cancellation with the original
   request ID. The surviving stream receives a new event after the first
   source closes. A separate HTTP check forwards a heartbeat, then discards

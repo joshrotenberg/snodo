@@ -23,7 +23,7 @@ alias Snodo.Extensions.Events.Client, as: EventsClient
 check_delivery = fn client, transport ->
   {:ok, %{"events" => descriptors}} = Client.request(client, "events/list")
 
-  ["health.changed", "live.changed", "regional.changed"] =
+  ["live.changed", "regional.changed", "santé.changed"] =
     descriptors |> Enum.map(&Map.fetch!(&1, "name")) |> Enum.sort()
 
   {[%{"delivery" => ["poll"], "inputSchema" => live_schema}], replay_descriptors} =

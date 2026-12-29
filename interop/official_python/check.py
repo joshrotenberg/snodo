@@ -21,6 +21,7 @@ VERSIONS = ("2026-07-28", "2025-11-25", "2025-06-18")
 TRANSPORTS = ("stdio", "http")
 EVENTS_EXTENSION = "io.modelcontextprotocol/events"
 EVENT_REGION = "Région 1"
+EVENT_POLL_NAME = "santé.changed"
 
 
 class EventCatalog(types.Result):
@@ -206,9 +207,15 @@ async def progress(transport: str):
 
 
 async def mirror_event_region(request: httpx2.Request):
-    # The SDK mirrors the method's name. Its custom request API does not mirror
-    # properties of extension arguments from the event catalog.
+    # The SDK mirrors the event name. Its custom request API leaves extension
+    # argument mirrors to the application.
     if request.headers.get("mcp-method") == EVENTS_POLL.name:
+        name = json.loads(request.content)["params"]["name"]
+        name_header = name
+        if name == EVENT_POLL_NAME:
+            encoded_name = base64.b64encode(name.encode()).decode("ascii")
+            name_header = f"=?base64?{encoded_name}?="
+        assert request.headers["Mcp-Name"] == name_header
         encoded = base64.b64encode(EVENT_REGION.encode()).decode("ascii")
         request.headers["Mcp-Param-Region"] = f"=?base64?{encoded}?="
 
@@ -228,12 +235,12 @@ async def events(transport: str):
             catalog = await client.request(EVENTS_LIST, types.RequestParams())
             assert sorted((entry["name"], entry["delivery"]) for entry in catalog.events) == [
                 ("counter.changed", ["push"]),
-                ("health.changed", ["poll"]),
                 ("live.changed", ["poll"]),
                 ("retiring.changed", ["push"]),
+                (EVENT_POLL_NAME, ["poll"]),
             ]
 
-            request = EventPollParams(name="health.changed", arguments={"region": EVENT_REGION})
+            request = EventPollParams(name=EVENT_POLL_NAME, arguments={"region": EVENT_REGION})
             checkpoint = await client.request(EVENTS_POLL, request)
             assert checkpoint.cursor == "before" and checkpoint.events == []
             request.cursor = checkpoint.cursor
