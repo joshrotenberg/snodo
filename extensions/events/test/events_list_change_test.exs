@@ -63,33 +63,63 @@ defmodule Snodo.Extensions.EventsListChangeTest do
 
   for transport <- [:stdio, :http] do
     @tag transport: transport
-    test "only the opted-in listener receives catalog changes over #{transport}", %{
-      transport: transport
-    } do
-      {client, reveal} = connect_catalog(transport)
+    test "a catalog change stays on the opted-in listener while push continues over #{transport}",
+         %{
+           transport: transport
+         } do
+      {client, reveal, complete} = connect_catalog(transport)
 
       try do
         assert {:ok, %{"capabilities" => %{"extensions" => %{@id => %{"listChanged" => true}}}}} =
                  Client.discover(client)
 
-        assert {:ok, %{"events" => []}} = Client.request(client, "events/list")
+        assert {:ok, %{"events" => [%{"name" => "feed.changed"} = feed]}} =
+                 Client.request(client, "events/list")
+
         assert {:ok, selected} = Client.listen(client, @filter)
         assert selected.accepted == @filter
         assert {:ok, unselected} = Client.listen(client, %{"eventsListChanged" => false})
         assert unselected.accepted == %{}
-        assert selected.id != unselected.id
+
+        assert {:ok, push} =
+                 Client.open_stream(
+                   client,
+                   "events/stream",
+                   %{"name" => feed["name"], "arguments" => %{}},
+                   extension: Events,
+                   decode: &decode_push_frame/3
+                 )
+
+        selected_id = selected.id
+        push_id = push.id
+        assert length(Enum.uniq([selected_id, unselected.id, push_id])) == 3
+
+        assert {:notification, "notifications/events/event",
+                %{
+                  "eventId" => "before-catalog",
+                  "cursor" => "first",
+                  "_meta" => %{@subscription_id => ^push_id}
+                }} = Subscription.next(push, 1_000)
 
         assert :ok = reveal.()
-        selected_id = selected.id
 
         assert {:notification, "notifications/events/list_changed",
                 %{"_meta" => %{@subscription_id => ^selected_id}}} =
                  Subscription.next(selected, 1_000)
 
+        assert {:notification, "notifications/events/event",
+                %{
+                  "eventId" => "after-catalog",
+                  "cursor" => "second",
+                  "_meta" => %{@subscription_id => ^push_id}
+                }} = Subscription.next(push, 1_000)
+
+        assert :ok = complete.()
         assert {:closed, :complete} = Subscription.next(selected, 1_000)
         assert {:closed, :complete} = Subscription.next(unselected, 1_000)
+        assert {:closed, :complete} = Subscription.next(push, 1_000)
 
-        assert {:ok, %{"events" => [%{"name" => "catalog.ready"}]}} =
+        assert {:ok, %{"events" => [%{"name" => "catalog.ready"}, ^feed]}} =
                  Client.request(client, "events/list")
       after
         Client.close(client)
@@ -142,6 +172,24 @@ defmodule Snodo.Extensions.EventsListChangeTest do
     end
   end
 
+  # Deliver every notification on the push response so the test sees misrouted methods.
+  defp decode_push_frame(:opening, id, %{
+         "method" => "notifications/events/active",
+         "params" => %{"_meta" => %{@subscription_id => id}} = params
+       }),
+       do: {:acknowledge, params}
+
+  defp decode_push_frame(_phase, _id, %{"method" => method, "params" => params})
+       when is_binary(method) and is_map(params),
+       do: {:notification, method, params}
+
+  defp decode_push_frame(_phase, _id, %{"method" => _method} = message) do
+    {:error,
+     Snodo.Client.Transport.connection_error("Malformed notification on Events push", message)}
+  end
+
+  defp decode_push_frame(_phase, _id, _message), do: :ignore
+
   defp runtime(events_opts) do
     hub = start_supervised!(Hub)
 
@@ -152,12 +200,12 @@ defmodule Snodo.Extensions.EventsListChangeTest do
   end
 
   defp connect_catalog(:http) do
-    availability = start_supervised!({Agent, fn -> false end})
+    publication = start_supervised!({Agent, &CatalogFixture.publication_state/0})
 
     {hub, runtime} =
       runtime(
         list_changed: true,
-        events: [CatalogFixture.definition(fn _context -> Agent.get(availability, & &1) end)]
+        events: CatalogFixture.network_events(publication)
       )
 
     server = start_supervised!({Server, runtime: runtime, port: 0})
@@ -167,9 +215,9 @@ defmodule Snodo.Extensions.EventsListChangeTest do
 
     {client,
      fn ->
-       assert {:ok, %{matched: 1}} = CatalogFixture.reveal_and_complete(hub, availability)
+       assert {:ok, %{matched: 1}} = CatalogFixture.reveal_for_network(hub, publication)
        :ok
-     end}
+     end, fn -> CatalogFixture.complete_listeners(hub) end}
   end
 
   defp connect_catalog(:stdio) do
@@ -186,7 +234,13 @@ defmodule Snodo.Extensions.EventsListChangeTest do
     {client,
      fn ->
        assert {:ok, %{"structuredContent" => %{"matched" => 1}}} =
-                Client.call_tool(client, "reveal_catalog", %{})
+                Client.call_tool(client, "catalog_control", %{"operation" => "reveal"})
+
+       :ok
+     end,
+     fn ->
+       assert {:ok, %{"content" => [%{"type" => "text", "text" => "completed"}]}} =
+                Client.call_tool(client, "catalog_control", %{"operation" => "complete"})
 
        :ok
      end}
