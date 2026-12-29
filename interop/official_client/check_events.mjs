@@ -879,7 +879,7 @@ async function withWebhookReceiver(check, acknowledgement) {
   });
 }
 
-async function webhookRoutes() {
+async function webhookRoutes(cursorless = false) {
   let releaseAcknowledgement;
   const acknowledgement = new Promise((resolve) => { releaseAcknowledgement = resolve; });
   let recordGapRefresh;
@@ -895,8 +895,9 @@ async function webhookRoutes() {
     releaseAcknowledgement();
   };
 
+  const mode = cursorless ? "--webhook-cursorless" : "--webhook-routes";
   return withWebhookReceiver((events, port) => {
-    return withHttpFixture(["--webhook-routes", port], async (endpoint, _output, child, lines) => {
+    return withHttpFixture([mode, port], async (endpoint, _output, child, lines) => {
       const exchanges = observe();
       const transport = new StreamableHTTPClientTransport(endpoint, {
         fetch: async (input, init) => {
@@ -909,13 +910,14 @@ async function webhookRoutes() {
             recordGapRefresh(sentParams?.cursor);
             await gapCheckpoint;
           }
+          const sentAt = Date.now();
           const response = await fetch(input, init);
           if (subscriptionRequest) {
             exchanges.record({
               method, sentPhase, receivedPhase: phase, name: request.headers.get("mcp-name"),
               region: request.headers.get("mcp-param-region"),
               statusBeforeReply: activeSubscription?.deliveryStatus,
-              sentCursor: sentParams?.cursor, status: response.status, body: await response.clone().json(),
+              sentAt, sentParams, status: response.status, body: await response.clone().json(),
             });
           }
           return response;
@@ -927,6 +929,9 @@ async function webhookRoutes() {
 
       return withCleanup(async () => {
         await client.connect(transport, { signal: AbortSignal.timeout(10_000) });
+        if (cursorless) {
+          return verifyCursorlessWebhook(events, exchanges, child.stdin, acknowledge);
+        }
         return within(
           verifyWebhookRoutes(events, exchanges, child.stdin, lines, {
             checkpointReached, acknowledge, gapReceived, firstGapRefresh, releaseGapRefresh,
@@ -940,6 +945,63 @@ async function webhookRoutes() {
       });
     });
   }, acknowledgement);
+}
+
+async function verifyCursorlessWebhook(events, exchanges, fixtureInput, acknowledge) {
+  const name = "counter.changed";
+  const subscription = await within(events.subscribe({
+    name, delivery: "webhook", arguments: { region }, cursor: "before",
+  }), 5_000);
+
+  return withCleanup(async () => {
+    const method = "events/subscribe";
+    const initial = await exchanges.waitFor((item) => item.method === method);
+    assert.equal(initial.sentParams.cursor, "before");
+    assert.equal(initial.body.result.cursor, null);
+    assert.equal(initial.body.result.truncated, false);
+    assert.equal(subscription.cursor, null);
+
+    const delivered = subscription[Symbol.asyncIterator]().next();
+    fixtureInput.write("emit\n");
+    const { value } = await within(delivered, 5_000);
+    assert.equal(value.eventId, "webhook-event");
+    assert.equal(value.cursor, null);
+    assert.deepEqual(value.data, { region });
+
+    acknowledge();
+    const refreshed = await exchanges.waitFor((item) => {
+      const status = item.body.result?.deliveryStatus;
+      return item.method === method && item.sentPhase === "acknowledged" &&
+        status?.active === true && Number.isFinite(Date.parse(status.lastDeliveryAt)) && status.lastError === null;
+    }, 6_000);
+    const subsequent = await exchanges.waitFor((item) =>
+      item.method === method && item.sentAt > refreshed.sentAt, 5_000);
+    assert.deepEqual(subscription.deliveryStatus, refreshed.body.result.deliveryStatus);
+
+    const requests = exchanges.values.filter((item) => item.method === method);
+    const renewals = requests.slice(1, requests.indexOf(subsequent) + 1);
+    for (const [index, renewal] of renewals.entries()) {
+      const priorGrant = requests[index].body.result;
+      const priorDeadline = Date.parse(priorGrant.refreshBefore);
+      assert.ok(renewal.sentAt < priorDeadline, "expected refresh before the prior grant expired");
+      assert.equal(renewal.sentParams.cursor, null);
+      assert.equal(renewal.sentParams.delivery.url, initial.sentParams.delivery.url);
+      assert.deepEqual(renewal.sentParams.arguments, initial.sentParams.arguments);
+      assert.equal(renewal.sentParams.name, name);
+      assert.equal(renewal.body.result.id, initial.body.result.id);
+      assert.equal(renewal.body.result.cursor, null);
+      assert.equal(renewal.body.result.truncated, false);
+      assert.ok(Date.parse(renewal.body.result.refreshBefore) > priorDeadline, "expected a later refresh deadline");
+    }
+    const supersededGrant = requests[requests.indexOf(refreshed) - 1].body.result;
+    assert.ok(subsequent.sentAt >= Date.parse(supersededGrant.refreshBefore),
+      "expected the next refresh to use the extended grant");
+
+    return { transport: "http", event: value.eventId, refreshCursor: null };
+  }, () => {
+    acknowledge();
+    return subscription.cancel();
+  });
 }
 
 async function verifyWebhookRoutes(
@@ -1046,7 +1108,7 @@ async function verifyWebhookRoutes(
 
     const afterGap = await exchanges.waitFor((item) =>
       item.method === "events/subscribe" && item.sentPhase === "gap-reported");
-    assert.equal(afterGap.sentCursor, "after-gap");
+    assert.equal(afterGap.sentParams.cursor, "after-gap");
     assert.equal(afterGap.body.result.id, initial.body.result.id);
     assert.equal(afterGap.body.result.cursor, "after-gap");
     assert.equal(afterGap.body.result.truncated, false);
@@ -1176,7 +1238,7 @@ async function webhookTermination() {
 }
 
 const args = process.argv.slice(2);
-const modes = ["stdio", "http", "plug", "webhook", "webhook-routes", "webhook-termination"];
+const modes = ["stdio", "http", "plug", "webhook", "webhook-routes", "webhook-termination", "webhook-cursorless"];
 assert.ok(args.length === 0 || (args.length === 1 && modes.some((mode) => args[0] === `--${mode}`)),
   `usage: npm run check:events -- [${modes.map((mode) => `--${mode}`).join("|")}]`);
 const selected = args.length === 0 ? modes : [args[0].slice(2)];
@@ -1185,6 +1247,7 @@ for (const mode of selected) {
   if (mode === "webhook") results.webhookMessages = await webhook();
   else if (mode === "webhook-routes") results.webhookRoutes = await webhookRoutes();
   else if (mode === "webhook-termination") results.webhookTermination = await webhookTermination();
+  else if (mode === "webhook-cursorless") results.webhookCursorless = await webhookRoutes(true);
   else results.events.push(await (mode === "stdio" ? stdio() : http(mode)));
 }
 process.stdout.write(JSON.stringify(results) + "\n");
