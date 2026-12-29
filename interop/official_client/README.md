@@ -74,8 +74,10 @@ their output as `official-client-acceptance`, including on check failures.
   when the signed body bytes change. A separate webhook lifecycle check uses
   the SDK to subscribe over HTTP and receive a signed event through a
   loopback receiver. It refreshes once while the acknowledgement is withheld
-  and again after the worker advances its safe cursor. The fixture verifies
-  that unsubscribe removes both the lease and its worker.
+  and again after the worker advances its safe cursor. A signed gap control
+  reports the fresh cursor through `onGap`, which the client sends on its
+  next refresh of the same lease. The fixture verifies that unsubscribe
+  removes both the lease and its worker.
 - `check:events-server` runs `Snodo.Client` against the official TypeScript
   server 2.6.0 and Node adapter 2.1.3. It checks discovery, initial and replay
   polls, and two concurrent push streams over stdio and loopback HTTP. For
