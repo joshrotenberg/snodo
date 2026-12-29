@@ -293,34 +293,49 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
   const close = await fixtureOutput.closed.waitFor((value) => value.id === request.id, 10_000);
   assert.equal(close.reason, name === "stdio" ? "cancelled" : "disconnected");
 
-  const replacement = await events.subscribe({ ...options, cursor: null });
+  const liveGaps = [];
+  const liveStart = wire.received.values.length;
+  const replacement = await events.subscribe({
+    ...options, cursor: null, onGap: (cursor) => liveGaps.push(cursor),
+  });
   const replacementRequest = wire.sent.findLast((message) => message.method === "events/stream");
+  let quotaRequest;
   try {
     assert.ok(replacementRequest);
     assert.notEqual(replacementRequest.id, request.id);
     assert.equal(replacementRequest.params.cursor ?? null, null);
     const belongsToReplacement = (message) => message.params?._meta?.[subscriptionKey] === replacementRequest.id;
-    const active = await wire.received.waitFor((message) =>
-      belongsToReplacement(message) && message.method === "notifications/events/active");
-    assert.equal(active.params.cursor, "caught-up");
-    assert.equal(active.params.truncated, false);
-
-    const { value } = await replacement[Symbol.asyncIterator]().next();
+    const iterator = replacement[Symbol.asyncIterator]();
+    const { value } = await within(iterator.next(), 5_000);
     assert.equal(value.eventId, "live");
     assert.equal(value.cursor, "live-after");
+    const { value: resumed } = await within(iterator.next(), 5_000);
+    assert.equal(resumed.eventId, "resumed");
+    assert.equal(resumed.cursor, "after-resume");
+    assert.deepEqual(resumed.data, { region });
+    assert.deepEqual(liveGaps, ["after-gap"]);
     await wire.received.waitFor((message) =>
       belongsToReplacement(message) && message.method === "notifications/events/heartbeat");
     const frames = wire.received.values.filter(belongsToReplacement);
-    assert.deepEqual(frames.slice(0, 4).map((message) => message.method), [
+    assert.deepEqual(frames.slice(0, 6).map((message) => message.method), [
       "notifications/events/active", "notifications/events/error",
+      "notifications/events/event", "notifications/events/active",
       "notifications/events/event", "notifications/events/heartbeat",
     ]);
-    assert.deepEqual(frames[1].params.error, pushError);
-    assert.equal(frames[2].params.eventId, value.eventId);
-    assert.equal(frames[3].params.cursor, "live-after");
+    const [active, error, event, gap, resumedEvent, heartbeat] = frames;
+    const _meta = { [subscriptionKey]: replacementRequest.id };
+    assert.deepEqual(active.params, { cursor: "caught-up", truncated: false, heartbeatMs: 30_000, _meta });
+    assert.deepEqual(error.params.error, pushError);
+    assert.equal(event.params.eventId, value.eventId);
+    assert.deepEqual(gap.params, { cursor: "after-gap", truncated: true, heartbeatMs: 30_000, _meta });
+    assert.equal(resumedEvent.params.eventId, resumed.eventId);
+    assert.equal(heartbeat.params.cursor, resumed.cursor);
 
     await assert.rejects(events.subscribe({ ...options, arguments: { region: "over-quota" } }),
       (error) => error.kind === "resourceExhausted");
+    quotaRequest = wire.sent.find((message) => message.method === "events/stream" &&
+      message.params.arguments?.region === "over-quota");
+    assert.ok(quotaRequest);
 
     if (http) {
       for (const [method, eventName] of [
@@ -349,19 +364,23 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
       await verifyRefusal(http.endpoint, exchange, { mirror: "denied", argument: "denied", code: -32024 });
     }
 
-    const errors = wire.received.values.filter((message) =>
-      belongsToReplacement(message) && message.method === "notifications/events/error");
-    assert.deepEqual(errors.map((message) => message.params.error), [pushError]);
+    const liveFrames = wire.received.values.slice(liveStart);
+    assert.deepEqual(liveFrames.filter((message) => message.method === "notifications/events/active"), [active, gap]);
+    assert.deepEqual(liveFrames.filter((message) => belongsToReplacement(message) &&
+      message.method === "notifications/events/error"), [error]);
+    assert.deepEqual(liveGaps, ["after-gap"]);
     assert.deepEqual(reports.map((error) => error.cause?.code), [pushError.code, pushError.code]);
   } finally {
     await replacement.cancel();
   }
   await fixtureOutput.closed.waitFor((value) => value.id === replacementRequest.id, 10_000);
+  assert.deepEqual(wire.sent.filter((message) => message.method === "events/stream"),
+    [request, replacementRequest, quotaRequest]);
   await verifyRemovedPush(events, wire, fixtureOutput);
 
   return {
     transport: name, poll: "polled", pollGap: pollGaps[0], push: "pushed", gap: gaps[0], heartbeat: "caught-up",
-    livePoll: ["live-1", "live-2"], livePushCursor: "live-after",
+    livePoll: ["live-1", "live-2"], livePushCursor: "live-after", livePushGap: liveGaps[0],
     cancellation: close.reason, quota: "resourceExhausted", removedType: "notFound",
     mirroredHeaders: Boolean(http),
   };

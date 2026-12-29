@@ -66,7 +66,10 @@ their output as `official-client-acceptance`, including on check failures.
   poll uses a null cursor and drains two event pages before the regular
   polling interval. A replacement push stream
   can use the released subscription slot, start at the current position with
-  a null cursor, and receive a distinct live event. Exceeding capacity returns
+  a null cursor, and receive live events. A retention gap during that stream
+  sends a second `active` with the same subscription ID. The SDK reports the
+  new cursor through `onGap` and delivers the next event on the same iterator.
+  Exceeding capacity returns
   the SDK's `resourceExhausted` error. When the fixture removes a type during
   a push subscription, the SDK receives the termination, refreshes the
   catalog, and ends the subscription with `notFound`. The HTTP checks verify
