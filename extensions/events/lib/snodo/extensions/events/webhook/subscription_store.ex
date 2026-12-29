@@ -145,6 +145,12 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
   end
 
   @doc false
+  @spec revoke_worker_lease(GenServer.server(), Record.t()) :: :ok | :not_found
+  def revoke_worker_lease(store, %Record{key: key, lease: lease}) do
+    GenServer.call(store, {:revoke_worker_lease, scope(key), lease}, :infinity)
+  end
+
+  @doc false
   def delete_for_route(store, %Record{key: key, lease: lease}, outcome) do
     deadline = min(outcome.deadline, route_deadline())
     GenServer.call(store, {:delete_for_route, scope(key), lease, deadline, outcome}, :infinity)
@@ -280,6 +286,13 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
     case record do
       %Record{lease: ^lease} -> delete_entry(state, id, record)
       _other -> {:reply, :not_found, state}
+    end
+  end
+
+  def handle_call({:revoke_worker_lease, id, lease}, {owner, _tag}, state) do
+    case Map.get(state.watchers, id) do
+      %{owner: ^owner, lease: ^lease} -> {:reply, :ok, remove(state, id)}
+      _missing_or_replaced -> {:reply, :not_found, state}
     end
   end
 

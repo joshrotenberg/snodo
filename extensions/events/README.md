@@ -373,6 +373,9 @@ a time and defaults to a five-second attempt timeout. Timeouts cancel the
 attempt task and enter the retry schedule. Read the safe resume point with
 `Worker.cursor/1`.
 Set `:observer` to receive attempt decisions for reporting delivery loss.
+When the delivery authorizer returns `:forbidden`, the worker removes its
+lease, skips the sender, and reports `{:failed, :forbidden}` before stopping.
+A later authorized subscribe starts a fresh lease.
 Refreshing a lease keeps its worker and queue. Deletion, expiry, or loss
 of the store stops the worker and cancels active work. Unsubscribe waits
 up to five seconds for the worker to stop. If shutdown is unconfirmed,

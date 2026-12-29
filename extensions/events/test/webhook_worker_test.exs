@@ -200,6 +200,43 @@ defmodule Snodo.Extensions.Events.WebhookWorkerTest do
     assert_receive {:DOWN, ^worker_monitor, :process, ^worker, :normal}
   end
 
+  test "delivery authorization denial removes the lease even after the retry deadline", fixture do
+    owner = self()
+
+    authorize = fn _key ->
+      send(owner, {:authorize, self()})
+
+      receive do
+        :deny -> :forbidden
+      end
+    end
+
+    worker = start_worker(fixture, controlled_sender(owner), authorize: authorize)
+
+    monitor = Process.monitor(worker)
+
+    assert :not_found = SubscriptionStore.revoke_worker_lease(fixture.store, fixture.record)
+    assert {:ok, _record} = SubscriptionStore.get(fixture.store, fixture.record.key)
+
+    assert :ok = Worker.enqueue(worker, occurrence("denied"))
+    assert_receive {:authorize, attempt}
+
+    :sys.replace_state(worker, fn %{worker: %{attempt: ref}} = state ->
+      put_in(state.queue.running[ref].deadline, System.monotonic_time(:millisecond) - 1)
+    end)
+
+    send(attempt, :deny)
+    assert_receive {:snodo_webhook_delivery, ^worker, {:failed, :forbidden}}
+    assert :not_found = SubscriptionStore.get(fixture.store, fixture.record.key)
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}
+    refute_received {:post, _, _}
+
+    assert {:ok, :created, replacement} =
+             Admission.subscribe(fixture.admission, subscribe(), fixture.context)
+
+    assert replacement.lease != fixture.record.lease
+  end
+
   defp start_worker(fixture, sender, opts \\ []) do
     start_supervised!({Worker, Keyword.merge(worker_options(fixture, sender), opts)})
   end

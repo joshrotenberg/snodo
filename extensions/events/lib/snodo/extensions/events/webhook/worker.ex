@@ -218,6 +218,14 @@ defmodule Snodo.Extensions.Events.Webhook.Worker do
     %{state | worker: %{attempt: attempt, task: task, timer: timer}}
   end
 
+  defp finish(%{worker: worker} = state, {:error, :forbidden}) do
+    # Authorization denial ends the lease independently of the retry deadline.
+    cancel_timer(worker.timer)
+    revoke_denied_lease(state)
+    notify(state, {:failed, :forbidden})
+    {:stop, :normal, %{state | worker: nil}}
+  end
+
   defp finish(%{worker: worker} = state, outcome) do
     cancel_timer(worker.timer)
     {:ok, decision, queue} = RetryQueue.complete(state.queue, worker.attempt, outcome)
@@ -226,12 +234,19 @@ defmodule Snodo.Extensions.Events.Webhook.Worker do
     state = %{state | queue: queue, worker: nil, delivery_status: status}
 
     case decision do
-      {:failed, reason} when reason in [:forbidden, :inactive_subscription] ->
+      {:failed, :inactive_subscription} ->
         {:stop, :normal, state}
 
       _decision ->
         {:noreply, state, {:continue, :drive}}
     end
+  end
+
+  defp revoke_denied_lease(%{store_pid: store, record: record}) do
+    # The store removes only this worker's lease. The worker closes below.
+    SubscriptionStore.revoke_worker_lease(store, record)
+  catch
+    :exit, {_reason, {GenServer, :call, _args}} -> :not_found
   end
 
   defp record_delivery(_status, :acknowledged) do
