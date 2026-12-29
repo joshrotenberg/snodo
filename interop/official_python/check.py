@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx2
 from mcp import Client, Method, StdioServerParameters, types
+from mcp.client import MCPMessage, SendNext
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
@@ -22,6 +23,7 @@ TRANSPORTS = ("stdio", "http")
 EVENTS_EXTENSION = "io.modelcontextprotocol/events"
 EVENT_REGION = "Région 1"
 EVENT_POLL_NAME = "santé.changed"
+LIVE_EVENT_NAME = "live.changed"
 
 
 class EventCatalog(types.Result):
@@ -35,7 +37,7 @@ class EventPollParams(types.RequestParams):
 
 
 class EventBatch(types.Result):
-    cursor: str | None
+    cursor: str | None = None
     events: list[dict]
     hasMore: bool
     nextPollMs: int
@@ -210,7 +212,10 @@ async def mirror_event_region(request: httpx2.Request):
     # The SDK mirrors the event name. Its custom request API leaves extension
     # argument mirrors to the application.
     if request.headers.get("mcp-method") == EVENTS_POLL.name:
-        name = json.loads(request.content)["params"]["name"]
+        params = json.loads(request.content)["params"]
+        name = params["name"]
+        if name == LIVE_EVENT_NAME:
+            assert params.get("cursor") is None
         name_header = name
         if name == EVENT_POLL_NAME:
             encoded_name = base64.b64encode(name.encode()).decode("ascii")
@@ -218,6 +223,20 @@ async def mirror_event_region(request: httpx2.Request):
         assert request.headers["Mcp-Name"] == name_header
         encoded = base64.b64encode(EVENT_REGION.encode()).decode("ascii")
         request.headers["Mcp-Param-Region"] = f"=?base64?{encoded}?="
+
+
+async def omit_live_poll_cursor(message: MCPMessage, call_next: SendNext):
+    result = await call_next(message)
+    if (
+        message.method == EVENTS_POLL.name
+        and message.params["name"] == LIVE_EVENT_NAME
+        and [event["eventId"] for event in result["events"]] == ["live-1"]
+    ):
+        # Model a peer that omits the field before the SDK validates EventBatch.
+        assert result["cursor"] is None
+        result = dict(result)
+        del result["cursor"]
+    return result
 
 
 async def events(transport: str):
@@ -229,14 +248,15 @@ async def events(transport: str):
             )
             target = streamable_http_client(target, http_client=http)
 
-        async with Client(target, mode="auto", read_timeout_seconds=10) as client:
+        middleware = [omit_live_poll_cursor] if transport == "http" else None
+        async with Client(target, mode="auto", read_timeout_seconds=10, middleware=middleware) as client:
             assert client.protocol_version == "2026-07-28"
             assert EVENTS_EXTENSION in client.server_capabilities.extensions
             catalog = await client.request(EVENTS_LIST, types.RequestParams())
             assert sorted((entry["name"], entry["delivery"]) for entry in catalog.events) == [
                 ("counter.changed", ["push"]),
                 ("cursorless.changed", ["push"]),
-                ("live.changed", ["poll"]),
+                (LIVE_EVENT_NAME, ["poll"]),
                 ("retiring.changed", ["push"]),
                 (EVENT_POLL_NAME, ["poll"]),
             ]
@@ -251,11 +271,14 @@ async def events(transport: str):
             assert event["eventId"] == "polled"
             assert event["name"] == request.name
             assert event["data"] == {"region": EVENT_REGION}
-            request = EventPollParams(name="live.changed", arguments={"region": EVENT_REGION})
+            request = EventPollParams(name=LIVE_EVENT_NAME, arguments={"region": EVENT_REGION})
             pages = [([], False, 1000), (["live-1"], True, 60_000), (["live-2"], False, 60_000)]
             for ids, more, interval in pages:
                 live = await client.request(EVENTS_POLL, request)
+                omitted = transport == "http" and ids == ["live-1"]
+                assert ("cursor" not in live.model_fields_set) == omitted
                 assert live.cursor is None and live.hasMore == more and not live.truncated
+                request.cursor = live.cursor
                 assert live.nextPollMs == interval
                 assert [item["eventId"] for item in live.events] == ids
                 for item in live.events:
@@ -266,6 +289,7 @@ async def events(transport: str):
                 "cursor": batch.cursor,
                 "events": len(batch.events),
                 "live_poll": ["live-1", "live-2"],
+                "omitted_poll_cursor": transport == "http",
             }
 
 

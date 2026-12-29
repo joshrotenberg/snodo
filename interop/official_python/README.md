@@ -28,7 +28,10 @@ a tool call.
 The Events check uses the SDK's generic `Method` API to list events, replay
 from a saved cursor, and drain two live event pages with a null cursor on
 both transports. It shares the server fixture with the TypeScript checks.
-On HTTP the SDK emits `Mcp-Name` from `name_param` and the test
+The HTTP lane uses SDK middleware to remove the cursor from the first live event page
+before the caller's result model validates it. The client reads both events
+and polls again without a replay cursor.
+The SDK emits `Mcp-Name` from `name_param` and the test
 adds the fixture's Unicode `Mcp-Param-Region` mirror through the HTTP client's
 request hook. The TypeScript SDK's Events extension derives that mirror from
 the event descriptor. [Python method API][python-method] · [TypeScript Events API][ts-events]
