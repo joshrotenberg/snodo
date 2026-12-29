@@ -71,12 +71,14 @@ their output as `official-client-acceptance`, including on check failures.
   new cursor through `onGap` and delivers the next event on the same iterator.
   Exceeding capacity returns
   the SDK's `resourceExhausted` error. When the fixture removes a type during
-  a push subscription, the SDK receives the termination, refreshes the
-  catalog, and ends the subscription with `notFound`. The HTTP checks verify
-  a Base64 `Mcp-Name` for the Unicode poll event and a JSON refusal when the
-  decoded name differs. They also observe Unicode `Mcp-Param-Region`
-  headers and verify that delayed header and authorization refusals use
-  JSON responses. The fixture emits heartbeats while idle so Plug can
+  a push subscription, the server sends a termination followed by a final
+  `complete` response with the original request and subscription IDs. The SDK
+  refreshes the catalog and ends the subscription with `notFound`. For HTTP
+  and Plug, an independent reader checks the entire response through EOF.
+  The HTTP checks verify a Base64 `Mcp-Name` for the Unicode poll event and a
+  JSON refusal when the decoded name differs. They also observe Unicode
+  `Mcp-Param-Region` headers and verify that delayed header and authorization
+  refusals use JSON responses. The fixture emits heartbeats while idle so Plug can
   detect a cancelled response on its next write. The SDK's standalone
   receiver verifier also checks
   signed event and control bodies, retries, secret rotation, and rejection
