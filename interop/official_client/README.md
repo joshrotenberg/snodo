@@ -134,6 +134,8 @@ their output as `official-client-acceptance`, including on check failures.
   breaking payload schema replacement ends an HTTP push stream, the caller
   receives `unsupported` with reason `schema_changed`, refreshes the catalog,
   and opens a stream with a null cursor to receive an event under the new schema.
+  Against a server whose discovery omits Events, the Snodo push helper
+  returns a capability error without sending any Events request.
   [TypeScript SDK 2.6.0 Events server](https://github.com/modelcontextprotocol/typescript-sdk/blob/v2.6.0/docs/servers/events.md).
 
 Successful checks print JSON summaries. An assertion or process error fails the
