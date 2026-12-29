@@ -260,12 +260,37 @@ check_schema_replacement = fn client ->
   %{event: name, reason: error_data["reason"], cursor: "after-replacement"}
 end
 
+check_missing_capability = fn client ->
+  {:ok, %{"capabilities" => capabilities}} = Client.discover(client)
+  false = Map.has_key?(Map.get(capabilities, "extensions", %{}), Events.id())
+
+  descriptor = %{
+    "name" => "counter.changed",
+    "description" => "Counter changes",
+    "delivery" => ["push"],
+    "inputSchema" => %{"type" => "object"},
+    "payloadSchema" => %{"type" => "object"}
+  }
+
+  {:error,
+   %{
+     __struct__: Snodo.Error,
+     code: -32_601,
+     kind: :protocol,
+     message: "The server did not advertise Events",
+     data: %{"method" => "events/stream", "protocolVersion" => "2026-07-28"}
+   }} = EventsClient.open_push(client, descriptor, %{})
+
+  %{push: "unsupported"}
+end
+
 {transport, target} =
   case System.argv() do
     ["--stdio", node, fixture] -> {:stdio, {:stdio, node, [fixture, "--serve-stdio"]}}
     ["--http", endpoint] -> {:http, {:http, endpoint}}
     ["--reconnect-http", endpoint] -> {:reconnect_http, {:http, endpoint}}
     ["--schema-http", endpoint] -> {:schema_http, {:http, endpoint}}
+    ["--no-events-http", endpoint] -> {:no_events_http, {:http, endpoint}}
   end
 
 {:ok, client} = Client.connect(target, timeout: 5_000, probe_timeout: 5_000)
@@ -277,6 +302,7 @@ try do
     case transport do
       :reconnect_http -> check_reconnect.(client)
       :schema_http -> check_schema_replacement.(client)
+      :no_events_http -> check_missing_capability.(client)
       _transport -> check_delivery.(client, transport)
     end
 

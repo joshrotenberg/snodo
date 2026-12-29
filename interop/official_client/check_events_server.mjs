@@ -133,6 +133,30 @@ async function checkHttp(build, check, handleRequest) {
   }
 }
 
+async function checkMissingEventsCapability() {
+  const posts = [];
+  return checkHttp(
+    () => new McpServer({ name: "official-typescript-without-events", version: "1.0.0" }),
+    async (endpoint) => {
+      const result = await checkSnodo("--no-events-http", endpoint);
+      assert.ok(posts.some(({ method }) => method === "server/discover"));
+      assert.deepEqual(posts.filter(({ header, method }) =>
+        [header, method].some((name) => name?.startsWith("events/"))), []);
+      assert.ok(posts.every(({ method }) => typeof method === "string"),
+        "expected a decoded method for every observed POST");
+      return result;
+    },
+    async (request, forward) => {
+      if (request.method === "POST") {
+        const post = { header: request.headers.get("mcp-method") };
+        posts.push(post);
+        post.method = (await request.clone().json()).method;
+      }
+      return forward();
+    },
+  );
+}
+
 function silenceAfterHeartbeat(response, state) {
   assert.equal(response.headers.get("content-type"), "text/event-stream");
   let pending = "";
@@ -342,5 +366,6 @@ if (process.argv[2] === "--serve-stdio") {
   });
   const reconnect = await checkSilentPush();
   const schemaReplacement = await checkSchemaReplacement();
-  console.log(JSON.stringify({ stdio, http, reconnect, schemaReplacement }));
+  const missingEventsCapability = await checkMissingEventsCapability();
+  console.log(JSON.stringify({ stdio, http, reconnect, schemaReplacement, missingEventsCapability }));
 }
