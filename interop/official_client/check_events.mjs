@@ -19,6 +19,8 @@ const elixir = process.env.SNODO_ELIXIR ?? "elixir";
 const env = { ...process.env, ERL_FLAGS: process.env.ERL_FLAGS ?? "+S 4:4" };
 const protocol = "2026-07-28";
 const subscriptionKey = "io.modelcontextprotocol/subscriptionId";
+const retiringType = "retiring.changed";
+const retiringHttpAbort = Symbol("retiring HTTP request aborted");
 const region = "Région 1";
 const expectedHeader = "=?base64?" + Buffer.from(region).toString("base64") + "?=";
 const pollEvent = "santé.changed";
@@ -54,10 +56,9 @@ function observeStderr(stream) {
   return { closed, diagnostics: () => diagnostics, close: () => lines.close() };
 }
 
-function observeTraffic(transport) {
+function observeTraffic(transport, timeline = []) {
   const received = observe();
   const sent = [];
-  const timeline = [];
   const onmessage = transport.onmessage.bind(transport);
   transport.onmessage = (message, ...args) => {
     const snapshot = structuredClone(message);
@@ -165,10 +166,27 @@ async function verifyLivePoll(events, wire) {
   }
 }
 
-async function verifyRemovedPush(events, wire, fixtureOutput) {
-  const name = "retiring.changed";
+function verifyTerminatedFrames(frames, id) {
+  assert.deepEqual(frames.map((message) => message.method ?? message.id), [
+    "notifications/events/active", "notifications/events/terminated", id,
+  ]);
+  const [active, terminated, final] = frames;
+  assert.equal(active.params._meta[subscriptionKey], id);
+  assert.equal(terminated.params._meta[subscriptionKey], id);
+  assert.deepEqual(terminated.params.error, {
+    code: -32023, message: "Event type removed", data: { kind: "event" },
+  });
+  const { _meta, ...result } = final.result ?? {};
+  assert.deepEqual({ ...final, result }, {
+    jsonrpc: "2.0", id, result: { resultType: "complete" },
+  });
+  assert.equal(_meta?.[subscriptionKey], id);
+  return terminated;
+}
+
+async function verifyRemovedPush(client, events, wire, fixtureOutput) {
   const startingAt = wire.sent.length;
-  const push = await events.subscribe({ name, delivery: "push", arguments: { region } });
+  const push = await events.subscribe({ name: retiringType, delivery: "push", arguments: { region } });
   try {
     const iteratorRejected = Symbol("iterator rejected");
     await assert.rejects(within(push[Symbol.asyncIterator]().next(), 10_000), (error) => {
@@ -178,15 +196,13 @@ async function verifyRemovedPush(events, wire, fixtureOutput) {
 
     const stream = wire.sent.slice(startingAt).find((message) => message.method === "events/stream");
     assert.ok(stream);
-    assert.equal(stream.params.name, name);
-    const frames = wire.received.values.filter((message) =>
-      message.params?._meta?.[subscriptionKey] === stream.id && message.method);
-    assert.deepEqual(frames.map((message) => message.method), [
-      "notifications/events/active", "notifications/events/terminated",
-    ]);
-    assert.deepEqual(frames[1].params.error, {
-      code: -32023, message: "Event type removed", data: { kind: "event" },
-    });
+    assert.equal(stream.params.name, retiringType);
+    const final = await wire.received.waitFor((message) => message.id === stream.id);
+
+    const beforeFinal = wire.timeline.slice(0, wire.timeline.indexOf(final));
+    const cancelled = beforeFinal.some((message) => message === retiringHttpAbort ||
+      (message.method === "notifications/cancelled" && message.params?.requestId === stream.id));
+    assert.equal(cancelled, false, "SDK cancelled the Events stream before its final response");
 
     const refresh = wire.sent.slice(wire.sent.indexOf(stream) + 1)
       .filter((message) => message.method === "events/list");
@@ -194,10 +210,17 @@ async function verifyRemovedPush(events, wire, fixtureOutput) {
     const refreshed = await wire.received.waitFor((message) => message.id === refresh[0].id);
     assert.deepEqual(refreshed.result.events.map((event) => event.name),
       ["counter.changed", "live.changed", pollEvent]);
-    const recovery = [frames[1], refresh[0], refreshed, iteratorRejected];
+    await fixtureOutput.closed.waitFor((value) => value.id === stream.id, 10_000);
+    // A later stdout response gives the stdio observer a checkpoint after completion.
+    await within(client.discover(), 5_000);
+
+    const frames = wire.received.values.filter((message) =>
+      message.id === stream.id || message.params?._meta?.[subscriptionKey] === stream.id ||
+      message.result?._meta?.[subscriptionKey] === stream.id);
+    const terminated = verifyTerminatedFrames(frames, stream.id);
+    const recovery = [terminated, refresh[0], refreshed, iteratorRejected];
     assert.deepEqual(wire.timeline.filter((entry) => recovery.includes(entry)), recovery);
 
-    await fixtureOutput.closed.waitFor((value) => value.id === stream.id, 10_000);
     const streams = wire.sent.slice(startingAt).filter((message) => message.method === "events/stream");
     assert.deepEqual(streams, [stream]);
   } finally {
@@ -207,7 +230,7 @@ async function verifyRemovedPush(events, wire, fixtureOutput) {
 
 async function verify(client, events, transport, name, fixtureOutput, http) {
   assert.equal(client.getProtocolEra(), "modern");
-  const wire = observeTraffic(transport);
+  const wire = observeTraffic(transport, http?.timeline);
 
   const catalog = await events.list();
   assert.deepEqual(catalog.events.map((event) => [event.name, event.delivery]), [
@@ -376,7 +399,7 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
   await fixtureOutput.closed.waitFor((value) => value.id === replacementRequest.id, 10_000);
   assert.deepEqual(wire.sent.filter((message) => message.method === "events/stream"),
     [request, replacementRequest, quotaRequest]);
-  await verifyRemovedPush(events, wire, fixtureOutput);
+  await verifyRemovedPush(client, events, wire, fixtureOutput);
 
   return {
     transport: name, poll: "polled", pollGap: pollGaps[0], push: "pushed", gap: gaps[0], heartbeat: "caught-up",
@@ -435,20 +458,49 @@ async function withHttpFixture(args, check) {
 }
 
 async function http(name) {
-  return withHttpFixture([`--${name}`], (endpoint, output) => {
-    const exchanges = [];
+  const exchanges = [];
+  const timeline = [];
+  const result = await withHttpFixture([`--${name}`], (endpoint, output) => {
     const transport = new StreamableHTTPClientTransport(endpoint, {
       fetch: async (input, init) => {
         const request = new Request(input, init);
         if (["events/poll", "events/stream"].includes(request.headers.get("mcp-method"))) {
-          exchanges.push({ headers: new Headers(request.headers), body: await request.clone().json() });
+          const body = await request.clone().json();
+          exchanges.push({ headers: new Headers(request.headers), body });
+          if (body.method === "events/stream" && body.params.name === retiringType) {
+            request.signal.addEventListener("abort", () => timeline.push(retiringHttpAbort), { once: true });
+          }
         }
         return fetch(input, init);
       },
     });
 
-    return exercise(transport, name, output, { endpoint, exchanges });
+    return exercise(transport, name, output, { endpoint, exchanges, timeline });
   });
+
+  // A fresh fixture lets a raw reader verify EOF on the retiring stream after the SDK closes its reader.
+  const retirement = exchanges.find(({ body }) => body.method === "events/stream" &&
+    body.params.name === retiringType);
+  assert.ok(retirement);
+  await withHttpFixture([`--${name}`], async (endpoint) => {
+    const response = await fetch(endpoint, {
+      method: "POST", headers: retirement.headers, body: JSON.stringify(retirement.body),
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type"), /^text\/event-stream\b/);
+    const records = (await response.text()).replace(/\r\n?/gu, "\n").split("\n\n");
+    records.pop(); // SSE dispatches only records followed by a blank line.
+    const frames = records.flatMap((frame) => {
+      const data = frame.split("\n")
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).replace(/^ /u, ""))
+        .join("\n");
+      return data ? [JSON.parse(data)] : [];
+    });
+    verifyTerminatedFrames(frames, retirement.body.id);
+  });
+  return result;
 }
 
 async function withWebhookReceiver(check, acknowledgement) {
