@@ -160,11 +160,12 @@ defmodule EventsFixture do
     )
   end
 
-  def webhook_routes(receiver_port, initial_grant_ms \\ @reported_grant_ms)
+  def webhook_routes(receiver_port, opts \\ [])
       when receiver_port in 1..65_535 do
     {:ok, _apps} = Application.ensure_all_started(:inets)
+    cursorless? = Keyword.get(opts, :cursorless, false)
     reported_grant = :atomics.new(1, [])
-    :ok = :atomics.put(reported_grant, 1, initial_grant_ms)
+    :ok = :atomics.put(reported_grant, 1, Keyword.get(opts, :grant_ms, @reported_grant_ms))
     revoked = :atomics.new(1, [])
     {:ok, store} = SubscriptionStore.start_link(clock: fn -> webhook_clock(reported_grant) end)
     {:ok, workers} = DynamicSupervisor.start_link(strategy: :one_for_one)
@@ -200,7 +201,7 @@ defmodule EventsFixture do
                  [
                    store: store,
                    record: record,
-                   cursor: replay["cursor"],
+                   cursor: if(cursorless?, do: nil, else: replay["cursor"]),
                    attempt_timeout_ms: 8_000
                  ] ++ delivery}
               )
@@ -227,8 +228,9 @@ defmodule EventsFixture do
     worker =
       case IO.read(:stdio, :line) do
         "emit\n" ->
-          worker = emit_webhook_event(store, key)
-          IO.puts(JSON.encode!(%{webhook_checkpoint: "after"}))
+          checkpoint = if cursorless?, do: nil, else: "after"
+          worker = emit_webhook_event(store, key, checkpoint)
+          IO.puts(JSON.encode!(%{webhook_checkpoint: checkpoint}))
 
           case IO.read(:stdio, :line) do
             "arm-gap\n" ->
@@ -267,12 +269,12 @@ defmodule EventsFixture do
     {System.monotonic_time(:millisecond), wall_time}
   end
 
-  defp emit_webhook_event(store, key) do
+  defp emit_webhook_event(store, key, checkpoint) do
     {:ok, record} = SubscriptionStore.get(store, key)
     {:ok, worker} = SubscriptionStore.worker(store, record)
     event = occurrence("webhook-event", @webhook_region) |> Map.put("name", @webhook_event)
     :ok = Worker.enqueue(worker, event)
-    :ok = Worker.checkpoint(worker, "after")
+    :ok = Worker.checkpoint(worker, checkpoint)
     worker
   end
 
@@ -642,7 +644,10 @@ case System.argv() do
     :ok = EventsFixture.webhook_routes(String.to_integer(port))
 
   ["--webhook-termination", port] ->
-    :ok = EventsFixture.webhook_routes(String.to_integer(port), 8_000)
+    :ok = EventsFixture.webhook_routes(String.to_integer(port), grant_ms: 8_000)
+
+  ["--webhook-cursorless", port] ->
+    :ok = EventsFixture.webhook_routes(String.to_integer(port), cursorless: true, grant_ms: 3_000)
 
   ["--stdio"] ->
     :ok = Snodo.Transport.Stdio.serve(EventsFixture.runtime(), max_subscriptions: 1)
