@@ -55,17 +55,22 @@ function observeStderr(stream) {
 function observeTraffic(transport) {
   const received = observe();
   const sent = [];
+  const timeline = [];
   const onmessage = transport.onmessage.bind(transport);
   transport.onmessage = (message, ...args) => {
-    received.record(structuredClone(message));
+    const snapshot = structuredClone(message);
+    timeline.push(snapshot);
+    received.record(snapshot);
     return onmessage(message, ...args);
   };
   const send = transport.send.bind(transport);
   transport.send = (message, ...args) => {
-    sent.push(structuredClone(message));
+    const snapshot = structuredClone(message);
+    timeline.push(snapshot);
+    sent.push(snapshot);
     return send(message, ...args);
   };
-  return { sent, received };
+  return { sent, received, timeline };
 }
 
 function within(promise, timeout) {
@@ -155,6 +160,46 @@ async function verifyLivePoll(events, wire) {
   }
 }
 
+async function verifyRemovedPush(events, wire, fixtureOutput) {
+  const name = "retiring.changed";
+  const startingAt = wire.sent.length;
+  const push = await events.subscribe({ name, delivery: "push", arguments: { region } });
+  try {
+    const iteratorRejected = Symbol("iterator rejected");
+    await assert.rejects(within(push[Symbol.asyncIterator]().next(), 10_000), (error) => {
+      wire.timeline.push(iteratorRejected);
+      return error.kind === "notFound" && error.data?.kind === "event";
+    });
+
+    const stream = wire.sent.slice(startingAt).find((message) => message.method === "events/stream");
+    assert.ok(stream);
+    assert.equal(stream.params.name, name);
+    const frames = wire.received.values.filter((message) =>
+      message.params?._meta?.[subscriptionKey] === stream.id && message.method);
+    assert.deepEqual(frames.map((message) => message.method), [
+      "notifications/events/active", "notifications/events/terminated",
+    ]);
+    assert.deepEqual(frames[1].params.error, {
+      code: -32023, message: "Event type removed", data: { kind: "event" },
+    });
+
+    const refresh = wire.sent.slice(wire.sent.indexOf(stream) + 1)
+      .filter((message) => message.method === "events/list");
+    assert.equal(refresh.length, 1);
+    const refreshed = await wire.received.waitFor((message) => message.id === refresh[0].id);
+    assert.deepEqual(refreshed.result.events.map((event) => event.name),
+      ["counter.changed", "health.changed", "live.changed"]);
+    const recovery = [frames[1], refresh[0], refreshed, iteratorRejected];
+    assert.deepEqual(wire.timeline.filter((entry) => recovery.includes(entry)), recovery);
+
+    await fixtureOutput.closed.waitFor((value) => value.id === stream.id, 10_000);
+    const streams = wire.sent.slice(startingAt).filter((message) => message.method === "events/stream");
+    assert.deepEqual(streams, [stream]);
+  } finally {
+    await push.cancel();
+  }
+}
+
 async function verify(client, events, transport, name, fixtureOutput, http) {
   assert.equal(client.getProtocolEra(), "modern");
   const wire = observeTraffic(transport);
@@ -164,6 +209,7 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
     ["counter.changed", ["push"]],
     ["health.changed", ["poll"]],
     ["live.changed", ["poll"]],
+    ["retiring.changed", ["push"]],
   ]);
   for (const descriptor of catalog.events) {
     assert.equal(descriptor.inputSchema.properties.region["x-mcp-header"], "Region");
@@ -224,8 +270,8 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
   assert.equal(close.reason, name === "stdio" ? "cancelled" : "disconnected");
 
   const replacement = await events.subscribe({ ...options, cursor: null });
+  const replacementRequest = wire.sent.findLast((message) => message.method === "events/stream");
   try {
-    const replacementRequest = wire.sent.findLast((message) => message.method === "events/stream");
     assert.ok(replacementRequest);
     assert.notEqual(replacementRequest.id, request.id);
     assert.equal(replacementRequest.params.cursor ?? null, null);
@@ -259,11 +305,13 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
   } finally {
     await replacement.cancel();
   }
+  await fixtureOutput.closed.waitFor((value) => value.id === replacementRequest.id, 10_000);
+  await verifyRemovedPush(events, wire, fixtureOutput);
 
   return {
     transport: name, poll: "polled", push: "pushed", gap: gaps[0], heartbeat: "caught-up",
     livePoll: ["live-1", "live-2"], livePushCursor: "live-after",
-    cancellation: close.reason, quota: "resourceExhausted",
+    cancellation: close.reason, quota: "resourceExhausted", removedType: "notFound",
     mirroredHeaders: Boolean(http),
   };
 }

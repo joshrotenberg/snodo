@@ -230,6 +230,7 @@ async def events(transport: str):
                 ("counter.changed", ["push"]),
                 ("health.changed", ["poll"]),
                 ("live.changed", ["poll"]),
+                ("retiring.changed", ["push"]),
             ]
 
             request = EventPollParams(name="health.changed", arguments={"region": EVENT_REGION})

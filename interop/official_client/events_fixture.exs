@@ -32,6 +32,7 @@ end
 defmodule EventsFixture do
   @moduledoc false
 
+  alias Snodo.Error
   alias Snodo.Extensions.Events.Webhook.{Message, SubscriptionKey, SubscriptionStore, Worker}
   alias Snodo.Transport.StreamableHTTP.Server
 
@@ -66,6 +67,7 @@ defmodule EventsFixture do
 
   def extension do
     {:ok, leases} = Agent.start_link(fn -> %{} end)
+    retired = :atomics.new(1, [])
 
     Snodo.Extensions.Events.extension(
       events: [
@@ -73,7 +75,13 @@ defmodule EventsFixture do
          [authorize: &authorize/2, visible?: &visible?/1, push: {__MODULE__, []}]},
         {descriptor("health.changed"), [authorize: &authorize/2, poll: &poll/2]},
         {descriptor("live.changed"),
-         [authorize: &authorize/2, poll: {:live, &live_poll(&1, &2, leases)}]}
+         [authorize: &authorize/2, poll: {:live, &live_poll(&1, &2, leases)}]},
+        {descriptor("retiring.changed"),
+         [
+           authorize: &authorize/2,
+           visible?: fn _context -> :atomics.get(retired, 1) == 0 end,
+           push: {__MODULE__, [retired: retired]}
+         ]}
       ]
     )
   end
@@ -289,7 +297,7 @@ defmodule EventsFixture do
   end
 
   @impl true
-  def open(%{"arguments" => %{"region" => region}, "cursor" => cursor}, context, _opts) do
+  def open(%{"arguments" => %{"region" => region}, "cursor" => cursor}, context, opts) do
     live? = is_nil(cursor)
 
     # A live subscription starts at the checkpoint reached by the replay stream.
@@ -300,6 +308,7 @@ defmodule EventsFixture do
       id: context.request_id,
       region: region,
       live?: live?,
+      retired: Keyword.get(opts, :retired),
       checkpoint: if(live?, do: "live-after", else: "caught-up"),
       pulls: :atomics.new(1, [])
     }
@@ -308,6 +317,18 @@ defmodule EventsFixture do
   end
 
   @impl true
+  def next(%{retired: retired}, _opts) when not is_nil(retired) do
+    :ok = :atomics.put(retired, 1, 1)
+
+    {:terminated,
+     %Error{
+       code: -32_023,
+       message: "Event type removed",
+       kind: :extension,
+       data: %{"kind" => "event"}
+     }}
+  end
+
   def next(handle, _opts) do
     case {:atomics.add_get(handle.pulls, 1, 1), handle.live?} do
       {1, true} ->
