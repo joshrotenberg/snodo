@@ -20,16 +20,7 @@ alias Snodo.Client.Subscription
 alias Snodo.Extensions.Events
 alias Snodo.Extensions.Events.Client, as: EventsClient
 
-{transport, target} =
-  case System.argv() do
-    ["--stdio", node, fixture] -> {:stdio, {:stdio, node, [fixture, "--serve-stdio"]}}
-    ["--http", endpoint] -> {:http, {:http, endpoint}}
-  end
-
-{:ok, client} = Client.connect(target, timeout: 5_000, probe_timeout: 5_000)
-
-try do
-  "2026-07-28" = client.protocol
+check_delivery = fn client, transport ->
   {:ok, %{"events" => descriptors}} = Client.request(client, "events/list")
 
   ["health.changed", "live.changed", "regional.changed"] =
@@ -160,7 +151,78 @@ try do
 
   {:ok, %{"events" => ^descriptors}} = Client.request(client, "events/list")
   push = %{event: descriptor["name"], cursor: "advanced", heartbeat_ms: 30_000, completed: 2}
-  IO.puts(JSON.encode!(%{poll: poll, live_poll: live_poll, push: push}))
+  %{poll: poll, live_poll: live_poll, push: push}
+end
+
+check_reconnect = fn client ->
+  {:ok, %{"events" => descriptors}} = Client.request(client, "events/list")
+
+  await_release = fn name, count ->
+    {:ok, %{"structuredContent" => %{"released" => ^count}}} =
+      Client.call_tool(client, "wait-for-stream-release", %{"name" => name, "count" => count})
+  end
+
+  for {name, start_cursor, event_cursor, heartbeat_cursor} <- [
+        {"replay.changed", "before", "after-event", "after-heartbeat"},
+        {"cursorless.changed", nil, nil, nil}
+      ] do
+    descriptor = Enum.find(descriptors, &(&1["name"] == name))
+    {:ok, first} = EventsClient.open_push(client, descriptor, %{}, cursor: start_cursor)
+
+    cursor =
+      try do
+        %{"heartbeatMs" => grant} = first.accepted
+
+        {:notification, "notifications/events/event", %{"eventId" => "initial"} = event} =
+          Subscription.next(first, 5_000)
+
+        ^event_cursor = event["cursor"]
+
+        {:notification, "notifications/events/heartbeat", %{"cursor" => received_cursor}} =
+          Subscription.next(first, 5_000)
+
+        ^heartbeat_cursor = received_cursor
+        {:error, :timeout} = Subscription.next(first, 3 * grant)
+        received_cursor
+      after
+        :ok = Subscription.close(first)
+      end
+
+    await_release.(name, 1)
+    {:ok, reopened} = EventsClient.open_push(client, descriptor, %{}, cursor: cursor)
+
+    try do
+      true = first.id != reopened.id
+
+      {:notification, "notifications/events/event", %{"eventId" => "resumed"}} =
+        Subscription.next(reopened, 5_000)
+    after
+      :ok = Subscription.close(reopened)
+    end
+
+    await_release.(name, 2)
+    %{event: name, cursor: cursor}
+  end
+end
+
+{transport, target} =
+  case System.argv() do
+    ["--stdio", node, fixture] -> {:stdio, {:stdio, node, [fixture, "--serve-stdio"]}}
+    ["--http", endpoint] -> {:http, {:http, endpoint}}
+    ["--reconnect-http", endpoint] -> {:reconnect_http, {:http, endpoint}}
+  end
+
+{:ok, client} = Client.connect(target, timeout: 5_000, probe_timeout: 5_000)
+
+try do
+  "2026-07-28" = client.protocol
+
+  result =
+    if transport == :reconnect_http,
+      do: check_reconnect.(client),
+      else: check_delivery.(client, transport)
+
+  IO.puts(JSON.encode!(result))
 after
   Client.close(client)
 end

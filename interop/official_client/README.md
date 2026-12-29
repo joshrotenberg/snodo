@@ -94,7 +94,11 @@ their output as `official-client-acceptance`, including on check failures.
   schema returns `-32020`. The server reports the targeted source release when
   HTTP closes its stream or stdio sends cancellation with the original
   request ID. The surviving stream receives a new event after the first
-  source closes.
+  source closes. A separate HTTP check forwards a heartbeat, then discards
+  subsequent SSE frames while the stream stays open. After three granted
+  heartbeat intervals of silence, the caller closes the old stream, waits
+  for the server to release it, and opens a new one using the heartbeat
+  cursor. A cursorless stream reconnects with an explicit null.
   [TypeScript SDK 2.6.0 Events server](https://github.com/modelcontextprotocol/typescript-sdk/blob/v2.6.0/docs/servers/events.md).
 
 Successful checks print JSON summaries. An assertion or process error fails the
