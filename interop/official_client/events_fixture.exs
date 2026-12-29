@@ -95,10 +95,12 @@ defmodule EventsFixture do
     )
   end
 
-  def webhook_routes(receiver_port) when receiver_port in 1..65_535 do
+  def webhook_routes(receiver_port, initial_grant_ms \\ @reported_grant_ms)
+      when receiver_port in 1..65_535 do
     {:ok, _apps} = Application.ensure_all_started(:inets)
     reported_grant = :atomics.new(1, [])
-    :ok = :atomics.put(reported_grant, 1, @reported_grant_ms)
+    :ok = :atomics.put(reported_grant, 1, initial_grant_ms)
+    revoked = :atomics.new(1, [])
     {:ok, store} = SubscriptionStore.start_link(clock: fn -> webhook_clock(reported_grant) end)
     {:ok, workers} = DynamicSupervisor.start_link(strategy: :one_for_one)
     starts = :atomics.new(1, [])
@@ -110,7 +112,15 @@ defmodule EventsFixture do
 
     extension =
       Snodo.Extensions.Events.extension(
-        events: [{descriptor(@webhook_event), [authorize: &authorize/2, webhook: true]}],
+        events: [
+          {descriptor(@webhook_event),
+           [
+             authorize: fn args, context ->
+               if :atomics.get(revoked, 1) == 0, do: authorize(args, context), else: :forbidden
+             end,
+             webhook: true
+           ]}
+        ],
         webhooks: [
           store: store,
           allowlist: [{@webhook_principal, @webhook_url}],
@@ -166,6 +176,13 @@ defmodule EventsFixture do
 
           worker
 
+        "terminate\n" ->
+          :ok = :atomics.put(revoked, 1, 1)
+          worker = terminate_webhook(store, key, delivery)
+          IO.puts(JSON.encode!(%{webhook_terminated: key.id}))
+          IO.read(:stdio, :eof)
+          worker
+
         :eof ->
           nil
       end
@@ -191,6 +208,27 @@ defmodule EventsFixture do
     event = occurrence("webhook-event", @webhook_region) |> Map.put("name", @webhook_event)
     :ok = Worker.enqueue(worker, event)
     :ok = Worker.checkpoint(worker, "after")
+    worker
+  end
+
+  defp terminate_webhook(store, key, delivery) do
+    {:ok, record} = SubscriptionStore.get(store, key)
+    {:ok, worker} = SubscriptionStore.worker(store, record)
+
+    body = %{
+      "type" => "terminated",
+      "error" => %{
+        "code" => -32_024,
+        "message" => "Event access revoked",
+        "data" => %{"reason" => "fixture retired access"}
+      }
+    }
+
+    {:ok, message} = Message.new(key.id, body)
+    :acknowledged = Delivery.attempt(store, record, message, delivery)
+    {:ok, _record} = SubscriptionStore.delete_lease(store, record)
+    :not_found = SubscriptionStore.get(store, key)
+    false = Process.alive?(worker)
     worker
   end
 
@@ -438,6 +476,9 @@ case System.argv() do
 
   ["--webhook-routes", port] ->
     :ok = EventsFixture.webhook_routes(String.to_integer(port))
+
+  ["--webhook-termination", port] ->
+    :ok = EventsFixture.webhook_routes(String.to_integer(port), 8_000)
 
   ["--stdio"] ->
     :ok = Snodo.Transport.Stdio.serve(EventsFixture.runtime(), max_subscriptions: 1)

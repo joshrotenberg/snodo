@@ -78,6 +78,9 @@ their output as `official-client-acceptance`, including on check failures.
   reports the fresh cursor through `onGap`, which the client sends on its
   next refresh of the same lease. The fixture verifies that unsubscribe
   removes both the lease and its worker.
+  A separate run delivers a signed termination to the approved callback.
+  The SDK ends the iterator with `forbidden` without refreshing the old
+  lease. A fresh subscribe is also denied while access is revoked.
 - `check:events-server` runs `Snodo.Client` against the official TypeScript
   server 2.6.0 and Node adapter 2.1.3. It checks discovery, initial and replay
   polls, and two concurrent push streams over stdio and loopback HTTP. For
