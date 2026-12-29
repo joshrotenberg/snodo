@@ -116,7 +116,10 @@ their output as `official-client-acceptance`, including on check failures.
   subsequent SSE frames while the stream stays open. After three granted
   heartbeat intervals of silence, the caller closes the old stream, waits
   for the server to release it, and opens a new one using the heartbeat
-  cursor. A cursorless stream reconnects with an explicit null.
+  cursor. A cursorless stream reconnects with an explicit null. When a
+  breaking payload schema replacement ends an HTTP push stream, the caller
+  receives `unsupported` with reason `schema_changed`, refreshes the catalog,
+  and opens a stream with a null cursor to receive an event under the new schema.
   [TypeScript SDK 2.6.0 Events server](https://github.com/modelcontextprotocol/typescript-sdk/blob/v2.6.0/docs/servers/events.md).
 
 Successful checks print JSON summaries. An assertion or process error fails the
