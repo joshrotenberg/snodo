@@ -1,13 +1,16 @@
 """Acceptance checks using the unmodified official Python MCP client."""
 
 import asyncio
+import base64
 import json
 import os
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
-from mcp import Client, StdioServerParameters, types
+import httpx2
+from mcp import Client, Method, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
+from mcp.client.streamable_http import streamable_http_client
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -16,6 +19,31 @@ ELIXIR = os.environ.get("SNODO_ELIXIR", "elixir")
 ENV = {**os.environ, "ERL_FLAGS": os.environ.get("ERL_FLAGS", "+S 4:4")}
 VERSIONS = ("2026-07-28", "2025-11-25", "2025-06-18")
 TRANSPORTS = ("stdio", "http")
+EVENTS_EXTENSION = "io.modelcontextprotocol/events"
+EVENT_REGION = "Région 1"
+EVENT_POLL_NAME = "santé.changed"
+
+
+class EventCatalog(types.Result):
+    events: list[dict]
+
+
+class EventPollParams(types.RequestParams):
+    name: str
+    arguments: dict[str, str]
+    cursor: str | None = None
+
+
+class EventBatch(types.Result):
+    cursor: str | None
+    events: list[dict]
+    hasMore: bool
+    nextPollMs: int
+    truncated: bool
+
+
+EVENTS_LIST = Method("events/list", types.RequestParams, EventCatalog)
+EVENTS_POLL = Method("events/poll", EventPollParams, EventBatch, name_param="name")
 
 
 @asynccontextmanager
@@ -178,6 +206,69 @@ async def progress(transport: str):
             return {"transport": transport, "progress_callbacks": len(observations)}
 
 
+async def mirror_event_region(request: httpx2.Request):
+    # The SDK mirrors the event name. Its custom request API leaves extension
+    # argument mirrors to the application.
+    if request.headers.get("mcp-method") == EVENTS_POLL.name:
+        name = json.loads(request.content)["params"]["name"]
+        name_header = name
+        if name == EVENT_POLL_NAME:
+            encoded_name = base64.b64encode(name.encode()).decode("ascii")
+            name_header = f"=?base64?{encoded_name}?="
+        assert request.headers["Mcp-Name"] == name_header
+        encoded = base64.b64encode(EVENT_REGION.encode()).decode("ascii")
+        request.headers["Mcp-Param-Region"] = f"=?base64?{encoded}?="
+
+
+async def events(transport: str):
+    fixture = HERE.parent / "official_client/events_fixture.exs"
+    async with server(fixture, transport) as target, AsyncExitStack() as stack:
+        if transport == "http":
+            http = await stack.enter_async_context(
+                httpx2.AsyncClient(event_hooks={"request": [mirror_event_region]}, trust_env=False)
+            )
+            target = streamable_http_client(target, http_client=http)
+
+        async with Client(target, mode="auto", read_timeout_seconds=10) as client:
+            assert client.protocol_version == "2026-07-28"
+            assert EVENTS_EXTENSION in client.server_capabilities.extensions
+            catalog = await client.request(EVENTS_LIST, types.RequestParams())
+            assert sorted((entry["name"], entry["delivery"]) for entry in catalog.events) == [
+                ("counter.changed", ["push"]),
+                ("cursorless.changed", ["push"]),
+                ("live.changed", ["poll"]),
+                ("retiring.changed", ["push"]),
+                (EVENT_POLL_NAME, ["poll"]),
+            ]
+
+            request = EventPollParams(name=EVENT_POLL_NAME, arguments={"region": EVENT_REGION})
+            checkpoint = await client.request(EVENTS_POLL, request)
+            assert checkpoint.cursor == "before" and checkpoint.events == []
+            request.cursor = checkpoint.cursor
+            batch = await client.request(EVENTS_POLL, request)
+            assert batch.cursor == "after"
+            (event,) = batch.events
+            assert event["eventId"] == "polled"
+            assert event["name"] == request.name
+            assert event["data"] == {"region": EVENT_REGION}
+            request = EventPollParams(name="live.changed", arguments={"region": EVENT_REGION})
+            pages = [([], False, 1000), (["live-1"], True, 60_000), (["live-2"], False, 60_000)]
+            for ids, more, interval in pages:
+                live = await client.request(EVENTS_POLL, request)
+                assert live.cursor is None and live.hasMore == more and not live.truncated
+                assert live.nextPollMs == interval
+                assert [item["eventId"] for item in live.events] == ids
+                for item in live.events:
+                    assert item["name"] == request.name and item["data"] == {"region": EVENT_REGION}
+
+            return {
+                "transport": transport,
+                "cursor": batch.cursor,
+                "events": len(batch.events),
+                "live_poll": ["live-1", "live-2"],
+            }
+
+
 async def main():
     baseline_checks = [
         await baseline(transport, version)
@@ -191,6 +282,7 @@ async def main():
         for transport in TRANSPORTS
         for version in ("2025-11-25", "2025-06-18")
     ]
+    event_checks = [await events(transport) for transport in TRANSPORTS]
     print(
         json.dumps(
             {
@@ -198,6 +290,7 @@ async def main():
                 "mrtr": mrtr_checks,
                 "progress": progress_checks,
                 "sessions": session_checks,
+                "events": event_checks,
             }
         )
     )

@@ -21,6 +21,10 @@ defmodule Snodo.Extensions.Tasks.Runner do
   include task identity and lifecycle classifications, never work input,
   authorization values, results, errors, or input responses.
 
+  For an opted-in legacy task, the runner queues committed status changes
+  during its local execution. A separate publisher checks the authorized
+  snapshot and delivers to the session's hub.
+
   ## Limits
 
     * `:max_jobs` - the most workers this runner runs at once, default 32.
@@ -36,6 +40,10 @@ defmodule Snodo.Extensions.Tasks.Runner do
       longer is stopped and its task fails.
     * `:reap_interval_ms` - how often the runner calls `Store.reap/1`, default
       60,000. `nil` turns periodic reaping off.
+    * A runner has at most `:max_jobs` concurrent status authorization
+      checks and one publisher, each with a 1,000 ms deadline. It queues at
+      most `:max_jobs` pending publications. Reaching a limit skips the
+      optional notification.
 
   The store limits on stored and active tasks are options of each store.
   """
@@ -46,6 +54,7 @@ defmodule Snodo.Extensions.Tasks.Runner do
   alias Snodo.Error
   alias Snodo.Extensions.Tasks.Event
   alias Snodo.Extensions.Tasks.Snapshot
+  alias Snodo.Extensions.Tasks.StatusPublication
   alias Snodo.Extensions.Tasks.Store
   alias Snodo.Extensions.Tasks.Task, as: ProtocolTask
   alias Snodo.Extensions.Tasks.Transition
@@ -61,6 +70,7 @@ defmodule Snodo.Extensions.Tasks.Runner do
   @default_recovery_interval_ms 1_000
   @default_recovery_batch_size 100
   @release_retry_interval_ms 100
+  @status_worker_timeout_ms 1_000
 
   @type server :: GenServer.server()
   @type outcome ::
@@ -89,7 +99,32 @@ defmodule Snodo.Extensions.Tasks.Runner do
         ) :: {:ok, Snapshot.t()} | {:error, term()}
   def create_task(runner, %ProtocolTask{} = task, %Work{} = work, access, fallback_work)
       when is_function(fallback_work, 1) do
-    GenServer.call(runner, {:create_task, task, work, access, fallback_work}, :infinity)
+    create_task(runner, task, work, access, fallback_work, nil)
+  end
+
+  @doc false
+  @spec create_task(
+          server(),
+          ProtocolTask.t(),
+          Work.t(),
+          Store.access(),
+          (Cancellation.t() -> outcome()),
+          StatusPublication.prepare() | nil
+        ) :: {:ok, Snapshot.t()} | {:error, term()}
+  def create_task(
+        runner,
+        %ProtocolTask{} = task,
+        %Work{} = work,
+        access,
+        fallback_work,
+        prepare_status
+      )
+      when is_function(fallback_work, 1) do
+    GenServer.call(
+      runner,
+      {:create_task, task, work, access, fallback_work, prepare_status},
+      :infinity
+    )
   end
 
   @doc """
@@ -130,6 +165,13 @@ defmodule Snodo.Extensions.Tasks.Runner do
           :ok | :not_found | {:error, term()}
   def cancel(runner, task_id, access) when is_binary(task_id) do
     GenServer.call(runner, {:cancel, task_id, access}, :infinity)
+  end
+
+  @doc false
+  @spec cancel_with_transition(server(), String.t(), Store.access()) ::
+          {:ok, Transition.t()} | :not_found | {:error, term()}
+  def cancel_with_transition(runner, task_id, access) when is_binary(task_id) do
+    GenServer.call(runner, {:cancel_with_transition, task_id, access}, :infinity)
   end
 
   @doc "Runs creation-based TTL cleanup and stops any matching local jobs."
@@ -178,6 +220,9 @@ defmodule Snodo.Extensions.Tasks.Runner do
       jobs: %{},
       jobs_by_ref: %{},
       awaiting_slot: :queue.new(),
+      status_authorizations: %{},
+      status_worker: nil,
+      status_queue: :queue.new(),
       waiters: %{}
     }
 
@@ -200,10 +245,10 @@ defmodule Snodo.Extensions.Tasks.Runner do
   end
 
   @impl true
-  def handle_call({:create_task, task, work, access, fallback_work}, _from, state) do
+  def handle_call({:create_task, task, work, access, fallback_work, prepare_status}, _from, state) do
     if at_capacity?(state),
       do: {:reply, {:error, {:capacity_exceeded, :max_jobs}}, state},
-      else: create_and_start(state, task, work, access, fallback_work)
+      else: create_and_start(state, task, work, access, fallback_work, prepare_status)
   end
 
   def handle_call({:start_task, snapshot, fallback_work, _opts}, _from, state) do
@@ -252,20 +297,14 @@ defmodule Snodo.Extensions.Tasks.Runner do
   end
 
   def handle_call({:cancel, task_id, access}, _from, state) do
-    with {:ok, event} <- Event.cancelled(),
-         {:ok, %Transition{} = transition, next} <-
-           request_transition(state, task_id, event, access) do
-      stopped =
-        if transition.snapshot.task.status == :cancelled,
-          do: stop_job(next, task_id, :cancelled),
-          else: next
-
-      {:reply, :ok, stopped}
-    else
-      :not_found -> {:reply, :not_found, state}
-      {:error, reason} -> {:reply, {:error, reason}, state}
+    case commit_cancellation(state, task_id, access) do
+      {:reply, {:ok, %Transition{}}, stopped} -> {:reply, :ok, stopped}
+      other -> other
     end
   end
+
+  def handle_call({:cancel_with_transition, task_id, access}, _from, state),
+    do: commit_cancellation(state, task_id, access)
 
   def handle_call(:reap, _from, state) do
     case reap_store(state) do
@@ -345,6 +384,32 @@ defmodule Snodo.Extensions.Tasks.Runner do
     end
   end
 
+  def handle_info({ref, :ok}, %{status_worker: %{ref: ref}} = state),
+    do: {:noreply, next_status_publication(state)}
+
+  def handle_info(
+        {:status_publication_timeout, ref},
+        %{status_worker: %{ref: ref} = worker} = state
+      ) do
+    Process.exit(worker.pid, :kill)
+    {:noreply, next_status_publication(state)}
+  end
+
+  def handle_info({ref, publication}, state) when is_map_key(state.status_authorizations, ref) do
+    {:noreply, finish_status_authorization(state, ref, publication)}
+  end
+
+  def handle_info({:status_authorization_timeout, ref}, state) do
+    case Map.fetch(state.status_authorizations, ref) do
+      {:ok, %{pid: pid}} ->
+        Process.exit(pid, :kill)
+        {:noreply, finish_status_authorization(state, ref, nil)}
+
+      :error ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({ref, outcome}, state) when is_reference(ref) do
     case current_job_by_ref(state, ref) do
       {:ok, task_id} ->
@@ -371,6 +436,13 @@ defmodule Snodo.Extensions.Tasks.Runner do
         {:noreply, drop_job_ref(state, ref)}
     end
   end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{status_worker: %{ref: ref}} = state),
+    do: {:noreply, next_status_publication(state)}
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state)
+      when is_map_key(state.status_authorizations, ref),
+      do: {:noreply, finish_status_authorization(state, ref, nil)}
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
     case current_job_by_ref(state, ref) do
@@ -566,12 +638,12 @@ defmodule Snodo.Extensions.Tasks.Runner do
                {:worker, job.lease}
              ) do
           {:ok, %Transition{} = transition} ->
-            next = put_job_revision(state, task_id, transition.snapshot.revision)
+            next = after_transition(state, task_id, job.status, transition)
             {:ok, transition, next}
 
           {:conflict, %Snapshot{} = current} ->
             state
-            |> put_job_revision(task_id, current.revision)
+            |> put_job_snapshot(task_id, current)
             |> do_worker_transition(task_id, event, attempts_left - 1)
 
           :not_found ->
@@ -586,13 +658,29 @@ defmodule Snodo.Extensions.Tasks.Runner do
     end
   end
 
+  defp commit_cancellation(state, task_id, access) do
+    with {:ok, event} <- Event.cancelled(),
+         {:ok, %Transition{} = transition, next} <-
+           request_transition(state, task_id, event, access) do
+      stopped =
+        if transition.snapshot.task.status == :cancelled,
+          do: stop_job(next, task_id, :cancelled),
+          else: next
+
+      {:reply, {:ok, transition}, stopped}
+    else
+      :not_found -> {:reply, :not_found, state}
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
   defp request_transition(state, task_id, event, access) do
     case Store.get(state.store, task_id, access) do
       {:ok, %Snapshot{} = snapshot} ->
         do_request_transition(
           state,
           task_id,
-          snapshot.revision,
+          snapshot,
           event,
           access,
           @max_transition_attempts
@@ -606,27 +694,27 @@ defmodule Snodo.Extensions.Tasks.Runner do
     end
   end
 
-  defp do_request_transition(_state, _task_id, _revision, _event, _access, 0),
+  defp do_request_transition(_state, _task_id, _snapshot, _event, _access, 0),
     do: {:error, :transition_conflict_limit}
 
-  defp do_request_transition(state, task_id, revision, event, access, attempts_left) do
+  defp do_request_transition(state, task_id, snapshot, event, access, attempts_left) do
     case instrumented_transition(
            state,
            task_id,
-           revision,
+           snapshot.revision,
            event,
            {:request, access}
          ) do
       {:ok, %Transition{} = transition} ->
-        next = put_job_revision(state, task_id, transition.snapshot.revision)
+        next = after_transition(state, task_id, snapshot.task.status, transition)
         {:ok, transition, next}
 
       {:conflict, %Snapshot{} = current} ->
         state
-        |> put_job_revision(task_id, current.revision)
+        |> put_job_snapshot(task_id, current)
         |> do_request_transition(
           task_id,
-          current.revision,
+          current,
           event,
           access,
           attempts_left - 1
@@ -666,21 +754,22 @@ defmodule Snodo.Extensions.Tasks.Runner do
     end
   end
 
-  defp create_and_start(state, task, work, access, fallback_work) do
+  defp create_and_start(state, task, work, access, fallback_work, prepare_status) do
     with {:ok, %Snapshot{} = snapshot} <- Store.create(state.store, task, work, access),
-         {:ok, next} <- claim_and_start(state, snapshot, fallback_work) do
+         {:ok, next} <- claim_and_start(state, snapshot, fallback_work, prepare_status) do
       {:reply, {:ok, snapshot}, next}
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
-  defp claim_and_start(state, snapshot, fallback_work) do
+  defp claim_and_start(state, snapshot, fallback_work, prepare_status \\ nil) do
     task_id = snapshot.task.id
 
     case Store.claim(state.store, task_id, state.owner_id, state.lease_ms) do
       {:ok, %Snapshot{} = claimed, lease} ->
-        {:ok, spawn_job(state, claimed, lease, fallback_work)}
+        {state, publication} = begin_status_authorization(state, claimed.task, prepare_status)
+        {:ok, spawn_job(state, claimed, lease, fallback_work, publication)}
 
       :unavailable ->
         {:ok, state}
@@ -730,7 +819,7 @@ defmodule Snodo.Extensions.Tasks.Runner do
     end
   end
 
-  defp spawn_job(state, snapshot, lease, fallback_work) do
+  defp spawn_job(state, snapshot, lease, fallback_work, publication \\ nil) do
     token = Cancellation.new()
     work = execution_function(state.executor, snapshot, fallback_work)
 
@@ -740,6 +829,8 @@ defmodule Snodo.Extensions.Tasks.Runner do
       pid: task.pid,
       ref: task.ref,
       revision: snapshot.revision,
+      status: snapshot.task.status,
+      publication: publication,
       lease: lease,
       token: token,
       started_at: System.monotonic_time(),
@@ -920,11 +1011,121 @@ defmodule Snodo.Extensions.Tasks.Runner do
 
   defp current_execution?(_state, _task_id, _execution_token), do: false
 
-  defp put_job_revision(state, task_id, revision) do
+  defp put_job_snapshot(state, task_id, snapshot) do
     case Map.fetch(state.jobs, task_id) do
-      {:ok, job} -> put_in(state.jobs[task_id], %{job | revision: revision})
-      :error -> state
+      {:ok, job} ->
+        put_in(state.jobs[task_id], %{
+          job
+          | revision: snapshot.revision,
+            status: snapshot.task.status
+        })
+
+      :error ->
+        state
     end
+  end
+
+  defp after_transition(state, task_id, previous, %Transition{
+         outcome: outcome,
+         snapshot: snapshot
+       }) do
+    state = put_job_snapshot(state, task_id, snapshot)
+
+    if outcome == :applied and snapshot.task.status != previous do
+      publication = get_in(state.jobs, [task_id, :publication])
+      record_status_change(state, publication, snapshot)
+    else
+      state
+    end
+  end
+
+  defp begin_status_authorization(state, _task, nil), do: {state, nil}
+
+  defp begin_status_authorization(state, _task, _prepare)
+       when map_size(state.status_authorizations) >= state.max_jobs,
+       do: {state, nil}
+
+  defp begin_status_authorization(state, task, prepare) do
+    store = state.store
+
+    worker =
+      start_status_worker(state.supervisor, :status_authorization_timeout, fn ->
+        prepare.(store, task)
+      end)
+
+    entry = Map.merge(worker, %{task_id: task.id, marker: nil})
+
+    {put_in(state.status_authorizations[worker.ref], entry), worker.ref}
+  end
+
+  defp finish_status_authorization(state, ref, publication) do
+    {entry, remaining} = Map.pop!(state.status_authorizations, ref)
+    clear_status_worker(entry)
+    state = %{state | status_authorizations: remaining}
+
+    state =
+      case Map.get(state.jobs, entry.task_id) do
+        %{publication: ^ref} -> put_in(state.jobs[entry.task_id].publication, publication)
+        _job_already_ended -> state
+      end
+
+    case {publication, entry.marker} do
+      {%StatusPublication{}, marker} when not is_nil(marker) ->
+        queue_status_publication(state, {publication, marker})
+
+      _unavailable_or_unchanged ->
+        state
+    end
+  end
+
+  defp record_status_change(state, %StatusPublication{} = publication, snapshot),
+    do: queue_status_publication(state, {publication, StatusPublication.marker(snapshot)})
+
+  # Only the latest committed status can still be current when authorization returns.
+  defp record_status_change(state, ref, snapshot) when is_reference(ref),
+    do: put_in(state.status_authorizations[ref].marker, StatusPublication.marker(snapshot))
+
+  defp record_status_change(state, nil, _snapshot), do: state
+
+  defp queue_status_publication(%{status_worker: nil} = state, entry),
+    do: start_status_publication(state, entry)
+
+  defp queue_status_publication(state, entry) do
+    if :queue.len(state.status_queue) < state.max_jobs,
+      do: %{state | status_queue: :queue.in(entry, state.status_queue)},
+      else: state
+  end
+
+  defp next_status_publication(state) do
+    clear_status_worker(state.status_worker)
+
+    case :queue.out(state.status_queue) do
+      {{:value, entry}, rest} -> start_status_publication(%{state | status_queue: rest}, entry)
+      {:empty, _queue} -> %{state | status_worker: nil}
+    end
+  end
+
+  defp start_status_publication(
+         %{store: store, supervisor: supervisor} = state,
+         {publication, marker}
+       ) do
+    worker =
+      start_status_worker(supervisor, :status_publication_timeout, fn ->
+        StatusPublication.publish(publication, store, marker)
+      end)
+
+    %{state | status_worker: worker}
+  end
+
+  defp start_status_worker(supervisor, timeout, work) do
+    task = Task.Supervisor.async_nolink(supervisor, work)
+    timer = Process.send_after(self(), {timeout, task.ref}, @status_worker_timeout_ms)
+    %{ref: task.ref, pid: task.pid, timer: timer}
+  end
+
+  defp clear_status_worker(%{ref: ref, timer: timer}) do
+    _cancelled = Process.cancel_timer(timer)
+    Process.demonitor(ref, [:flush])
   end
 
   defp put_job_lease(state, task_id, lease) do

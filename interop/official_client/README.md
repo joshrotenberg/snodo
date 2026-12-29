@@ -1,23 +1,28 @@
-# Official TypeScript client acceptance
+# Official TypeScript SDK acceptance
 
-These checks use the unmodified `@modelcontextprotocol/client` package, at the
-version pinned in `package.json`, and its locked transitive dependencies against compiled public framework APIs.
-They pin protocol **2026-07-28**; passing them is not a claim of support for older
-protocol versions or every current feature.
+These checks exercise Snodo with the official TypeScript client and server
+packages pinned in `package.json` and their locked transitive dependencies.
+The fixtures cover selected features of protocol **2026-07-28**.
 
 From the repository root:
 
 ```sh
 ERL_FLAGS='+S 4:4' MIX_ENV=dev mix deps.get
 ERL_FLAGS='+S 4:4' MIX_ENV=dev mix compile --warnings-as-errors
-(cd integrations/oauth && mix deps.get && mix compile --warnings-as-errors)
+(cd integrations/oauth && MIX_ENV=dev mix deps.get && MIX_ENV=dev mix compile --warnings-as-errors)
+(cd extensions/events && MIX_ENV=dev mix deps.get && MIX_ENV=dev mix compile --warnings-as-errors)
+(cd integrations/plug && MIX_ENV=dev mix deps.get && MIX_ENV=dev mix compile --warnings-as-errors)
 npm --prefix interop/official_client ci --ignore-scripts
 ERL_FLAGS='+S 4:4' npm --prefix interop/official_client run check
 ```
 
-The client requires Node.js 20 or newer. CI pins
+The SDK requires Node.js 20 or newer. The interop fixture keeps
+`@hono/node-server` on the 2.1 patch line for Node.js 20 compatibility.
+[Hono Node adapter version requirements](https://github.com/honojs/node-server/releases/tag/v2.2.0)
+
+CI pins
 [Node.js 24.21.0 LTS](https://nodejs.org/en/blog/release/v24.21.0), Elixir 1.20, and
-OTP 29. The compatibility workflow runs both checks as a failing gate and uploads
+OTP 29. The compatibility workflow runs these checks as a gate and uploads
 their output as `official-client-acceptance`, including on check failures.
 
 `npm run check` runs these checks in order:
@@ -52,6 +57,71 @@ their output as `official-client-acceptance`, including on check failures.
   on a real MCP tool call. A second registration reaches the configured
   capacity, and the SDK reports HTTP 503 with `temporarily_unavailable`.
   [TypeScript SDK 2.6.0 OAuth flow](https://github.com/modelcontextprotocol/typescript-sdk/blob/v2.6.0/docs/clients/oauth.md#finish-the-flow-from-the-callback).
+- `check:events` uses the SDK's `EventsClientExtension` for catalog discovery,
+  poll and push delivery, cursor reset, and cancellation over stdio, native
+  HTTP, and Plug on Bandit. The SDK reports a recoverable push error through
+  `onerror` and receives the next event on the same stream. A stale poll
+  cursor yields a truncated empty batch. The SDK reports the fresh cursor
+  through `onGap` and uses it on the next poll to resume delivery. The live
+  poll uses a null cursor and drains two event pages before the regular
+  polling interval. A replacement push stream
+  can use the released subscription slot, start at the current position with
+  a null cursor, and receive live events. A retention gap during that stream
+  sends a second `active` with the same subscription ID. The SDK reports the
+  new cursor through `onGap` and delivers the next event on the same iterator.
+  An additional event type becomes visible during that stream. A fresh
+  catalog read includes the new type alongside the original descriptors,
+  then the fixture releases an event that arrives on the original iterator
+  and push request.
+  A separate non-replayable type has a null cursor. Its second `active` keeps
+  `truncated` false when the source reports a gap, and the same SDK iterator
+  receives the next event without an `onGap` callback.
+  Exceeding capacity returns
+  the SDK's `resourceExhausted` error. When the fixture removes a type during
+  a push subscription, the server sends a termination followed by a final
+  `complete` response with the original request and subscription IDs. The SDK
+  refreshes the catalog and ends the subscription with `notFound`. For HTTP
+  and Plug, an independent reader checks the entire response through EOF.
+  The HTTP checks verify a Base64 `Mcp-Name` for the Unicode poll event and a
+  JSON refusal when the decoded name differs. They also observe Unicode
+  `Mcp-Param-Region` headers and verify that delayed header and authorization
+  refusals use JSON responses. The fixture emits heartbeats while idle so Plug can
+  detect a cancelled response on its next write. The SDK's standalone
+  receiver verifier also checks
+  signed event and control bodies, retries, secret rotation, and rejection
+  when the signed body bytes change. A separate webhook lifecycle check uses
+  the SDK to subscribe over HTTP and receive a signed event through a
+  loopback receiver. It refreshes once while the acknowledgement is withheld
+  and again after the worker advances its safe cursor. A signed gap control
+  reports the fresh cursor through `onGap`, which the client sends on its
+  next refresh of the same lease. The fixture verifies that unsubscribe
+  removes both the lease and its worker.
+  A separate run delivers a signed termination to the approved callback.
+  The SDK ends the iterator with `forbidden` without refreshing the old
+  lease. A fresh subscribe is also denied while access is revoked.
+- `check:events-server` runs `Snodo.Client` against the official TypeScript
+  server 2.6.0 and Node adapter 2.1.3. It checks discovery, initial and replay
+  polls, and two concurrent push streams over stdio and loopback HTTP. For
+  an event without replay, two sets of arguments each get an empty initial
+  batch, a live event on the next poll, and an empty batch after delivery.
+  The initial request omits the cursor and later requests send an explicit
+  null. Each response returns a null cursor. The HTTP check observes Snodo's
+  Base64 `Mcp-Name` on a Unicode poll and on both concurrent Unicode push
+  requests. Each push carries an `Mcp-Param-Region` header matching its own
+  argument. A poll for the annotated event without the advertised schema
+  returns `-32020`. The server reports the
+  targeted source release when
+  HTTP closes its stream or stdio sends cancellation with the original
+  request ID. The surviving stream receives a new event after the first
+  source closes. A separate HTTP check forwards a heartbeat, then discards
+  subsequent SSE frames while the stream stays open. After three granted
+  heartbeat intervals of silence, the caller closes the old stream, waits
+  for the server to release it, and opens a new one using the heartbeat
+  cursor. A cursorless stream reconnects with an explicit null. When a
+  breaking payload schema replacement ends an HTTP push stream, the caller
+  receives `unsupported` with reason `schema_changed`, refreshes the catalog,
+  and opens a stream with a null cursor to receive an event under the new schema.
+  [TypeScript SDK 2.6.0 Events server](https://github.com/modelcontextprotocol/typescript-sdk/blob/v2.6.0/docs/servers/events.md).
 
 Successful checks print JSON summaries. An assertion or process error fails the
 command; the workflow does not suppress failures. MRTR fixtures bind HTTP to
@@ -69,6 +139,12 @@ npm run check:mrtr -- --http
 npm run check:oauth -- --native
 npm run check:oauth -- --plug
 npm run check:oauth -- --embedded
+npm run check:events -- --stdio
+npm run check:events -- --http
+npm run check:events -- --plug
+npm run check:events -- --webhook
+npm run check:events -- --webhook-routes
+npm run check:events-server
 ```
 
 `SNODO_ELIXIR` selects the Elixir executable. A wrapper script should `exec`
@@ -76,7 +152,10 @@ Elixir so the fixture timeout can stop it. `SNODO_EBIN` overrides the default
 `_build/dev/lib/snodo/ebin` directory. The OAuth fixture loads every
 application under `integrations/oauth/_build/dev/lib`, or under
 `$MIX_BUILD_PATH/lib` when `MIX_BUILD_PATH` is set; `SNODO_OAUTH_BUILD` overrides
-that directory.
+that directory. The Events fixtures use
+`extensions/events/_build/dev/lib/snodo_events/ebin` and, for Plug,
+`integrations/plug/_build/dev/lib`. Set `SNODO_EVENTS_EBIN` and
+`SNODO_PLUG_BUILD` to override those paths.
 
 ## Optional target-application acceptance
 

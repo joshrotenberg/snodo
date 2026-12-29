@@ -32,6 +32,60 @@ defmodule Snodo.Transport.PlugBanditTest do
     def read(_params, _context), do: raise("resource fixture exploded")
   end
 
+  defmodule JSONPoll do
+    @moduledoc false
+    @behaviour Snodo.Extension
+
+    alias Snodo.Extension.Method
+    alias Snodo.Transport.ParamHeaders
+    alias Snodo.Transport.StreamableHTTP
+
+    @impl true
+    def id, do: "com.example/poll"
+
+    @impl true
+    def methods do
+      [
+        Method.new!(
+          protocol_version: "2026-07-28",
+          name: id(),
+          operation: :poll,
+          client_capability: :optional
+        )
+      ]
+    end
+
+    @impl true
+    def negotiate(_client, server), do: {:ok, server}
+
+    @impl true
+    def transport_policy(_envelope, policy), do: %{policy | stream_mode: :json}
+
+    @impl true
+    def validate_operation(:poll, _params, _context), do: :ok
+
+    @impl true
+    def dispatch(:poll, %{"arguments" => arguments}, context) do
+      send(context.extension_options[id()][:observer], {:checking_event_visibility, self()})
+
+      receive do
+        :event_visible ->
+          mirrors = ParamHeaders.mirrors([%{name: "Region", path: ["region"], type: "string"}])
+
+          with :ok <-
+                 StreamableHTTP.validate_parameter_headers(context.transport, arguments, mirrors) do
+            {:ok, Snodo.Result.structured(%{"resultType" => "complete"})}
+          end
+      end
+    end
+
+    @impl true
+    def shape_result(_operation, result, _context), do: result.value
+
+    @impl true
+    def shape_error(error, _context), do: Snodo.Error.to_json_rpc(error)
+  end
+
   test "HTTP status distinguishes malformed requests from resource execution errors" do
     %{port: port} = server(resources: [RaisingResource], capabilities: %{"resources" => %{}})
 
@@ -403,6 +457,28 @@ defmodule Snodo.Transport.PlugBanditTest do
 
     assert {200, %{"id" => 85, "result" => %{"structuredContent" => %{"text" => "json"}}}} =
              rpc(port, body, auth: :alpha)
+  end
+
+  test "a JSON poll preserves the header error status past the disconnect probe" do
+    id = JSONPoll.id()
+
+    %{port: port} =
+      server(
+        disconnect_probe_ms: 25,
+        extensions: [{JSONPoll, observer: self()}],
+        capabilities: %{"extensions" => %{id => %{}}}
+      )
+
+    socket = connect(port)
+    send_rpc(socket, request(id, %{"arguments" => %{"region" => "west"}}, 86))
+    assert_receive {:checking_event_visibility, worker}, 1_000
+    assert {:error, :timeout} = :gen_tcp.recv(socket, 0, 150)
+    send(worker, :event_visible)
+
+    [headers, body] = socket |> read_all() |> String.split("\r\n\r\n", parts: 2)
+    assert headers =~ "HTTP/1.1 400"
+    assert String.downcase(headers) =~ "content-type: application/json"
+    assert %{"id" => 86, "error" => %{"code" => -32_020}} = JSON.decode!(body)
   end
 
   test "a listen request queued past the disconnect probe still opens its stream" do
@@ -920,7 +996,7 @@ defmodule Snodo.Transport.PlugBanditTest do
       if executor_name, do: Keyword.put(executor_opts, :name, executor_name), else: executor_opts
 
     executor = start_supervised!({Executor, executor_opts})
-    runtime_opts = [:protocols, :capabilities, :tools, :resources, :authorization]
+    runtime_opts = [:protocols, :capabilities, :tools, :resources, :authorization, :extensions]
 
     transport_opts =
       Keyword.drop(

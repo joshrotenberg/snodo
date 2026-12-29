@@ -627,6 +627,91 @@ defmodule Snodo.SessionHTTPTest do
       :gen_tcp.close(stream)
     end
 
+    test "replays events after the cursor and rejects cursors outside retention", %{hub: hub} do
+      %{port: port, server: server} =
+        listen(runtime(hub), sessions: [event_replay: [max_events: 2]])
+
+      %{headers: %{"mcp-session-id" => id}} = initialize(port, "2025-11-25")
+      headers = stream_headers(id)
+
+      subscribe = request(2, "resources/subscribe", %{"uri" => "test://watched"})
+      assert %{status: 200} = post(port, subscribe, "2025-11-25", id)
+
+      {socket, buffer} = open_replay_stream(port, headers)
+      {{initial, nil}, buffer} = next_replay_event(socket, buffer)
+      {:ok, _report} = Hub.notify_tools_list_changed(hub)
+
+      {{first, %{"method" => "notifications/tools/list_changed"}}, _buffer} =
+        next_replay_event(socket, buffer)
+
+      disconnect_replay_stream(socket, manager(server), id)
+      {:ok, _report} = Hub.notify_resource_updated(hub, "test://watched")
+
+      {socket, buffer} = open_replay_stream(port, headers ++ [{"Last-Event-ID", initial}])
+
+      {{^first, %{"method" => "notifications/tools/list_changed"}}, buffer} =
+        next_replay_event(socket, buffer)
+
+      {{second, %{"method" => "notifications/resources/updated"}}, buffer} =
+        next_replay_event(socket, buffer)
+
+      {:ok, _report} = Hub.notify_tools_list_changed(hub)
+
+      {{third, %{"method" => "notifications/tools/list_changed"}}, _buffer} =
+        next_replay_event(socket, buffer)
+
+      assert Enum.uniq([initial, first, second, third]) == [initial, first, second, third]
+
+      disconnect_replay_stream(socket, manager(server), id)
+
+      assert %{status: 410, headers: %{"cache-control" => "no-store"}} =
+               replay_refusal(port, headers ++ [{"Last-Event-ID", initial}])
+
+      assert %{status: 400} =
+               raw_request(
+                 port,
+                 "GET",
+                 headers ++ [{"Last-Event-ID", first}, {"Last-Event-ID", second}],
+                 ""
+               )
+
+      %{headers: %{"mcp-session-id" => another}} = initialize(port, "2025-11-25")
+      {other_socket, _buffer} = open_replay_stream(port, stream_headers(another))
+      disconnect_replay_stream(other_socket, manager(server), another)
+
+      assert %{status: 410} =
+               replay_refusal(port, stream_headers(another) ++ [{"Last-Event-ID", third}])
+
+      {socket, buffer} = open_replay_stream(port, headers)
+      {{fresh, nil}, _buffer} = next_replay_event(socket, buffer)
+      refute fresh in [initial, first, second, third]
+      :gen_tcp.close(socket)
+    end
+
+    test "an invalid replay notification closes its subscription and preserves the session", %{
+      hub: hub
+    } do
+      %{port: port, server: server} = listen(runtime(hub), sessions: [event_replay: true])
+      %{headers: %{"mcp-session-id" => id}} = initialize(port, "2025-11-25")
+      headers = stream_headers(id)
+      {socket, buffer} = open_replay_stream(port, headers)
+      {{cursor, nil}, _buffer} = next_replay_event(socket, buffer)
+
+      {:ok, session} = Manager.admit(manager(server), id, nil)
+      %{subscription: %{worker: worker}} = :sys.get_state(session.pid)
+      monitor = Process.monitor(worker)
+
+      assert {:ok, _report} =
+               Hub.notify_tools_list_changed(hub, params: %{"name" => <<255>>})
+
+      assert_receive {:DOWN, ^monitor, :process, ^worker, _reason}
+      assert %{status: 200} = post(port, request(2, "tools/list"), "2025-11-25", id)
+
+      disconnect_replay_stream(socket, manager(server), id)
+      {socket, _buffer} = open_replay_stream(port, headers ++ [{"Last-Event-ID", cursor}])
+      :gen_tcp.close(socket)
+    end
+
     test "a closed stream can be opened again, and DELETE ends an open one", %{hub: hub} do
       %{port: port} = listen(runtime(hub))
       %{headers: %{"mcp-session-id" => id}} = initialize(port, "2025-11-25")
@@ -781,6 +866,60 @@ defmodule Snodo.SessionHTTPTest do
           {:error, reason} -> flunk("stream ended before the next event: #{inspect(reason)}")
         end
     end
+  end
+
+  defp next_replay_event(socket, buffer) do
+    case Regex.run(~r/id: ([^\r]+)\r\n(?:event: message\r\n)?data: ?([^\r]*)\r\n\r\n/, buffer,
+           return: :index
+         ) do
+      [{start, length}, {id_start, id_length}, {data_start, data_length}] ->
+        id = binary_part(buffer, id_start, id_length)
+        data = binary_part(buffer, data_start, data_length)
+        rest = binary_part(buffer, start + length, byte_size(buffer) - start - length)
+        {{id, if(data == "", do: nil, else: JSON.decode!(data))}, rest}
+
+      nil ->
+        case :gen_tcp.recv(socket, 0, 2_000) do
+          {:ok, chunk} ->
+            next_replay_event(socket, buffer <> chunk)
+
+          {:error, reason} ->
+            flunk("stream ended before the next replay event: #{inspect(reason)}")
+        end
+    end
+  end
+
+  defp open_replay_stream(port, headers, attempts \\ 50) do
+    {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
+    :ok = :gen_tcp.send(socket, encoded("GET", headers, ""))
+    head = recv_until(socket, "\r\n\r\n", "")
+
+    cond do
+      head =~ "HTTP/1.1 200" ->
+        {socket, head}
+
+      head =~ "HTTP/1.1 409" and attempts > 0 ->
+        :gen_tcp.close(socket)
+        open_replay_stream(port, headers, attempts - 1)
+
+      true ->
+        flunk("the standalone replay stream could not be opened: #{inspect(head)}")
+    end
+  end
+
+  defp replay_refusal(port, headers, attempts \\ 50) do
+    case raw_request(port, "GET", headers, "") do
+      %{status: 409} when attempts > 0 -> replay_refusal(port, headers, attempts - 1)
+      response -> response
+    end
+  end
+
+  defp disconnect_replay_stream(socket, manager, id) do
+    {:ok, session} = Manager.admit(manager, id, nil)
+    %{stream: %{pid: stream}} = :sys.get_state(session.pid)
+    monitor = Process.monitor(stream)
+    :gen_tcp.close(socket)
+    assert_receive {:DOWN, ^monitor, :process, ^stream, _reason}, 2_000
   end
 
   defp parse_response(response) do

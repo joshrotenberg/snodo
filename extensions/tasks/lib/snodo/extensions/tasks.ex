@@ -54,9 +54,12 @@ defmodule Snodo.Extensions.Tasks do
   alias Snodo.Extensions.Tasks.RetryPolicy
   alias Snodo.Extensions.Tasks.Runner
   alias Snodo.Extensions.Tasks.Snapshot
+  alias Snodo.Extensions.Tasks.StatusPublication
   alias Snodo.Extensions.Tasks.Store
   alias Snodo.Extensions.Tasks.Task, as: ProtocolTask
+  alias Snodo.Extensions.Tasks.Transition
   alias Snodo.Extensions.Tasks.Work
+  alias Snodo.Protocol.V2026_07_28
   alias Snodo.Result
   alias Snodo.Subscription.Event, as: SubscriptionEvent
   alias Snodo.Transport.Policy
@@ -122,11 +125,7 @@ defmodule Snodo.Extensions.Tasks do
 
   @impl true
   def dispatch(:tasks_get, %{"taskId" => task_id}, %Context{} = context) do
-    with {:ok, store} <- fetch_store(context),
-         {:ok, access} <- authorize(store, context, {:get, task_id}),
-         {:ok, snapshot} <- fetch_task(store, task_id, access) do
-      {:ok, Result.raw(snapshot.task)}
-    end
+    with {:ok, task} <- read_task(context, task_id, @id), do: {:ok, Result.raw(task)}
   end
 
   def dispatch(
@@ -143,11 +142,47 @@ defmodule Snodo.Extensions.Tasks do
   end
 
   def dispatch(:tasks_cancel, %{"taskId" => task_id}, %Context{} = context) do
-    with {:ok, store} <- fetch_store(context),
-         {:ok, access} <- authorize(store, context, {:cancel, task_id}),
-         {:ok, runner} <- fetch_runner(context),
+    with {:ok, runner, access} <- authorize_cancel(context, task_id, @id),
          :ok <- normalize_runner_mutation(Runner.cancel(runner, task_id, access)) do
       {:ok, Result.raw(%{})}
+    end
+  end
+
+  @doc false
+  @spec cancel_task(Context.t(), String.t(), String.t()) ::
+          {:ok, Transition.t()} | {:error, Error.t()}
+  def cancel_task(%Context{} = context, task_id, extension_id) do
+    with {:ok, runner, access} <- authorize_cancel(context, task_id, extension_id) do
+      case Runner.cancel_with_transition(runner, task_id, access) do
+        {:ok, %Transition{}} = result -> result
+        other -> normalize_runner_mutation(other)
+      end
+    end
+  end
+
+  @doc false
+  @spec read_task(Context.t(), String.t(), String.t()) ::
+          {:ok, ProtocolTask.t()} | {:error, Error.t()}
+  def read_task(%Context{} = context, task_id, extension_id) do
+    with {:ok, store} <- fetch_store(context, extension_id),
+         {:ok, access} <- authorize(store, context, {:get, task_id}),
+         {:ok, snapshot} <- fetch_task(store, task_id, access) do
+      {:ok, snapshot.task}
+    end
+  end
+
+  @doc false
+  @spec list_tasks(Context.t(), String.t() | nil, pos_integer(), String.t()) ::
+          {:ok, [ProtocolTask.t()], String.t() | nil} | {:error, Error.t()}
+  def list_tasks(%Context{} = context, cursor, page_size, extension_id) do
+    with {:ok, store} <- fetch_store(context, extension_id),
+         {:ok, access} <- authorize(store, context, :list) do
+      case Store.list_page(store, cursor, page_size, access) do
+        {:ok, _tasks, _cursor} = page -> page
+        {:error, :invalid_cursor} -> {:error, Error.invalid_params("Invalid task list cursor")}
+        {:error, :unauthorized} -> {:error, authorization_error(:list)}
+        {:error, reason} -> {:error, Error.internal("Task listing failed", reason)}
+      end
     end
   end
 
@@ -298,7 +333,9 @@ defmodule Snodo.Extensions.Tasks do
     with task_id when is_binary(task_id) <- Map.get(options, :task_id),
          runner when not is_nil(runner) <- Map.get(options, :runner),
          {:ok, execution_token} <- Cancellation.normalize(context.cancellation) do
-      Runner.await_input(runner, task_id, key, request, execution_token)
+      if context.protocol_version == "2025-11-25",
+        do: {:error, :unsupported_protocol},
+        else: Runner.await_input(runner, task_id, key, request, execution_token)
     else
       _not_in_task -> {:error, :not_in_task}
     end
@@ -342,40 +379,83 @@ defmodule Snodo.Extensions.Tasks do
     {:error, Error.internal("Tasks policy returned an invalid decision", other)}
   end
 
-  # The work is stored and may run on a durable executor that never reaches the
-  # router, so the lookup, authorization, and argument checks run here, before
-  # anything is stored. Invalid arguments return the same tool error result as
-  # a direct call, and no task is created.
-  defp create_task({:tools_call, name} = operation, params, context, next, task_overrides) do
-    case Extension.check_dispatch(operation, params, context) do
-      :ok -> create_checked_task(operation, name, params, context, next, task_overrides)
-      {:ok, %Result{}} = tool_error -> tool_error
-      {:error, %Error{}} = error -> error
+  defp create_task(operation, params, context, next, task_overrides) do
+    overrides = fn -> {:ok, task_overrides} end
+
+    case start_tool_task(operation, params, context, next, @id, overrides) do
+      {:ok, %ProtocolTask{} = task} -> {:ok, Result.wire(ProtocolTask.creation_result(task))}
+      response -> response
     end
   end
 
-  defp create_checked_task(operation, name, params, context, next, task_overrides) do
-    options = task_options(context)
-    work_options = Map.merge(options, task_overrides)
+  # Durable work may never reach the router, so check invocation policy and
+  # arguments before reading task hints or storing the work.
+  @doc false
+  @spec start_tool_task(
+          term(),
+          map(),
+          Context.t(),
+          Extension.continuation(),
+          String.t(),
+          (-> {:ok, map()} | {:error, Error.t()})
+        ) :: {:ok, ProtocolTask.t() | Result.t()} | {:error, Error.t()}
+  def start_tool_task(
+        {:tools_call, name} = operation,
+        params,
+        context,
+        next,
+        extension_id,
+        prepare_overrides
+      ) do
+    with :ok <- Extension.check_dispatch(operation, params, context),
+         {:ok, overrides} <- prepare_overrides.() do
+      create_checked_task(name, params, context, next, extension_id, overrides)
+    end
+  end
 
-    with {:ok, store} <- fetch_store(context),
-         {:ok, runner} <- fetch_runner(context),
+  defp create_checked_task(name, params, context, next, extension_id, overrides) do
+    options = task_options(context, extension_id)
+    {status_target, overrides} = Map.pop(overrides, :status_target)
+    work_options = Map.merge(options, overrides)
+
+    with {:ok, store} <- fetch_store(context, extension_id),
+         {:ok, runner} <- fetch_runner(context, extension_id),
          {:ok, id} <- generate_task_id(options),
          {:ok, now} <- read_clock(Map.get(options, :clock, &ProtocolTask.timestamp/0)),
-         {:ok, task} <- new_task(id, now, options, task_overrides),
+         {:ok, task} <- new_task(id, now, options, overrides),
+         :ok <- validate_task_expiry(context, task),
          {:ok, work} <- build_work(id, name, params, context, work_options),
          :ok <- check_work_input_size(work, work_options),
          {:ok, access} <- authorize(store, context, {:create, id}),
-         fallback = fallback_work(operation, context, next, runner, task, work),
-         {:ok, snapshot} <- create_and_start(runner, task, work, access, fallback) do
-      {:ok, Result.wire(ProtocolTask.creation_result(snapshot.task))}
+         fallback = fallback_work({:tools_call, name}, context, next, runner, id, work, options),
+         prepare_status = StatusPublication.prepare(status_target, context),
+         {:ok, snapshot} <- create_and_start(runner, task, work, access, fallback, prepare_status) do
+      {:ok, snapshot.task}
     end
   end
 
-  defp fallback_work(operation, context, next, runner, task, work) do
+  defp validate_task_expiry(
+         %Context{protocol_version: "2025-11-25"},
+         %ProtocolTask{created_at: created_at, ttl_ms: ttl}
+       )
+       when is_integer(ttl) do
+    case DateTime.from_iso8601(created_at) do
+      {:ok, created, _offset} ->
+        if ttl <= DateTime.diff(~U[9999-12-31 23:59:59.999Z], created, :millisecond),
+          do: :ok,
+          else: {:error, Error.invalid_params("Task ttl exceeds the supported expiration range")}
+
+      _invalid ->
+        {:error, Error.internal("Task clock returned an invalid timestamp")}
+    end
+  end
+
+  defp validate_task_expiry(_context, _task), do: :ok
+
+  defp fallback_work(operation, context, next, runner, id, work, options) do
     task_context =
       context
-      |> put_task_runtime(task.id, work.idempotency_key, runner)
+      |> put_task_runtime(id, work.idempotency_key, runner, options)
       |> ExecutionContext.detach()
 
     fn %Cancellation{} = cancellation ->
@@ -385,8 +465,8 @@ defmodule Snodo.Extensions.Tasks do
 
   # The runner checks its worker limit, stores the task, and starts it in one
   # call, so a refused task is never stored.
-  defp create_and_start(runner, task, work, access, fallback_work) do
-    case Runner.create_task(runner, task, work, access, fallback_work) do
+  defp create_and_start(runner, task, work, access, fallback_work, prepare_status) do
+    case Runner.create_task(runner, task, work, access, fallback_work, prepare_status) do
       {:ok, %Snapshot{} = snapshot} -> {:ok, snapshot}
       {:error, {:capacity_exceeded, limit}} -> {:error, capacity_error(limit)}
       {:error, reason} -> {:error, Error.internal("Task creation failed", reason)}
@@ -408,8 +488,10 @@ defmodule Snodo.Extensions.Tasks do
   end
 
   defp shape_task_result(operation, result, context) do
-    with :ok <- validate_task_result(operation, result, context),
-         wire = context.protocol.shape_result(operation, result, context),
+    protocol = task_result_protocol(context)
+
+    with :ok <- validate_task_result(protocol, operation, result, context),
+         wire = protocol.shape_result(operation, result, context),
          :ok <- validate_terminal_result(wire) do
       {:completed, wire}
     else
@@ -421,9 +503,12 @@ defmodule Snodo.Extensions.Tasks do
       {:failed, Error.to_json_rpc(error), error.message}
   end
 
-  defp validate_task_result(operation, result, context) do
-    if function_exported?(context.protocol, :validate_result, 3),
-      do: context.protocol.validate_result(operation, result, context),
+  defp task_result_protocol(%Context{protocol_version: "2025-11-25"}), do: V2026_07_28
+  defp task_result_protocol(%Context{protocol: protocol}), do: protocol
+
+  defp validate_task_result(protocol, operation, result, context) do
+    if function_exported?(protocol, :validate_result, 3),
+      do: protocol.validate_result(operation, result, context),
       else: :ok
   end
 
@@ -471,14 +556,16 @@ defmodule Snodo.Extensions.Tasks do
     update_task_options(context, &Map.put(&1, :request_params, params))
   end
 
-  defp put_task_runtime(context, task_id, execution_id, runner) do
-    update_task_options(context, fn options ->
+  defp put_task_runtime(context, task_id, execution_id, runner, options) do
+    runtime_options =
       options
       |> Map.drop([:store, :task_support, :id_generator, :clock, :work_builder, :retry_policy])
+      |> Map.put_new(:request_params, context.request_params)
       |> Map.put(:task_id, task_id)
       |> Map.put(:execution_id, execution_id)
       |> Map.put(:runner, runner)
-    end)
+
+    put_in(context.extension_options[@id], runtime_options)
   end
 
   defp update_task_options(%Context{} = context, update) do
@@ -487,9 +574,9 @@ defmodule Snodo.Extensions.Tasks do
     %{context | extension_options: options}
   end
 
-  defp task_options(%Context{} = context) do
+  defp task_options(%Context{} = context, extension_id \\ @id) do
     context.extension_options
-    |> Map.get(@id, %{})
+    |> Map.get(extension_id, %{})
     |> normalize_options()
   end
 
@@ -497,8 +584,8 @@ defmodule Snodo.Extensions.Tasks do
   defp normalize_options(options) when is_map(options), do: options
   defp normalize_options(_invalid), do: %{}
 
-  defp fetch_store(context) do
-    case Map.fetch(task_options(context), :store) do
+  defp fetch_store(context, extension_id \\ @id) do
+    case Map.fetch(task_options(context, extension_id), :store) do
       {:ok, store} ->
         try do
           {:ok, Store.validate_ref!(store)}
@@ -511,10 +598,18 @@ defmodule Snodo.Extensions.Tasks do
     end
   end
 
-  defp fetch_runner(context) do
-    case Map.fetch(task_options(context), :runner) do
+  defp fetch_runner(context, extension_id \\ @id) do
+    case Map.fetch(task_options(context, extension_id), :runner) do
       {:ok, runner} -> {:ok, runner}
       :error -> {:error, Error.internal("Tasks extension requires a :runner option")}
+    end
+  end
+
+  defp authorize_cancel(context, task_id, extension_id) do
+    with {:ok, store} <- fetch_store(context, extension_id),
+         {:ok, access} <- authorize(store, context, {:cancel, task_id}),
+         {:ok, runner} <- fetch_runner(context, extension_id) do
+      {:ok, runner, access}
     end
   end
 
@@ -542,6 +637,8 @@ defmodule Snodo.Extensions.Tasks do
 
   defp authorization_error({:create, _task_id}),
     do: Error.internal("Task creation was not authorized")
+
+  defp authorization_error(:list), do: Error.invalid_params("Task listing is not accessible")
 
   defp authorization_error({_action, _task_id}), do: unknown_task_error()
 
@@ -655,7 +752,9 @@ defmodule Snodo.Extensions.Tasks do
   defp read_clock(_invalid),
     do: {:error, Error.internal("Task clock must be an arity-0 function")}
 
-  defp validate_task_id(params) do
+  @doc false
+  @spec validate_task_id(map()) :: :ok | {:error, Error.t()}
+  def validate_task_id(params) do
     case Map.fetch(params, "taskId") do
       {:ok, task_id} when is_binary(task_id) and task_id != "" ->
         check_task_id_size(task_id)

@@ -27,9 +27,11 @@ defmodule Snodo.Session do
 
   With a `:subscription_source` on the runtime, the session opens it for the
   list changes the server advertises and the resources the client subscribes
-  to with `resources/subscribe`, and sends each event on the standalone
-  stream: the `GET` stream over HTTP, or the connection over stdio. An event
-  that arrives while no standalone stream is open is dropped.
+  to with `resources/subscribe`, along with configured extension filters.
+  It sends each event on the standalone `GET` stream over HTTP or the
+  connection over stdio. An event
+  that arrives while no standalone stream is open is dropped unless replay
+  was enabled and a resumable GET stream has already opened.
 
   A transport passes this snapshot to the dialect. On a process-backed
   session it becomes `Snodo.Context.session`. The in-process client uses a
@@ -40,6 +42,8 @@ defmodule Snodo.Session do
   use GenServer, restart: :temporary
 
   alias Snodo.Context
+  alias Snodo.Extension.Registry, as: ExtensionRegistry
+  alias Snodo.Session.Replay
   alias Snodo.Subscription
   alias Snodo.Transport.Context, as: TransportContext
 
@@ -50,8 +54,10 @@ defmodule Snodo.Session do
     :protocol_version,
     :client_info,
     :log_level,
+    :notification_scope,
     client_capabilities: %{},
-    ready?: false
+    ready?: false,
+    event_replay?: false
   ]
 
   @type t :: %__MODULE__{
@@ -61,13 +67,16 @@ defmodule Snodo.Session do
           client_info: map() | nil,
           client_capabilities: map(),
           log_level: Snodo.Logging.level() | nil,
-          ready?: boolean()
+          notification_scope: String.t() | nil,
+          ready?: boolean(),
+          event_replay?: boolean()
         }
 
   @id_bytes 24
   # The same bound as one subscriptions/listen request; the source and its
   # worker keep a copy of the list.
   @max_resource_subscriptions 1_000
+  @subscription_keys [:subscription, :extension_subscription]
 
   @doc false
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -75,6 +84,13 @@ defmodule Snodo.Session do
   @doc false
   @spec info(pid()) :: t()
   def info(pid), do: GenServer.call(pid, :info)
+
+  @doc false
+  def notification_source(%__MODULE__{pid: pid, notification_scope: scope})
+      when is_pid(pid) and is_binary(scope),
+      do: call(pid, {:notification_source, scope}, nil)
+
+  def notification_source(_session), do: nil
 
   @doc false
   # Returns the session's snapshot when `principal` is the one it is bound
@@ -117,6 +133,24 @@ defmodule Snodo.Session do
   """
   @spec attach_stream(pid(), pid()) :: :ok | {:error, :conflict | :closed}
   def attach_stream(pid, stream), do: call(pid, {:attach_stream, stream}, {:error, :closed})
+
+  @doc """
+  Attaches a resumable HTTP GET stream and returns the initial frames to write.
+
+  Pass `nil` for a new stream or the client's last event ID to resume one.
+  Write the returned `{id, json}` frames in order before reading live
+  messages. An empty payload carries the starting cursor. Each live
+  message arrives as `{:mcp_session_event, session_pid, ref, frame}` and
+  needs the same acknowledgement as in `attach_stream/2`.
+
+  Returns `{:error, :cursor_unavailable}` if replay is disabled or the
+  cursor is outside the retained stream. Conflict and closure have the
+  same meaning as in `attach_stream/2`.
+  """
+  @spec attach_stream(pid(), pid(), String.t() | nil) ::
+          {:ok, [{String.t(), binary()}]} | {:error, :conflict | :closed | :cursor_unavailable}
+  def attach_stream(pid, stream, cursor),
+    do: call(pid, {:attach_replay_stream, stream, cursor}, {:error, :closed})
 
   @doc false
   # Allocates the ID of a server-to-client request whose answer goes to the
@@ -180,12 +214,18 @@ defmodule Snodo.Session do
       ready?: false,
       stream: nil,
       writing: nil,
+      event_replay: Keyword.get(opts, :event_replay),
+      replay: nil,
+      replay_timer: nil,
       outgoing: %{},
       next_id: 1,
       tracked: %{},
       uris: %{},
       auth: nil,
+      notification_scope: nil,
       subscription: nil,
+      extension_subscription: nil,
+      pending_events: %{},
       owner: watch_owner(Keyword.get(opts, :owner))
     }
 
@@ -220,6 +260,11 @@ defmodule Snodo.Session do
   @impl true
   def handle_call(:info, _from, state), do: {:reply, snapshot(state), state}
 
+  def handle_call({:notification_source, scope}, _from, %{notification_scope: scope} = state),
+    do: {:reply, state.runtime.subscription_source, state}
+
+  def handle_call({:notification_source, _scope}, _from, state), do: {:reply, nil, state}
+
   def handle_call({:admit, principal}, _from, state) do
     if principal == state.principal,
       do: {:reply, {:ok, snapshot(state)}, schedule_idle(state)},
@@ -236,6 +281,7 @@ defmodule Snodo.Session do
         client_info: client_info,
         client_capabilities: capabilities,
         auth: auth,
+        notification_scope: notification_scope(state),
         ready?: true,
         log_level: nil,
         uris: %{}
@@ -246,7 +292,13 @@ defmodule Snodo.Session do
     state =
       case reopen_subscription(state, nil) do
         {:ok, state} -> state
-        {:error, _error} -> stop_subscription(state, :complete)
+        {:error, _error} -> stop_subscription(state, :subscription, :complete)
+      end
+
+    state =
+      case open_extension_subscription(state) do
+        {:ok, subscription} -> replace_subscription(state, :extension_subscription, subscription)
+        {:error, _error} -> stop_subscription(state, :extension_subscription, :complete)
       end
 
     {:reply, :ok, schedule_idle(state)}
@@ -284,7 +336,21 @@ defmodule Snodo.Session do
 
   def handle_call({:attach_stream, stream}, _from, state) do
     state = %{state | stream: %{pid: stream, monitor: Process.monitor(stream)}}
-    {:reply, :ok, state}
+    {:reply, :ok, set_replay(state, nil)}
+  end
+
+  def handle_call({:attach_replay_stream, _stream, _cursor}, _from, %{stream: %{}} = state),
+    do: {:reply, {:error, :conflict}, state}
+
+  def handle_call({:attach_replay_stream, stream, cursor}, _from, state) do
+    with true <- replay_enabled?(state),
+         {:ok, replay, frames} <- open_replay(state, cursor) do
+      state = %{state | stream: %{pid: stream, monitor: Process.monitor(stream)}}
+      {:reply, {:ok, frames}, set_replay(state, replay)}
+    else
+      {:error, replay} -> {:reply, {:error, :cursor_unavailable}, set_replay(state, replay)}
+      _unavailable -> {:reply, {:error, :cursor_unavailable}, state}
+    end
   end
 
   def handle_call(:open_request, {caller, _tag}, state) do
@@ -340,24 +406,24 @@ defmodule Snodo.Session do
 
   def handle_info({:mcp_session_idle, _stale}, state), do: {:noreply, state}
 
-  def handle_info({:mcp_session_written, ref, result}, %{writing: ref} = state) do
-    state = %{state | writing: nil}
+  def handle_info({:mcp_replay_expiry, token}, %{replay_timer: {_timer, _expiry, token}} = state) do
+    replay = Replay.prune(state.replay, System.monotonic_time(:millisecond))
+    {:noreply, set_replay(%{state | replay_timer: nil}, replay)}
+  end
 
-    case result do
-      :ok -> {:noreply, continue_subscription(state)}
-      {:error, _reason} -> {:noreply, state |> detach_stream() |> continue_subscription()}
-    end
+  def handle_info({:mcp_session_written, ref, result}, %{writing: {ref, worker}} = state) do
+    state = if result == :ok, do: state, else: detach_stream(state)
+    {:noreply, finish_write(state, worker)}
   end
 
   def handle_info({:mcp_session_written, _ref, _result}, state), do: {:noreply, state}
 
-  def handle_info(
-        {:mcp_subscription, worker, outcome},
-        %{subscription: %{worker: worker}} = state
-      ),
-      do: {:noreply, handle_event(state, outcome)}
-
-  def handle_info({:mcp_subscription, _worker, _outcome}, state), do: {:noreply, state}
+  def handle_info({:mcp_subscription, worker, outcome}, state) do
+    case subscription_key(state, :worker, worker) do
+      nil -> {:noreply, state}
+      key -> {:noreply, receive_source_event(state, key, worker, outcome)}
+    end
+  end
 
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, %{owner: monitor} = state),
     do: {:stop, :normal, state}
@@ -370,7 +436,7 @@ defmodule Snodo.Session do
 
   @impl true
   def terminate(_reason, state) do
-    close_subscription(state.subscription, :disconnected)
+    Enum.each(@subscription_keys, &close_subscription(Map.fetch!(state, &1), :disconnected))
 
     Enum.each(state.outgoing, fn {id, %{pid: pid}} ->
       send(pid, {:mcp_session_answer, self(), id, :closed})
@@ -392,19 +458,33 @@ defmodule Snodo.Session do
       client_info: state.client_info,
       client_capabilities: state.client_capabilities,
       log_level: state.log_level,
-      ready?: state.ready?
+      notification_scope: state.notification_scope,
+      ready?: state.ready?,
+      event_replay?: replay_enabled?(state)
     }
   end
 
-  defp handle_down(%{stream: %{monitor: monitor}} = state, monitor),
-    do: state |> Map.put(:stream, nil) |> Map.put(:writing, nil) |> continue_subscription()
+  defp notification_scope(%{runtime: %{subscription_source: nil}}), do: nil
 
-  defp handle_down(%{subscription: %{monitor: monitor} = entry} = state, monitor) do
-    close_subscription(%{entry | worker: nil}, {:error, :worker_down})
-    %{state | subscription: nil}
-  end
+  defp notification_scope(_state),
+    do: Base.url_encode64(:crypto.strong_rand_bytes(@id_bytes), padding: false)
+
+  # Detaching grants demand only for a write that was holding it. Otherwise
+  # the worker already has a pending pull.
+  defp handle_down(%{stream: %{monitor: monitor}, writing: nil} = state, monitor),
+    do: detach_stream(state)
+
+  defp handle_down(%{stream: %{monitor: monitor}, writing: {_ref, worker}} = state, monitor),
+    do: state |> detach_stream() |> finish_write(worker)
 
   defp handle_down(state, monitor) do
+    case subscription_key(state, :monitor, monitor) do
+      nil -> drop_monitored_request(state, monitor)
+      key -> stop_subscription(state, key, {:error, :worker_down})
+    end
+  end
+
+  defp drop_monitored_request(state, monitor) do
     outgoing =
       Enum.find_value(state.outgoing, fn {id, entry} -> if entry.monitor == monitor, do: id end)
 
@@ -450,7 +530,7 @@ defmodule Snodo.Session do
 
   defp detach_stream(%{stream: %{monitor: monitor}} = state) do
     Process.demonitor(monitor, [:flush])
-    %{state | stream: nil, writing: nil}
+    %{state | stream: nil}
   end
 
   # A session with work in flight or an open stream is in use, however long
@@ -485,28 +565,41 @@ defmodule Snodo.Session do
 
   # The new subscription is opened before the old one is closed, so the old
   # one still runs when the source refuses the new filter.
+  defp reopen_subscription(%{ready?: false} = state, _context), do: {:ok, state}
+
   defp reopen_subscription(state, context) do
     state = if context, do: %{state | auth: context.auth}, else: state
 
-    case open_subscription(state) do
+    case open_subscription(state, requested_filter(state), subscription_context(state)) do
       {:ok, subscription} ->
-        close_subscription(state.subscription, :complete)
-        {:ok, %{state | subscription: subscription, writing: nil}}
+        {:ok, replace_subscription(state, :subscription, subscription)}
 
       {:error, error} ->
         {:error, error}
     end
   end
 
-  defp open_subscription(state) do
+  defp open_extension_subscription(%{runtime: %{subscription_source: nil}}), do: {:ok, nil}
+
+  defp open_extension_subscription(state) do
+    with {:ok, filter, context} <-
+           ExtensionRegistry.session_subscription_filters(
+             state.runtime.extension_registry,
+             subscription_context(state)
+           ) do
+      open_subscription(state, filter, context)
+    end
+  end
+
+  defp open_subscription(state, filter, context) do
     with %{subscription_source: source} when not is_nil(source) <- state.runtime,
          true <- state.ready?,
-         filter when map_size(filter) > 0 <- requested_filter(state),
+         true <- map_size(filter) > 0,
          {:ok, subscription} <-
            Subscription.open(
              source,
              filter,
-             subscription_context(state),
+             context,
              state.runtime.extension_registry,
              self()
            ) do
@@ -518,6 +611,15 @@ defmodule Snodo.Session do
       {:error, _reason} -> {:error, Snodo.Error.internal("Could not open the subscription")}
       _none -> {:ok, nil}
     end
+  end
+
+  defp replace_subscription(state, key, subscription) do
+    state = stop_subscription(state, key, :complete)
+    Map.put(state, key, subscription)
+  end
+
+  defp subscription_key(state, field, value) do
+    Enum.find(@subscription_keys, fn key -> match?(%{^field => ^value}, Map.get(state, key)) end)
   end
 
   defp requested_filter(state) do
@@ -558,37 +660,139 @@ defmodule Snodo.Session do
     }
   end
 
-  defp handle_event(state, {:ok, event}) do
-    %{subscription: subscription} = state.subscription
+  defp receive_source_event(%{writing: nil} = state, key, worker, outcome),
+    do: handle_event(state, key, worker, outcome)
+
+  # Each worker has at most one outstanding pull. Hold its result until the
+  # shared stream acknowledges the current write.
+  defp receive_source_event(state, _key, worker, outcome),
+    do: %{state | pending_events: Map.put(state.pending_events, worker, outcome)}
+
+  defp handle_event(state, key, worker, {:ok, event}) do
+    %{subscription: subscription} = Map.fetch!(state, key)
 
     case Subscription.notification(subscription, event) do
-      {:ok, notification} -> write_standalone(state, notification)
-      :drop -> continue_subscription(state)
-      {:error, _error} -> stop_subscription(state, {:error, :invalid_event})
+      {:ok, notification} -> write_standalone(state, key, worker, notification)
+      :drop -> continue_worker(state, worker)
+      {:error, _error} -> stop_subscription(state, key, {:error, :invalid_event})
     end
   end
 
-  defp handle_event(state, :closed), do: stop_subscription(state, :complete)
-  defp handle_event(state, {:error, reason}), do: stop_subscription(state, {:error, reason})
+  defp handle_event(state, key, _worker, :closed), do: stop_subscription(state, key, :complete)
 
-  defp write_standalone(%{stream: nil} = state, _notification), do: continue_subscription(state)
+  defp handle_event(state, key, _worker, {:error, reason}),
+    do: stop_subscription(state, key, {:error, reason})
 
-  defp write_standalone(%{stream: %{pid: pid}} = state, notification) do
-    ref = make_ref()
-    send(pid, {:mcp_session_message, self(), ref, notification})
-    %{state | writing: ref}
+  defp replay_enabled?(state),
+    do: state.version == "2025-11-25" and not is_nil(state.event_replay)
+
+  defp open_replay(state, nil) do
+    {replay, frame} = Replay.start(state.event_replay, System.monotonic_time(:millisecond))
+    {:ok, replay, [frame]}
   end
 
-  defp continue_subscription(%{subscription: %{worker: worker}, writing: nil} = state) do
+  defp open_replay(%{replay: nil}, _cursor), do: :error
+
+  defp open_replay(state, cursor),
+    do: Replay.after_cursor(state.replay, cursor, System.monotonic_time(:millisecond))
+
+  defp set_replay(state, replay) do
+    state = %{state | replay: replay}
+    expiry = Replay.next_expiry(replay)
+
+    case state.replay_timer do
+      {_timer, ^expiry, _token} ->
+        state
+
+      nil ->
+        %{state | replay_timer: schedule_replay_expiry(expiry)}
+
+      {timer, _old_expiry, _token} ->
+        _remaining = Process.cancel_timer(timer)
+        %{state | replay_timer: schedule_replay_expiry(expiry)}
+    end
+  end
+
+  defp schedule_replay_expiry(nil), do: nil
+
+  defp schedule_replay_expiry(expiry) do
+    token = make_ref()
+    delay = max(expiry - System.monotonic_time(:millisecond), 0)
+    timer = Process.send_after(self(), {:mcp_replay_expiry, token}, min(delay, 4_294_967_295))
+    {timer, expiry, token}
+  end
+
+  defp write_standalone(%{replay: %Replay{} = replay} = state, key, worker, notification) do
+    case encode_replay_notification(notification) do
+      {:ok, json} ->
+        {replay, frame} = Replay.append(replay, json, System.monotonic_time(:millisecond))
+        state |> set_replay(replay) |> deliver_replay_frame(worker, frame)
+
+      :error ->
+        stop_subscription(state, key, {:error, :invalid_event})
+    end
+  end
+
+  defp write_standalone(%{stream: nil} = state, _key, worker, _notification),
+    do: continue_worker(state, worker)
+
+  defp write_standalone(%{stream: %{pid: pid}} = state, _key, worker, notification) do
+    ref = make_ref()
+    send(pid, {:mcp_session_message, self(), ref, notification})
+    %{state | writing: {ref, worker}}
+  end
+
+  defp encode_replay_notification(notification) do
+    {:ok, JSON.encode!(notification)}
+  rescue
+    _error in [ArgumentError, ErlangError, Protocol.UndefinedError] -> :error
+  end
+
+  defp deliver_replay_frame(%{stream: nil} = state, worker, _frame),
+    do: continue_worker(state, worker)
+
+  defp deliver_replay_frame(%{stream: %{pid: pid}} = state, worker, frame) do
+    ref = make_ref()
+    send(pid, {:mcp_session_event, self(), ref, frame})
+    %{state | writing: {ref, worker}}
+  end
+
+  defp continue_worker(state, worker) do
     :ok = Subscription.continue(worker)
     state
   end
 
-  defp continue_subscription(state), do: state
+  defp finish_write(state, worker) do
+    state = %{state | writing: nil}
 
-  defp stop_subscription(state, reason) do
-    close_subscription(state.subscription, reason)
-    %{state | subscription: nil}
+    state =
+      if subscription_key(state, :worker, worker), do: continue_worker(state, worker), else: state
+
+    drain_pending(state)
+  end
+
+  defp drain_pending(%{writing: nil, pending_events: pending} = state)
+       when map_size(pending) > 0 do
+    [{worker, outcome} | _rest] = Map.to_list(pending)
+    key = subscription_key(state, :worker, worker)
+    state = %{state | pending_events: Map.delete(pending, worker)}
+    state |> handle_event(key, worker, outcome) |> drain_pending()
+  end
+
+  defp drain_pending(state), do: state
+
+  defp stop_subscription(state, key, reason) do
+    case Map.get(state, key) do
+      %{worker: worker} = subscription ->
+        close_subscription(subscription, reason)
+
+        state
+        |> Map.put(key, nil)
+        |> Map.update!(:pending_events, &Map.delete(&1, worker))
+
+      nil ->
+        state
+    end
   end
 
   defp close_subscription(nil, _reason), do: :ok

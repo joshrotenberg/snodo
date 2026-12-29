@@ -76,6 +76,7 @@ defmodule Snodo.Extensions.Tasks.SQLite.IntegrationTest do
   alias Snodo.Extensions.Tasks.Store.SQLite.Migration
   alias Snodo.Extensions.Tasks.Store.SQLite.Migration.V1, as: MigrationV1
   alias Snodo.Extensions.Tasks.Store.SQLite.Migration.V2, as: MigrationV2
+  alias Snodo.Extensions.Tasks.Store.SQLite.Migration.V3, as: MigrationV3
   alias Snodo.Extensions.Tasks.Store.SQLite.Persistence
   alias Snodo.Extensions.Tasks.Store.SQLite.TaskRow
   alias Snodo.Extensions.Tasks.Store.SQLite.Timestamp
@@ -89,6 +90,7 @@ defmodule Snodo.Extensions.Tasks.SQLite.IntegrationTest do
   @migration_version 2_026_082_602
   @migration_v1_version 2_026_082_601
   @migration_v2_version 2_026_082_602
+  @migration_v3_version 2_026_082_603
   @lease_ms 10_000
   # Match the documented application baseline while staying below the 10-second
   # test lease. A writer cannot wait until the competing winner's lease expires
@@ -116,6 +118,7 @@ defmodule Snodo.Extensions.Tasks.SQLite.IntegrationTest do
     {:ok, bootstrap_repo} = start_repo(LiveRepo, database, @busy_timeout_ms, 1)
     Process.unlink(bootstrap_repo)
     assert :ok = migrate_up!(LiveRepo)
+    assert :ok = migrate_up!(LiveRepo, @migration_v3_version, MigrationV3)
     stop_process(bootstrap_repo)
 
     # Match the adapter's ordinary pooled default. Exqlite runs every native
@@ -186,6 +189,9 @@ defmodule Snodo.Extensions.Tasks.SQLite.IntegrationTest do
       assert {:error, _missing_schema} = SQLite.check_schema(config)
       assert :ok = migrate_up!(MigrationRepo)
       assert :ok = SQLite.check_schema(config)
+      assert :ok = migrate_up!(MigrationRepo, @migration_v3_version, MigrationV3)
+      assert :ok = SQLite.check_schema(config)
+      assert :ok = migrate_down!(MigrationRepo, @migration_v3_version, MigrationV3)
       assert :ok = migrate_down!(MigrationRepo)
 
       assert [[0]] =
@@ -193,7 +199,7 @@ defmodule Snodo.Extensions.Tasks.SQLite.IntegrationTest do
                  MigrationRepo,
                  "SELECT count(*) FROM sqlite_master " <>
                    "WHERE type = 'table' AND name IN " <>
-                   "('mcp_task_store_metadata', 'mcp_tasks', 'mcp_task_events')"
+                   "('mcp_task_store_metadata', 'mcp_tasks', 'mcp_task_events', 'mcp_task_listing')"
                ).rows
     after
       stop_process(repo)
@@ -207,6 +213,7 @@ defmodule Snodo.Extensions.Tasks.SQLite.IntegrationTest do
   test "version-one data survives upgrade, rollback, and re-upgrade" do
     assert MigrationV1.current_version() == 1
     assert MigrationV2.current_version() == 2
+    assert MigrationV3.current_version() == 3
     assert Migration.current_version() == 2
 
     database = unique_database("upgrade")
@@ -249,6 +256,38 @@ defmodule Snodo.Extensions.Tasks.SQLite.IntegrationTest do
       assert :ok = SQLite.check_schema(config)
       assert {:ok, ^terminal} = Store.get(store, task_id, access)
       assert {:ok, ^history_before} = SQLite.history(config, task_id, access)
+
+      listing = authorize!(store, context("tenant-a"), :list)
+      assert {:error, {:unsupported_schema_version, 2}} = Store.list_page(store, nil, 1, listing)
+      assert :ok = migrate_up!(MigrationRepo, @migration_v3_version, MigrationV3)
+      assert :ok = SQLite.check_schema(config)
+
+      terminal_task = terminal.task
+      assert {:ok, [^terminal_task], nil} = Store.list_page(store, nil, 1, listing)
+      later = create_task!(store, "later", "tenant-a", created_at: "9999-01-01T00:00:00Z")
+      assert {:ok, [^terminal_task], cursor} = Store.list_page(store, nil, 1, listing)
+
+      assert :ok = migrate_down!(MigrationRepo, @migration_v3_version, MigrationV3)
+      assert :ok = SQLite.check_schema(config)
+      assert {:error, :invalid_cursor} = Store.list_page(store, cursor, 1, listing)
+      assert {:error, {:unsupported_schema_version, 2}} = Store.list_page(store, nil, 1, listing)
+      assert {:ok, ^terminal} = Store.get(store, task_id, access)
+      assert {:ok, ^history_before} = SQLite.history(config, task_id, access)
+
+      assert :ok = migrate_up!(MigrationRepo, @migration_v3_version, MigrationV3)
+      assert {:error, :invalid_cursor} = Store.list_page(store, cursor, 1, listing)
+      assert {:ok, [^terminal_task], rebuilt_cursor} = Store.list_page(store, nil, 1, listing)
+      later_task = later.task
+      assert {:ok, [^later_task], nil} = Store.list_page(store, rebuilt_cursor, 1, listing)
+
+      assert :ok = migrate_down!(MigrationRepo, @migration_v3_version, MigrationV3)
+      assert :ok = migrate_down!(MigrationRepo, @migration_v2_version, Migration)
+
+      assert [[0]] =
+               query!(
+                 MigrationRepo,
+                 "SELECT count(*) FROM sqlite_master WHERE name = 'mcp_tasks'"
+               ).rows
     after
       stop_process(repo)
       cleanup_database(database)
@@ -341,6 +380,87 @@ defmodule Snodo.Extensions.Tasks.SQLite.IntegrationTest do
   end
 
   @tag mcp_contract: ["tasks-sqlite-scope"]
+  test "task listing pages use database expiry and the same decoded scope as get", %{store: store} do
+    scope = %{"tenant" => "owner", "subject" => 1}
+    equivalent = context(%{"subject" => 1.0, "tenant" => "owner"})
+    list_access = authorize!(store, equivalent, :list)
+    other = %{"tenant" => "owner", "subject" => "1"}
+    outsider = authorize!(store, context(other), :list)
+
+    assert {:ok, [], nil} = Store.list_page(store, nil, 1, list_access)
+    create_task!(store, "visible-first", scope)
+
+    create_task!(store, "expired", scope,
+      created_at: "2000-01-01T00:00:00Z",
+      ttl_ms: 1
+    )
+
+    create_task!(store, "other-1", other)
+
+    for index <- 2..101 do
+      create_task!(store, "other-#{index}", Map.put(other, "shard", index))
+    end
+
+    create_task!(store, "visible-last", scope)
+
+    # A foreign snapshot is outside the page even when its row is in the scan range.
+    query!(LiveRepo, "UPDATE mcp_tasks SET snapshot = '{}' WHERE task_id = ?", ["other-1"])
+
+    active = authorize!(store, equivalent, {:get, "visible-first"})
+    assert {:ok, %Snapshot{task: first}} = Store.get(store, "visible-first", active)
+    assert {:error, :unauthorized} = Store.list_page(store, nil, 1, active)
+    assert {:ok, [^first], cursor} = Store.list_page(store, nil, 1, list_access)
+
+    assert {:ok, [%ProtocolTask{id: "visible-last"}], nil} =
+             Store.list_page(store, cursor, 1, list_access)
+
+    assert {:error, :invalid_cursor} = Store.list_page(store, cursor, 1, outsider)
+
+    for invalid <- ["", "invalid", String.duplicate("a", 2_049)] do
+      assert {:error, :invalid_cursor} = Store.list_page(store, invalid, 1, list_access)
+    end
+
+    assert {:ok, ["expired"]} = Store.reap(store)
+
+    assert {:ok, [%ProtocolTask{id: "visible-last"}], nil} =
+             Store.list_page(store, cursor, 1, list_access)
+
+    query!(LiveRepo, "DELETE FROM mcp_task_listing WHERE task_id = 'other-1'")
+
+    assert {:ok, [%ProtocolTask{id: "visible-last"}], nil} =
+             Store.list_page(store, cursor, 1, list_access)
+
+    query!(LiveRepo, "DELETE FROM mcp_task_listing WHERE task_id = 'visible-last'")
+
+    assert {:error, {:corrupt_store, "visible-last", :missing_listing_position}} =
+             Store.list_page(store, cursor, 1, list_access)
+  end
+
+  test "task listing rejects a cursor when its task ID and SQLite rowid are reused", %{
+    store: store
+  } do
+    tenant = "tenant-a"
+    created_at = "2026-01-01T00:00:00Z"
+    create_task!(store, "first", tenant, created_at: created_at)
+    create_task!(store, "second", tenant)
+    access = authorize!(store, context(tenant), :list)
+    assert {:ok, [%ProtocolTask{id: "first"}], cursor} = Store.list_page(store, nil, 1, access)
+
+    assert [[position]] =
+             query!(LiveRepo, "SELECT _rowid_ FROM mcp_tasks WHERE task_id = 'first'").rows
+
+    query!(LiveRepo, "DELETE FROM mcp_tasks")
+    create_task!(store, "first", tenant, created_at: created_at)
+    create_task!(store, "second", tenant)
+
+    assert [[^position]] =
+             query!(LiveRepo, "SELECT _rowid_ FROM mcp_tasks WHERE task_id = 'first'").rows
+
+    assert {:error, :invalid_cursor} = Store.list_page(store, cursor, 1, access)
+    assert {:ok, [%ProtocolTask{id: "first"}], next} = Store.list_page(store, nil, 1, access)
+    assert {:ok, [%ProtocolTask{id: "second"}], nil} = Store.list_page(store, next, 1, access)
+  end
+
   test "cross-scope transition conceals a corrupt aggregate before decoding it", %{store: store} do
     task_id = unique_id("scope-corruption")
     _snapshot = create_task!(store, task_id, "tenant-a")
@@ -422,8 +542,21 @@ defmodule Snodo.Extensions.Tasks.SQLite.IntegrationTest do
   test "a burst of Store writers through one Repo commits without busy-waiting", %{
     database: database
   } do
-    with_gate_repo(database, 1, 5, fn ->
+    pool_size = 5
+
+    with_gate_repo(database, 1, pool_size, fn ->
       store = gate_store(timeout: 30_000)
+
+      # Pool connections start asynchronously. Check them all out together so
+      # both timings measure writers against an already connected pool.
+      no_op = fn -> :ok end
+      expected = List.duplicate(:ok, pool_size)
+
+      assert ^expected =
+               checked_out_race(List.duplicate(no_op, pool_size),
+                 repo: GateRepo,
+                 ready_timeout: @race_await_ms
+               )
 
       {sequential, sequential_ms} =
         timed(fn ->
@@ -1258,12 +1391,14 @@ defmodule Snodo.Extensions.Tasks.SQLite.IntegrationTest do
     gate = make_ref()
     parent = self()
     retry_busy? = Keyword.get(opts, :retry_busy, true)
+    repo = Keyword.get(opts, :repo, LiveRepo)
+    ready_timeout = Keyword.get(opts, :ready_timeout, 2_000)
 
-    tasks = Enum.map(functions, &start_checked_out_racer(&1, parent, gate, retry_busy?))
+    tasks = Enum.map(functions, &start_checked_out_racer(repo, &1, parent, gate, retry_busy?))
 
     ready =
       Enum.map(tasks, fn _task ->
-        assert_receive {:sqlite_race_ready, ^gate, process}, 2_000
+        assert_receive {:sqlite_race_ready, ^gate, process}, ready_timeout
         process
       end)
 
@@ -1271,10 +1406,10 @@ defmodule Snodo.Extensions.Tasks.SQLite.IntegrationTest do
     Enum.map(tasks, &Task.await(&1, @race_await_ms))
   end
 
-  defp start_checked_out_racer(function, parent, gate, retry_busy?) do
+  defp start_checked_out_racer(repo, function, parent, gate, retry_busy?) do
     Task.async(fn ->
       result =
-        LiveRepo.checkout(
+        repo.checkout(
           fn ->
             send(parent, {:sqlite_race_ready, gate, self()})
 

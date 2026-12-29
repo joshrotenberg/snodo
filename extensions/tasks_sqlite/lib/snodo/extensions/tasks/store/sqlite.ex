@@ -61,8 +61,10 @@ defmodule Snodo.Extensions.Tasks.Store.SQLite do
   alias Snodo.Extensions.Tasks.Store.SQLite.Config
   alias Snodo.Extensions.Tasks.Store.SQLite.EventRow
   alias Snodo.Extensions.Tasks.Store.SQLite.Lease
+  alias Snodo.Extensions.Tasks.Store.SQLite.Listing
   alias Snodo.Extensions.Tasks.Store.SQLite.MetadataRow
   alias Snodo.Extensions.Tasks.Store.SQLite.Migration
+  alias Snodo.Extensions.Tasks.Store.SQLite.Migration.V3
   alias Snodo.Extensions.Tasks.Store.SQLite.Persistence
   alias Snodo.Extensions.Tasks.Store.SQLite.TaskRow
   alias Snodo.Extensions.Tasks.Store.SQLite.Timestamp
@@ -72,6 +74,7 @@ defmodule Snodo.Extensions.Tasks.Store.SQLite do
   alias Snodo.Extensions.Tasks.Work
   alias Snodo.JSONValue
 
+  @minimum_schema_version Migration.current_version()
   @default_timeout 15_000
   @default_reap_batch_size 500
   @default_max_tasks 10_000
@@ -199,6 +202,20 @@ defmodule Snodo.Extensions.Tasks.Store.SQLite do
       {:error, reason} -> {:error, reason}
     end
   end
+
+  @impl Snodo.Extensions.Tasks.Store
+  def list_page(
+        %Config{identity: identity} = config,
+        cursor,
+        size,
+        %Access{store_identity: identity, action: :list, encoded_scope: scope}
+      ) do
+    with {:ok, anchor} <- Listing.decode_cursor(identity, cursor) do
+      transact_read(config, fn -> list_consistently(config, anchor, scope, size) end)
+    end
+  end
+
+  def list_page(%Config{}, _cursor, _size, _access), do: {:error, :unauthorized}
 
   @impl Snodo.Extensions.Tasks.Store
   def worker_snapshot(%Config{} = config, task_id, lease) do
@@ -460,6 +477,22 @@ defmodule Snodo.Extensions.Tasks.Store.SQLite do
     case Persistence.decode_task_row(row) do
       {:ok, snapshot} -> {:ok, snapshot}
       {:error, reason} -> {:error, {:corrupt_store, row.task_id, reason}}
+    end
+  end
+
+  defp list_consistently(config, anchor, scope, size) do
+    listing_version = V3.current_version()
+
+    with :ok <- check_schema_version(config, listing_version),
+         {:ok, now_us} <- database_now_us(config) do
+      Listing.page(config, anchor, scope, size, now_us)
+    else
+      {:error, {:unsupported_schema_version, version}}
+      when not is_nil(anchor) and version < listing_version ->
+        {:error, :invalid_cursor}
+
+      {:error, _reason} = error ->
+        error
     end
   end
 
@@ -1205,8 +1238,8 @@ defmodule Snodo.Extensions.Tasks.Store.SQLite do
     end
   end
 
-  defp check_schema_version(config) do
-    expected_version = Migration.current_version()
+  defp check_schema_version(config, minimum \\ @minimum_schema_version) do
+    expected_version = V3.current_version()
 
     query =
       from metadata in MetadataRow,
@@ -1214,7 +1247,7 @@ defmodule Snodo.Extensions.Tasks.Store.SQLite do
         select: metadata.schema_version
 
     case config.repo.one(query, repo_opts(config)) do
-      ^expected_version -> :ok
+      version when version >= minimum and version <= expected_version -> :ok
       nil -> {:error, :schema_metadata_missing}
       version -> {:error, {:unsupported_schema_version, version}}
     end

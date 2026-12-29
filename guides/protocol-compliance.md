@@ -312,7 +312,7 @@ The frozen `2026-07-28` requirement manifest contains 37 scored server
 scenarios. The manifest declares `conformance@0.2.0-alpha.10` as its historical
 anchor, but was added retrospectively and first shipped with the alpha.11
 runner. This project vendors the alpha.11 artifact from commit `c321dd3`, which
-alpha.12 ships unchanged, and verifies its exact SHA-256
+0.2.0 ships unchanged, and verifies its exact SHA-256
 `ae2f4f6210fd729e2e318edd5bbfa31a43cee0bc608e48052fa26dbf1d939b57`
 before every core contract run. The combined frozen fixture includes Tasks and
 the Plug adapter, so start it from the `conformance/fixture` Mix project, then
@@ -324,7 +324,7 @@ MCP_PORT=3001 mix run ../fixture_server.exs
 ```
 
 ```sh
-npx -y @modelcontextprotocol/conformance@0.2.0-alpha.12 server \
+npx -y @modelcontextprotocol/conformance@0.2.0 server \
   --url http://127.0.0.1:3001/mcp \
   --requirements 2026-07-28 \
   --output-dir conformance-results

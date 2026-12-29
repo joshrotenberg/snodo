@@ -24,7 +24,9 @@ defmodule Snodo.Transport.Plug do
   rules require, a request still running after `:disconnect_probe_ms` (default
   5,000) turns its response into an event stream and sends a keepalive comment
   every interval; a failed write cancels the work, and the result arrives as
-  the stream's final event. `:infinity` keeps plain JSON responses. A finite
+  the stream's final event. `:infinity` keeps plain JSON responses. Routes
+  that require a JSON response hold their HTTP status until execution finishes
+  and use the request deadline in place of disconnect probes. A finite
   executor enforces `:request_timeout` (default 30,000 ms) from admission
   through queue wait and execution, including with an injected executor.
 
@@ -214,7 +216,10 @@ defmodule Snodo.Transport.Plug do
         send_response(conn, response, opts)
 
       {:standalone, session} ->
-        serve_standalone(conn, session, opts)
+        serve_standalone(conn, session, :legacy, opts)
+
+      {:standalone, session, cursor} ->
+        serve_standalone(conn, session, cursor, opts)
 
       {:ok, prepared} ->
         prepared = put_in(prepared.transport.metadata[:auth], auth)
@@ -231,13 +236,16 @@ defmodule Snodo.Transport.Plug do
 
   # The session's standalone stream: list changes and resource updates, each
   # acknowledged to the session once written.
-  defp serve_standalone(conn, %Session{pid: pid}, opts) do
-    case Session.attach_stream(pid, self()) do
-      :ok ->
+  defp serve_standalone(conn, %Session{pid: pid}, cursor, opts) do
+    case StreamableHTTP.attach_standalone(pid, cursor) do
+      {:ok, frames} ->
         monitor = Process.monitor(pid)
 
         try do
-          conn |> progress_connection() |> stream_standalone(pid, monitor, opts) |> Conn.halt()
+          case conn |> progress_connection() |> write_replay(frames) do
+            {:ok, conn} -> conn |> stream_standalone(pid, monitor, opts) |> Conn.halt()
+            {:error, conn} -> Conn.halt(conn)
+          end
         after
           Process.demonitor(monitor, [:flush])
         end
@@ -247,21 +255,30 @@ defmodule Snodo.Transport.Plug do
 
       {:error, :closed} ->
         send_resp_error(conn, 404, -32_001, "Session not found")
+
+      {:error, :cursor_unavailable} ->
+        conn
+        |> Conn.put_resp_header("cache-control", "no-store")
+        |> send_resp_error(410, -32_600, "Event cursor unavailable")
     end
+  end
+
+  defp write_replay(conn, frames) do
+    Enum.reduce_while(frames, {:ok, conn}, fn frame, {:ok, conn} ->
+      case Conn.chunk(conn, StreamableHTTP.replay_frame(frame)) do
+        {:ok, conn} -> {:cont, {:ok, conn}}
+        {:error, _reason} -> {:halt, {:error, conn}}
+      end
+    end)
   end
 
   defp stream_standalone(conn, pid, monitor, opts) do
     receive do
       {:mcp_session_message, ^pid, ref, message} ->
-        case Conn.chunk(conn, sse(JSON.encode!(message))) do
-          {:ok, conn} ->
-            send(pid, {:mcp_session_written, ref, :ok})
-            stream_standalone(conn, pid, monitor, opts)
+        write_standalone(conn, sse(JSON.encode!(message)), pid, ref, monitor, opts)
 
-          {:error, reason} ->
-            send(pid, {:mcp_session_written, ref, {:error, reason}})
-            conn
-        end
+      {:mcp_session_event, ^pid, ref, frame} ->
+        write_standalone(conn, StreamableHTTP.replay_frame(frame), pid, ref, monitor, opts)
 
       {:DOWN, ^monitor, :process, ^pid, _reason} ->
         conn
@@ -273,6 +290,18 @@ defmodule Snodo.Transport.Plug do
           {:ok, conn} -> stream_standalone(conn, pid, monitor, opts)
           {:error, _reason} -> conn
         end
+    end
+  end
+
+  defp write_standalone(conn, frame, pid, ref, monitor, opts) do
+    case Conn.chunk(conn, frame) do
+      {:ok, conn} ->
+        send(pid, {:mcp_session_written, ref, :ok})
+        stream_standalone(conn, pid, monitor, opts)
+
+      {:error, reason} ->
+        send(pid, {:mcp_session_written, ref, {:error, reason}})
+        conn
     end
   end
 
@@ -304,7 +333,15 @@ defmodule Snodo.Transport.Plug do
     lease = Lease.start(owner)
     sink = Progress.sink(owner)
     prepared = install_progress(prepared, sink)
-    prepared = put_in(prepared.transport.metadata[:subscription_owner], lease)
+
+    prepared =
+      update_in(prepared.transport.metadata, fn metadata ->
+        Map.merge(metadata, %{
+          subscription_owner: lease,
+          subscription_slot: subscription_slot(opts)
+        })
+      end)
+
     key = request_key(conn, opts, prepared, prepared.raw["id"])
     tracked = tracked_request(prepared)
 
@@ -365,10 +402,10 @@ defmodule Snodo.Transport.Plug do
 
   # Runs in the executor task. The stream process holds the slot, so the
   # executor returns it when the stream ends for any reason.
-  defp open_stream(response, owner, lease, prepared, opts) do
-    slot = {opts.executor, __MODULE__, opts.max_subscriptions}
+  defp subscription_slot(opts), do: {opts.executor, __MODULE__, opts.max_subscriptions}
 
-    case Stream.open(response, owner, lease, slot) do
+  defp open_stream(response, owner, lease, prepared, opts) do
+    case Stream.open(response, owner, lease, subscription_slot(opts)) do
       {:stream, _response, _stream} = stream ->
         stream
 
@@ -445,7 +482,7 @@ defmodule Snodo.Transport.Plug do
       {:"$gen_call", from, {:mcp_stream_message, ^progress_reference, message}} ->
         send_stream_message(state, opts, prepared, from, message)
     after
-      wait_time(state, opts) -> tick(state, opts, prepared)
+      wait_time(state, opts, prepared) -> tick(state, opts, prepared)
     end
   end
 
@@ -510,8 +547,12 @@ defmodule Snodo.Transport.Plug do
     |> Conn.send_chunked(200)
   end
 
-  defp wait_time(%{conn: %{state: :chunked}}, opts), do: keepalive_interval(opts)
-  defp wait_time(_state, opts), do: opts.disconnect_probe_ms
+  defp wait_time(_state, _opts, %{policy: %{stream_mode: :sse, stream_keepalive?: false}}),
+    do: :infinity
+
+  defp wait_time(%{conn: %{state: :chunked}}, opts, _prepared), do: keepalive_interval(opts)
+  defp wait_time(_state, _opts, %{policy: %{stream_mode: :json}}), do: :infinity
+  defp wait_time(_state, opts, _prepared), do: opts.disconnect_probe_ms
 
   defp keepalive_interval(%{disconnect_probe_ms: :infinity} = opts),
     do: opts.subscription_keepalive_ms
@@ -588,7 +629,13 @@ defmodule Snodo.Transport.Plug do
   end
 
   defp send_response(conn, {:stream, response, stream}, opts) do
-    Stream.serve(conn, response, stream, opts.subscription_keepalive_ms) |> Conn.halt()
+    keepalive_ms =
+      case response.keepalive_ms do
+        :infinity -> :infinity
+        _default -> opts.subscription_keepalive_ms
+      end
+
+    Stream.serve(conn, response, stream, keepalive_ms) |> Conn.halt()
   end
 
   defp sse(json), do: ["event: message\r\ndata: ", json, "\r\n\r\n"]

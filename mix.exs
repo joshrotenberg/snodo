@@ -122,10 +122,11 @@ defmodule Snodo.MixProject do
 
   defp aliases do
     [
-      # Fetch dependencies for the core, the nine sibling packages, and the
-      # conformance fixture. Run it after pulling a change to any mix.lock.
+      # Fetch dependencies for the core, sibling projects, and conformance
+      # fixture. Run it after pulling a change to any mix.lock.
       setup: [
         "deps.get",
+        "cmd --cd extensions/events mix deps.get",
         "cmd --cd extensions/tasks mix deps.get",
         "cmd --cd extensions/tasks_postgres mix deps.get",
         "cmd --cd extensions/tasks_sqlite mix deps.get",
@@ -145,6 +146,7 @@ defmodule Snodo.MixProject do
         "test --include distributed --warnings-as-errors --raise",
         "snodo.contract",
         "examples",
+        "cmd --cd extensions/events mix quality",
         "cmd --cd extensions/tasks mix quality",
         "cmd --cd extensions/tasks_postgres mix quality",
         "cmd --cd extensions/tasks_sqlite mix quality",
@@ -158,6 +160,7 @@ defmodule Snodo.MixProject do
       ],
       "quality.types": [
         "dialyzer --format short --list-unused-filters",
+        "cmd --cd extensions/events mix quality.types",
         "cmd --cd extensions/tasks mix quality.types",
         "cmd --cd extensions/tasks_postgres mix quality.types",
         "cmd --cd extensions/tasks_sqlite mix quality.types",

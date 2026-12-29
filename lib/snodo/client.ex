@@ -558,6 +558,9 @@ defmodule Snodo.Client do
       HTTP its `transport_policy/2` supplies routing headers for the exact
       protocol version. On 2025-11-25 this option is required on every
       transport for unlisted methods, as described below.
+    * `:argument_schema` - a JSON Schema for `params["arguments"]` on an
+      extension request. On HTTP, pass the input schema advertised by the
+      server to mirror its `x-mcp-header` arguments. Use with `:extension`.
     * `:answer_input` - when `false`, an `input_required` result is returned
       as `{:input_required, result}` even though the client has
       `:input_handlers`. Defaults to `true`.
@@ -694,6 +697,56 @@ defmodule Snodo.Client do
       raise ArgumentError, "#{inspect(module)} does not implement listen/3"
     end
 
+    opts = subscription_options(opts)
+
+    # The initialize-era catalogs do not define subscriptions/listen.
+    with :ok <- check_method(client, "subscriptions/listen", []) do
+      open_subscription(
+        client,
+        :listen,
+        "subscriptions/listen",
+        %{"notifications" => notifications},
+        opts,
+        []
+      )
+    end
+  end
+
+  @doc false
+  @spec open_stream(t(), String.t(), map(), keyword()) ::
+          {:ok, Subscription.t()} | {:error, Error.t()}
+  def open_stream(%__MODULE__{transport: {module, _state}} = client, method, params, opts)
+      when is_binary(method) and is_map(params) and is_list(opts) do
+    extension = Keyword.fetch!(opts, :extension)
+    decode = Keyword.fetch!(opts, :decode)
+
+    unless is_function(decode, 3) do
+      raise ArgumentError, ":decode must be a function of three arguments"
+    end
+
+    opts = subscription_options(opts)
+
+    cond do
+      client.dialect.era() != :stateless or
+          not ExtensionMethod.declared?(extension, client.protocol, method) ->
+        undefined_method(client.dialect, method)
+
+      not Code.ensure_loaded?(module) or not function_exported?(module, :open_stream, 3) ->
+        {:error,
+         Transport.connection_error(
+           "The transport does not support extension request streams",
+           module
+         )}
+
+      true ->
+        transport_opts =
+          Keyword.take(opts, [:extension, :decode, :argument_schema, :abortable_open])
+
+        open_subscription(client, :open_stream, method, params, opts, transport_opts)
+    end
+  end
+
+  defp subscription_options(opts) do
     max_buffer = Keyword.get(opts, :max_buffer, @default_max_buffer)
     overflow = Keyword.get(opts, :overflow, :drop_oldest)
 
@@ -706,25 +759,25 @@ defmodule Snodo.Client do
             ":overflow must be one of #{inspect(@overflow_policies)}, got: #{inspect(overflow)}"
     end
 
-    # The initialize-era catalogs do not define subscriptions/listen.
-    with :ok <- check_method(client, "subscriptions/listen", []) do
-      open_subscription(
-        client,
-        notifications,
-        [max_buffer: max_buffer, overflow: overflow] ++ opts
-      )
-    end
+    [max_buffer: max_buffer, overflow: overflow] ++ opts
   end
 
-  defp open_subscription(%__MODULE__{transport: {module, state}} = client, notifications, opts) do
+  defp open_subscription(
+         %__MODULE__{transport: {module, state}} = client,
+         transport_method,
+         method,
+         params,
+         opts,
+         extra
+       ) do
     id = System.unique_integer([:positive, :monotonic])
     ref = make_ref()
 
     raw = %{
       "jsonrpc" => "2.0",
       "id" => id,
-      "method" => "subscriptions/listen",
-      "params" => build_params(client, %{"notifications" => notifications}, opts)
+      "method" => method,
+      "params" => build_params(client, params, opts)
     }
 
     transport_opts = [
@@ -737,7 +790,7 @@ defmodule Snodo.Client do
       cache_namespace: client.cache_namespace
     ]
 
-    case module.listen(state, raw, transport_opts) do
+    case apply(module, transport_method, [state, raw, transport_opts ++ extra]) do
       {:ok, accepted, pid} when is_map(accepted) and is_pid(pid) ->
         {:ok, %Subscription{ref: ref, id: id, accepted: accepted, owner: self(), pid: pid}}
 
@@ -765,6 +818,7 @@ defmodule Snodo.Client do
           :tool,
           :on_response_headers,
           :extension,
+          :argument_schema,
           :on_cache_credential,
           :cache_token
         ]) ++
@@ -1020,6 +1074,9 @@ defmodule Snodo.Client do
     with true <- ExtensionMethod.declared?(extension, session.version, method),
          id when is_binary(id) <- extension_id(extension) do
       cond do
+        function_exported?(extension, :initialize_capability_name, 0) ->
+          check_initialize_capability(client, session, extension, method)
+
         not advertises_extension?(session.server_capabilities, id) ->
           undefined_method(client.dialect, method, "Server did not advertise extension #{id}")
 
@@ -1036,6 +1093,14 @@ defmodule Snodo.Client do
 
   defp check_extension_method(client, method, _extension),
     do: undefined_method(client.dialect, method)
+
+  defp check_initialize_capability(client, session, extension, method) do
+    name = extension.initialize_capability_name()
+
+    if is_map(Map.get(session.server_capabilities, name)),
+      do: :ok,
+      else: undefined_method(client.dialect, method, "Server did not advertise #{name}")
+  end
 
   defp extension_id(extension) do
     if function_exported?(extension, :id, 0), do: extension.id()

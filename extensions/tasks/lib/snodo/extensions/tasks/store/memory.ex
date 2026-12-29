@@ -50,6 +50,7 @@ defmodule Snodo.Extensions.Tasks.Store.Memory do
   alias Snodo.Extensions.Tasks.Event
   alias Snodo.Extensions.Tasks.Snapshot
   alias Snodo.Extensions.Tasks.Store
+  alias Snodo.Extensions.Tasks.Store.Listing
   alias Snodo.Extensions.Tasks.Store.Memory.Access
   alias Snodo.Extensions.Tasks.Store.Memory.Lease
   alias Snodo.Extensions.Tasks.Task, as: ProtocolTask
@@ -87,6 +88,9 @@ defmodule Snodo.Extensions.Tasks.Store.Memory do
   def get(store, task_id, access) do
     call(store, {:get, task_id, access})
   end
+
+  @impl Snodo.Extensions.Tasks.Store
+  def list_page(store, cursor, size, access), do: Listing.page(store, cursor, size, access)
 
   @impl Snodo.Extensions.Tasks.Store
   def worker_snapshot(store, task_id, lease) do
@@ -138,12 +142,15 @@ defmodule Snodo.Extensions.Tasks.Store.Memory do
 
     unless is_function(clock, 0), do: raise(ArgumentError, ":clock must be an arity-0 function")
 
+    store_id = make_ref()
+
     {:ok,
      %{
        entries: %{},
+       listing: Listing.new(store_id),
        scope: scope,
        clock: clock,
-       store_id: make_ref(),
+       store_id: store_id,
        max_tasks: limit_option!(opts, :max_tasks),
        max_active_tasks_per_scope: limit_option!(opts, :max_active_tasks_per_scope)
      }}
@@ -184,7 +191,10 @@ defmodule Snodo.Extensions.Tasks.Store.Memory do
           history: []
         }
 
-        {:reply, {:ok, snapshot}, put_in(state.entries[task.id], entry)}
+        indexed = ensure_listing(state)
+        listing = Listing.insert(indexed.listing, access.scope, task.id)
+        next = %{indexed | entries: Map.put(indexed.entries, task.id, entry), listing: listing}
+        {:reply, {:ok, snapshot}, next}
     end
   rescue
     exception -> {:reply, {:error, {:invalid_task, exception}}, state}
@@ -218,6 +228,27 @@ defmodule Snodo.Extensions.Tasks.Store.Memory do
 
     {:reply, reply, state}
   end
+
+  def handle_call(
+        {:list_batch, position, count, positions,
+         %Access{store_id: store_id, action: :list, scope: scope}},
+        _from,
+        %{store_id: store_id} = state
+      ) do
+    indexed = ensure_listing(state)
+
+    reply =
+      with {:ok, now} <- read_clock(indexed.clock) do
+        Listing.batch(indexed.listing, scope, position, count, positions, fn id ->
+          fetch_listed_task(indexed.entries, id, now)
+        end)
+      end
+
+    {:reply, reply, indexed}
+  end
+
+  def handle_call({:list_batch, _position, _count, _positions, _access}, _from, state),
+    do: {:reply, {:error, :unauthorized}, state}
 
   def handle_call({:claim, task_id, owner_id, lease_ms}, _from, state) do
     with {:ok, now} <- read_clock(state.clock),
@@ -279,7 +310,10 @@ defmodule Snodo.Extensions.Tasks.Store.Memory do
     case read_clock(state.clock) do
       {:ok, now} ->
         reaped = expired_task_ids(state.entries, now)
-        {:reply, {:ok, reaped}, %{state | entries: Map.drop(state.entries, reaped)}}
+        indexed = ensure_listing(state)
+        listing = Enum.reduce(reaped, indexed.listing, &Listing.delete(&2, &1))
+        next = %{indexed | entries: Map.drop(indexed.entries, reaped), listing: listing}
+        {:reply, {:ok, reaped}, next}
 
       {:error, reason} ->
         {:reply, {:error, reason}, state}
@@ -532,6 +566,30 @@ defmodule Snodo.Extensions.Tasks.Store.Memory do
     case Map.fetch(entries, task_id) do
       {:ok, entry} -> {:ok, entry}
       :error -> :not_found
+    end
+  end
+
+  defp ensure_listing(%{listing: %Listing{}} = state), do: state
+
+  defp ensure_listing(%{listing: tree} = state) do
+    %{state | listing: Listing.from_tree(state.store_id, tree)}
+  end
+
+  defp ensure_listing(state) do
+    rows =
+      Enum.map(state.entries, fn {id, entry} ->
+        {id, entry.scope, entry.snapshot.task.created_at}
+      end)
+
+    Map.put(state, :listing, Listing.rebuild(state.store_id, rows))
+  end
+
+  defp fetch_listed_task(entries, id, now) do
+    with {:ok, entry} <- fetch_entry(entries, id),
+         false <- expired_task?(entry.snapshot.task, now) do
+      {:ok, entry.snapshot.task}
+    else
+      _missing_or_expired -> :not_found
     end
   end
 

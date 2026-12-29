@@ -9,14 +9,16 @@ From the repository root:
 
 ```sh
 ERL_FLAGS='+S 4:4' mix compile --warnings-as-errors
+(cd extensions/events && mix compile --warnings-as-errors)
 cd interop/schema_validation
 npm ci --ignore-scripts --no-audit --no-fund
 npm run check
 ```
 
 Node 22+ and the project's Elixir/OTP runtime are required. `SNODO_ELIXIR` may
-select the Elixir executable; `SNODO_EBIN` may select another freshly compiled
-core beam directory. `ERL_FLAGS` defaults to `+S 4:4` for the fixture children.
+select the Elixir executable. `SNODO_EBIN` and `SNODO_EVENTS_EBIN` may select
+other freshly compiled core and Events beam directories respectively.
+`ERL_FLAGS` defaults to `+S 4:4` for the fixture children.
 After dependency installation the check needs no Internet access: HTTP requests
 stay on an ephemeral loopback listener. Each fixture is time-bounded and closed
 after its lane. Failures produce a nonzero exit status.
@@ -27,7 +29,7 @@ The same public-API fixture runs in three fresh subprocesses: direct dispatch
 through a JSON-lines adapter, real stdio transport, and the native Streamable HTTP
 listener. No private test helpers or captured success responses are imported.
 
-Each transport executes 32 operations and validates 38 emitted JSON messages:
+Each transport executes 32 operations and validates 39 emitted JSON messages:
 
 - Discovery, tool listing, normal tool results, tool-domain errors, and typed
   JSON-RPC errors.
@@ -40,8 +42,10 @@ Each transport executes 32 operations and validates 38 emitted JSON messages:
 - The deprecated (SEP-2577) sampling and roots input requests, each with a
   retry; one result carrying all three kinds with its retry; and the `-32021`
   refusal a tool gets when the client did not declare `sampling`.
-- A finite subscription: acknowledgement, tool-list event, resource-update event,
-  and correlated terminal result. HTTP is parsed from its real SSE response body.
+- A finite subscription with acknowledgement, tool-list, resource-update and
+  Events catalog change notifications, and a correlated terminal result. The
+  Events notification uses the pinned generic notification and params schemas.
+  HTTP is parsed from its real SSE response body.
 - The SEP-2640 skills methods for a client that declares
   `io.modelcontextprotocol/skills`: `skills/list`, `skills/get`, and
   `resources/directory/read`, then the `-32602` answer for an unknown skill
@@ -53,10 +57,10 @@ Each transport executes 32 operations and validates 38 emitted JSON messages:
   skill entry itself has no pinned definition and only its container shape is
   checked; this lane does not invent a skills schema.
 
-Across the three transports this is **96 operations / 114 emissions**, covering
-35 explicitly selected response, result, input-request, error, and notification
+Across the three transports this is **96 operations / 117 emissions**, covering
+37 explicitly selected response, result, input-request, error, and notification
 definitions plus their referenced schemas. Every emission is also cloned and
-deliberately damaged to prove rejection: 114 negative envelope controls. Ten
+deliberately damaged to prove rejection. Ten
 separate unit tests exercise deep content/schema failures, concrete embedded
 request and named error branches, absent required
 cache/completion/subscription structure, progress field types, definition

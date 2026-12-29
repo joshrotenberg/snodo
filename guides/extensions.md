@@ -1,6 +1,6 @@
 # Extensions
 
-An extension adds negotiated behavior without changing the core protocol
+An extension adds capabilities without changing the core protocol
 profile. It implements `Snodo.Extension`, declares exact-versioned
 `Snodo.Extension.Method` values, and is installed on the server:
 
@@ -13,10 +13,13 @@ use Snodo.Server,
 
 Runtime construction rejects duplicate extension IDs, methods that collide with
 any core method (including unsupported and MRTR-only ones), and collisions
-between extensions. An installed route runs only when both peers advertise the
-extension and its callback accepts the negotiation. An advertised, compatible
-extension may also wrap core dispatch and contribute HTTP policy through generic
-hooks.
+between extensions. By default, an installed route runs when both peers
+advertise the extension and its callback accepts the negotiation. A method
+declared with `client_capability: :optional` also accepts a request that omits
+the client declaration when the server advertises the extension. When a
+client declares the extension, the server applies `negotiate/2` as usual.
+An advertised, compatible extension may also wrap core dispatch and
+contribute HTTP policy through generic hooks.
 
 When the server starts without `capabilities:`, it advertises installed
 modules under `capabilities["extensions"]` and activates compatible hooks,
@@ -35,6 +38,13 @@ Middleware that stores or defers a call instead of passing it on calls
 lookup, authorization, and argument checks as a direct call.
 
 See `examples/06_custom_extension.exs`.
+
+For extension methods that define a long-lived response stream, open the
+application source with `Snodo.Subscription.open_request/3` and return it
+with `Snodo.Result.subscription/1`. The formatter supplies the acknowledgement
+and notification bodies. The transport writes them with the parent request
+ID and closes the source on completion, cancellation, or disconnect. For
+Streamable HTTP, select `stream_mode: :sse` in `transport_policy/2`.
 
 ## Extension maturity
 
@@ -277,11 +287,10 @@ resources, so register the skill files as shown above.
 A server that passes explicit `capabilities:` can call `capabilities/1`,
 which adds `"resources"` and the extension's declaration to the map.
 
-As with every extension module, the three methods are answered only when the
-client declares `io.modelcontextprotocol/skills` in its capabilities; a client
-that does not gets -32021 with the extension in `requiredCapabilities`. The
-skill files remain ordinary resources that any client can read. The
-extension routes are 2026-07-28 only.
+The three Skills methods require `io.modelcontextprotocol/skills` in the
+client's capabilities. An omitted declaration returns -32021 with the
+extension in `requiredCapabilities`. Any client can read the skill files as
+ordinary resources. The extension routes are specific to 2026-07-28.
 
 ### Frontmatter
 
@@ -357,4 +366,8 @@ Examples 07, 08, 09, 17, and 26 run from `extensions/tasks`; example 10 from
 
 ## Events
 
-snodo does not implement the Events extension (SEP-3415) yet. See the [Events extension decision](https://github.com/joshrotenberg/snodo/blob/main/docs/history/2026-11-19-events-extension.md).
+The `snodo_events` development package serves Events discovery, polling, and
+push delivery (SEP-3415) for 2026-07-28. Use it as a Mix path dependency and
+configure the application's event source and authorization callbacks.
+The [package README](https://github.com/joshrotenberg/snodo/blob/main/extensions/events/README.md)
+describes the callback contract and limits.

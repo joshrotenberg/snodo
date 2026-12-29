@@ -56,16 +56,31 @@ object. A tool whose input or output schema is not an object is left out of
 dialect is enabled. The 2026-07-28 dialect still lists and calls them.
 Execution errors retain readable content with isError; protocol errors
 remain JSON-RPC errors. Request-bound progress can use SSE; cancellation retains
-the executor's authenticated isolation. Tasks are not implemented. Clients may
-not send `inputResponses` or `requestState`: on a session the server supplies
-them itself.
+the executor's authenticated isolation. The server supplies `inputResponses`
+and `requestState` on a session. For Tasks on 2025-11-25, install
+`Snodo.Extensions.Tasks.Legacy` from the Tasks package and enable sessions.
+The adapter serves `tasks/get` and `tasks/result`. Set `cancel: true` with
+its runner to enable `tasks/cancel`. Add a list of `:task_tools` to the same
+configuration to enable optional task-augmented calls.
+With the Memory, DETS, SQLite, or PostgreSQL store, set `list: true` to enable
+scoped, paginated `tasks/list`. Apply the separate
+[SQLite V3 migration](https://github.com/joshrotenberg/snodo/blob/main/extensions/tasks_sqlite/README.md#migration)
+or [PostgreSQL V3 migration](https://github.com/joshrotenberg/snodo/blob/main/extensions/tasks_postgres/README.md#migration)
+before enabling listing on that store.
+
+To deliver optional `notifications/tasks/status` on the session stream, set
+`status_notifications: true` on the legacy Tasks adapter and configure a
+runtime subscription source. A `Snodo.Subscription.Hub` receives committed
+status changes from the task's initial local run. Applications can publish
+events using `Snodo.Extensions.Tasks.Legacy.status_event/2` with an authorized request
+context from the receiving session.
 
 Configured capabilities must be implemented by at least one enabled profile.
 `listChanged` and `subscribe` (with a configured `subscription_source`) are
 advertised by `server/discover` for 2026-07-28, and in the `initialize` result
 only to a client that gets a session; a sessionless client never receives
-those notifications. A surface no enabled dialect implements, such as `tasks`
-on an initialize-era-only runtime, still raises at startup.
+those notifications. Installing the modern Tasks extension requires the
+2026-07-28 dialect. The separate legacy adapter targets 2025-11-25.
 
 ## Sessions
 
@@ -150,3 +165,84 @@ These checks show that the implemented workflows work with those clients. They
 are not general SDK conformance. The test suite covers literal legacy requests,
 shared routing, pagination, rejection cases, mixed-version routing, HTTP
 progress, cross-principal cancellation, and stdio negotiation.
+
+### MCP Inspector CLI
+
+On 2026-12-26, MCP Inspector CLI 2.21.0 (TypeScript SDK 2.6.0) ran on Node.js
+26.15.1 on macOS arm64. The checks used stdio and loopback Streamable HTTP
+with sessions enabled for the initialize-era dialects.
+[Inspector CLI documentation][inspector-cli]
+
+| Snodo fixture configuration | Inspector option | Version on both transports | Methods verified |
+| --- | --- | --- | --- |
+| All three dialects | Default | 2025-11-25 | `tools/list`, `tools/call`, `resources/read` |
+| All three dialects | `--protocol-era auto` | 2026-07-28 | `tools/list`, `tools/call`, `resources/read` |
+| 2025-06-18 only | `--protocol-era legacy` | 2025-06-18 | `tools/call` |
+
+The mixed fixture was adapted from the pinned Python interop fixture to enable
+all three dialects and return the selected version from its echo tool. The CLI's
+`initialize` smoke check and the tool's reported version agreed on both
+transports. The CLI defaults to the legacy era, so use `--protocol-era auto`
+when you want it to try modern discovery first.
+[Inspector protocol-era configuration][inspector-era]
+
+The following command runs the legacy stdio negotiation check from a Snodo
+checkout with the dev build compiled.
+
+```sh
+npm exec --yes --ignore-scripts --package=@modelcontextprotocol/inspector@2.21.0 -- \
+  mcp-inspector --cli elixir "$PWD/interop/official_python/fixture.exs" \
+  --stdio 2025-06-18 --sessions -- --method initialize --protocol-era legacy \
+  --format json --quiet --stored-auth-only
+```
+
+With the Events interop fixture and `--protocol-era modern`, the CLI also
+listed `counter.changed` and `health.changed` on both transports. Polling
+`health.changed` preserved the argument `Région 1` in the event data and
+advanced the cursor from `before` to `after`.
+[Events fixture][inspector-events-fixture]
+
+### Visual Studio Code
+
+On 2026-12-28, VS Code 1.151.1 on Debian 13 arm64 used the editor-managed
+MCP client over stdio and loopback Streamable HTTP. The extension test
+started two workspace MCP servers and invoked an echo tool through the
+VS Code tool API outside a chat session. The tool returned the protocol
+version selected by Snodo. [VS Code tool API][vscode-tool-api]
+
+Both transports produced the same results against Snodo revision
+`9f1ce60`. The HTTP fixtures enabled sessions for the initialize-era dialects.
+
+| Snodo fixture configuration | Negotiation | Methods verified |
+| --- | --- | --- |
+| All three dialects | `initialize` selected 2025-11-25 | `tools/list`, `tools/call` |
+| 2025-06-18 only | `initialize` selected 2025-06-18 | `tools/list`, `tools/call` |
+| 2026-07-28 only | `initialize` requested 2025-11-25 and received `-32600` | Initialization rejected |
+
+### Grok Build (formerly Cursor)
+
+On 2026-12-28, Grok Build 3.36.4 on Debian 13 arm64 registered stdio and
+loopback Streamable HTTP servers through `vscode.cursor.mcp.registerServer()`
+in an extension development window. The check used a fresh profile without
+an account and Snodo revision `2addaf7`. The probe recorded the selected
+version at `tools/list`. [Grok Build extension API][grok-build-extension-api]
+
+| Snodo fixture configuration | Negotiation on both transports | Methods verified |
+| --- | --- | --- |
+| All three dialects | `initialize` selected 2025-11-25 | `tools/list` |
+| 2025-06-18 only | `initialize` selected 2025-06-18 | `tools/list` |
+| 2026-07-28 only | `initialize` requested 2025-11-25 and received `-32600` | Initialization rejected |
+
+The fixtures enabled sessions for the initialize-era dialects. The table
+reports runs with outbound networking enabled. Both servers ran in the same
+container as Grok Build. With networking disabled, loopback Streamable HTTP
+still listed tools on both initialize-era dialects. Grok Build reported a DNS
+error for `api2.cursor.sh` while connecting to the stdio server, and the fixture
+received no requests. Tool calls still need verification.
+
+[inspector-cli]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/clients/cli/README.md
+[inspector-era]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/docs/mcp-server-configuration.md#inspector-specific-per-server-fields
+[inspector-events-fixture]: https://github.com/joshrotenberg/snodo/blob/main/interop/official_client/events_fixture.exs
+
+[vscode-tool-api]: https://code.visualstudio.com/api/references/vscode-api#lm.invokeTool
+[grok-build-extension-api]: https://docs.grok.com/build/agents-window/extension-api

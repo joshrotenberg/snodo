@@ -293,14 +293,8 @@ defmodule Snodo.TasksStressTest do
   defp busy?(result), do: result == {:error, :database_busy}
 
   defp start_memory! do
-    {:ok, memory} =
-      Memory.start_link(
-        scope: :shared,
-        max_tasks: :infinity,
-        max_active_tasks_per_scope: :infinity
-      )
-
-    on_exit(fn -> if Process.alive?(memory), do: GenServer.stop(memory) end)
-    memory
+    start_supervised!(
+      {Memory, scope: :shared, max_tasks: :infinity, max_active_tasks_per_scope: :infinity}
+    )
   end
 end

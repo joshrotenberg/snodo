@@ -65,6 +65,36 @@ defmodule Snodo.ClientHTTPTest do
     end
   end
 
+  defmodule StreamExtension do
+    use SnodoTest.TestExtensions.Definition,
+      id: "com.example/streams",
+      name: "com.example/stream"
+
+    @impl true
+    def transport_policy(_envelope, policy) do
+      %{
+        policy
+        | stream_mode: :sse,
+          mirrored_headers:
+            Map.put(policy.mirrored_headers, "mcp-name", %{path: ["params", "name"]})
+      }
+    end
+  end
+
+  defmodule RequestOnlyTransport do
+    @moduledoc false
+    @behaviour Snodo.Client.Transport
+
+    @impl true
+    defdelegate connect(runtime, opts), to: Client.Direct
+
+    @impl true
+    defdelegate request(state, message, opts), to: Client.Direct
+
+    @impl true
+    defdelegate close(state), to: Client.Direct
+  end
+
   defmodule FakeHTTP do
     @moduledoc false
     # Answers each request with `respond.(headers, message)` and forwards what
@@ -1807,6 +1837,25 @@ defmodule Snodo.ClientHTTPTest do
       assert {:notification, _method, %{"seq" => 1}} = Subscription.next(subscription, 5_000)
     end
 
+    test "a notification before the acknowledgement leaves the HTTP deadline in place" do
+      url =
+        FakeHTTP.start(self(), fn _headers, _message ->
+          {200, [{"content-type", "text/event-stream"}], {:hold, events([event(1)])}}
+        end)
+
+      client = connect(url)
+
+      task =
+        Task.async(fn ->
+          Client.listen(client, %{"toolsListChanged" => true}, timeout: 200)
+        end)
+
+      assert {:ok, {:error, %Error{code: -32_001, data: %{"timeoutMs" => 200}}}} =
+               Task.yield(task, 2_000) || Task.shutdown(task, :brutal_kill)
+
+      assert_receive :fake_http_closed
+    end
+
     test "a stream that ends before the acknowledgement, and a JSON error body, are errors" do
       empty =
         FakeHTTP.start(self(), fn _headers, _message ->
@@ -1910,6 +1959,236 @@ defmodule Snodo.ClientHTTPTest do
     defp events(messages) do
       Enum.map(messages, fn message -> "data: " <> JSON.encode!(message) <> "\n\n" end)
     end
+  end
+
+  describe "extension request streams" do
+    @extension_method "com.example/stream"
+    @subscription_id_key "io.modelcontextprotocol/subscriptionId"
+    @stream_schema %{
+      "type" => "object",
+      "properties" => %{"region" => %{"type" => "string", "x-mcp-header" => "Region"}}
+    }
+
+    test "keeps the extension termination behind a full queue under each overflow policy" do
+      for overflow <- [:drop_oldest, :drop_newest] do
+        url =
+          FakeHTTP.start(self(), fn _headers, %{"id" => id} ->
+            frames = [
+              extension_frame("active", id + 1, %{"cursor" => "unrelated"}),
+              extension_frame("active", id, %{"cursor" => "before"}),
+              extension_frame("event", id + 1, %{"cursor" => "unrelated"}),
+              extension_frame("event", id, %{"cursor" => "after"}),
+              extension_frame("active", id, %{"cursor" => "gap"}),
+              extension_frame("terminated", id, %{"code" => -32_024})
+            ]
+
+            {200, [{"content-type", "text/event-stream"}], {:hold, events(frames)}}
+          end)
+
+        assert {:ok, %Subscription{id: id, accepted: %{"cursor" => "before"}} = subscription} =
+                 open_extension_stream(connect(url), max_buffer: 2, overflow: overflow)
+
+        assert_receive {:fake_http, headers, %{"id" => ^id, "method" => @extension_method}}
+        assert headers["mcp-name"] == "counter"
+        assert headers["mcp-param-region"] == HTTP.encode_sentinel("Région 1")
+        assert_receive :fake_http_closed
+
+        assert {:notification, "com.example/event", %{"cursor" => "after"}} =
+                 Subscription.next(subscription, 1_000)
+
+        assert {:notification, "com.example/active", %{"cursor" => "gap"}} =
+                 Subscription.next(subscription, 1_000)
+
+        assert {:notification, "com.example/terminated", %{"code" => -32_024}} =
+                 Subscription.next(subscription, 1_000)
+
+        assert {:closed, {:error, %Error{code: -32_024}}} = Subscription.next(subscription, 1_000)
+      end
+    end
+
+    test "closing the handle aborts the HTTP response without a terminal result" do
+      url =
+        FakeHTTP.start(self(), fn _headers, %{"id" => id} ->
+          body = events([extension_frame("active", id, %{})])
+          {200, [{"content-type", "text/event-stream"}], {:hold, body}}
+        end)
+
+      assert {:ok, subscription} = open_extension_stream(connect(url))
+      assert :ok = Subscription.close(subscription)
+      assert_receive :fake_http_closed
+    end
+
+    test "unrelated frames leave the acknowledgement deadline active" do
+      url =
+        FakeHTTP.start(self(), fn _headers, %{"id" => id} ->
+          body = events([extension_frame("active", id + 1, %{})])
+          {200, [{"content-type", "text/event-stream"}], {:hold, body}}
+        end)
+
+      assert {:error, %Error{code: -32_001}} =
+               open_extension_stream(connect(url), timeout: 200)
+
+      assert_receive :fake_http_closed
+    end
+
+    test "buffered frames cannot deliver a grant after the deadline" do
+      url =
+        FakeHTTP.start(self(), fn _headers, %{"id" => id} ->
+          body = events([extension_frame("event", id, %{}), extension_frame("active", id, %{})])
+          {200, [{"content-type", "text/event-stream"}], {:hold, body}}
+        end)
+
+      decode = fn
+        :opening, _id, %{"method" => "com.example/event"} ->
+          receive do
+          after
+            350 -> :ignore
+          end
+
+        phase, id, message ->
+          decode_extension_frame(phase, id, message)
+      end
+
+      assert {:error, %Error{code: -32_001}} =
+               open_extension_stream(connect(url), timeout: 200, decode: decode)
+
+      assert_receive :fake_http_closed
+    end
+
+    test "times out and closes the socket while the decoder is blocked" do
+      url =
+        FakeHTTP.start(self(), fn _headers, %{"id" => id} ->
+          {200, [{"content-type", "text/event-stream"}],
+           {:hold, events([extension_frame("active", id, %{})])}}
+        end)
+
+      owner = self()
+
+      decode = fn _phase, _id, _message ->
+        send(owner, {:decoder_entered, self()})
+
+        receive do
+          :release -> :ignore
+        end
+      end
+
+      client = connect(url)
+      task = Task.async(fn -> open_extension_stream(client, timeout: 500, decode: decode) end)
+
+      assert_receive {:decoder_entered, decoder}, 1_000
+      monitor = Process.monitor(decoder)
+
+      assert {:ok, {:error, %Error{code: -32_001}}} =
+               Task.yield(task, 2_000) || Task.shutdown(task, :brutal_kill)
+
+      assert_receive {:DOWN, ^monitor, :process, ^decoder, :killed}
+      assert_receive :fake_http_closed
+    end
+
+    test "reports a decoder exit after acknowledgement and closes the socket" do
+      url =
+        FakeHTTP.start(self(), fn _headers, %{"id" => id} ->
+          frames = [extension_frame("active", id, %{}), extension_frame("event", id, %{})]
+          {200, [{"content-type", "text/event-stream"}], {:hold, events(frames)}}
+        end)
+
+      decode = fn
+        :open, _id, _message -> exit(:normal)
+        phase, id, message -> decode_extension_frame(phase, id, message)
+      end
+
+      assert {:ok, subscription} = open_extension_stream(connect(url), decode: decode)
+      assert_receive :fake_http_closed
+
+      assert {:closed, {:error, %Error{kind: :transport, cause: :normal}}} =
+               Subscription.next(subscription, 1_000)
+    end
+
+    test "returns early request errors from the server" do
+      url =
+        FakeHTTP.start(self(), fn _headers, %{"id" => id} ->
+          error = %{"code" => -32_024, "message" => "Forbidden"}
+          body = JSON.encode!(%{"jsonrpc" => "2.0", "id" => id, "error" => error})
+          {400, [{"content-type", "application/json"}], body}
+        end)
+
+      assert {:error, %Error{code: -32_024, message: "Forbidden"}} =
+               open_extension_stream(connect(url))
+    end
+
+    test "rejects early JSON errors without the request ID" do
+      for response_id <- [:missing, :different] do
+        url =
+          FakeHTTP.start(self(), fn _headers, %{"id" => id} ->
+            error = %{"code" => -32_024, "message" => "Forbidden"}
+            response = %{"jsonrpc" => "2.0", "error" => error}
+
+            response =
+              if response_id == :different, do: Map.put(response, "id", id + 1), else: response
+
+            {400, [{"content-type", "application/json"}], JSON.encode!(response)}
+          end)
+
+        assert {:error, %Error{kind: :transport, message: message}} =
+                 open_extension_stream(connect(url))
+
+        assert message =~ "unmatched response"
+      end
+    end
+
+    test "reports an unsupported transport locally" do
+      assert {:ok, client} = Client.connect({RequestOnlyTransport, TestFixtures.runtime()})
+
+      assert {:error, %Error{kind: :transport, cause: RequestOnlyTransport}} =
+               open_extension_stream(client)
+    end
+
+    defp open_extension_stream(client, opts \\ []) do
+      params = %{"name" => "counter", "arguments" => %{"region" => "Région 1"}}
+
+      Client.open_stream(
+        client,
+        @extension_method,
+        params,
+        opts ++
+          [
+            extension: StreamExtension,
+            decode: &decode_extension_frame/3,
+            argument_schema: @stream_schema
+          ]
+      )
+    end
+
+    defp extension_frame(name, id, params) do
+      %{
+        "jsonrpc" => "2.0",
+        "method" => "com.example/" <> name,
+        "params" => Map.put(params, "_meta", %{@subscription_id_key => id})
+      }
+    end
+
+    defp decode_extension_frame(
+           phase,
+           id,
+           %{"method" => method, "params" => %{"_meta" => %{@subscription_id_key => id}} = params}
+         ) do
+      case {phase, method} do
+        {:opening, "com.example/active"} ->
+          {:acknowledge, params}
+
+        {:open, "com.example/terminated"} ->
+          error = %Error{code: params["code"], message: "Terminated", kind: :protocol}
+          {:terminate, method, params, error}
+
+        {:open, _method} ->
+          {:notification, method, params}
+
+        _other ->
+          :ignore
+      end
+    end
+
+    defp decode_extension_frame(_phase, _id, _message), do: :ignore
   end
 
   defp tools_changed(sequence), do: Event.tools_list_changed(metadata: %{"seq" => sequence})

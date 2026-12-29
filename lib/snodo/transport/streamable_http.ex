@@ -38,7 +38,11 @@ defmodule Snodo.Transport.StreamableHTTP do
     * `DELETE` ends the session and is answered with 200.
     * `GET` with `Accept: text/event-stream` returns `{:standalone, session}`.
       The caller opens the session's standalone stream with
-      `Snodo.Session.attach_stream/2` (409 if it already has one).
+      `Snodo.Session.attach_stream/2` (409 if it already has one). With
+      `:event_replay` enabled for a 2025-11-25 session, GET instead returns
+      `{:standalone, session, cursor}`, where `cursor` is the optional
+      `Last-Event-ID`. The caller uses `Snodo.Session.attach_stream/3` to
+      obtain the initial frames and answers an unavailable cursor with 410.
     * During `execute/3`, a handler's input requests are sent as
       server-to-client requests through the progress sink's owner, which
       receives `{:mcp_stream_message, sink_reference, message}` as a
@@ -75,6 +79,7 @@ defmodule Snodo.Transport.StreamableHTTP do
   @version_key "io.modelcontextprotocol/protocolVersion"
   @legacy_default_version "2025-03-26"
   @session_header "mcp-session-id"
+  @cursor_header "last-event-id"
   @default_local_origin_hosts ["127.0.0.1", "localhost", "::1"]
   @error_statuses %{
     -32_700 => 400,
@@ -88,14 +93,17 @@ defmodule Snodo.Transport.StreamableHTTP do
   }
 
   @type prepare_result ::
-          {:ok, Prepared.t()} | {:response, Response.t()} | {:standalone, Session.t()}
+          {:ok, Prepared.t()}
+          | {:response, Response.t()}
+          | {:standalone, Session.t()}
+          | {:standalone, Session.t(), String.t() | nil}
 
   @doc """
   Admits and decodes one HTTP request without executing its MCP handler.
 
   Options are `:allowed_origin_hosts`, `:allowed_hosts`, and, for
   initialize-era sessions, `:sessions` and `:auth` (see the module
-  documentation). `{:standalone, session}` is returned only with `:sessions`.
+  documentation). Standalone streams are returned only with `:sessions`.
   """
   @spec prepare(Runtime.t(), Request.t(), keyword()) :: prepare_result()
   def prepare(%Runtime{} = runtime, %Request{} = request, opts \\ []) do
@@ -129,8 +137,9 @@ defmodule Snodo.Transport.StreamableHTTP do
   defp prepare_method(_runtime, %Request{method: "GET"} = request, opts, sessions) do
     with :ok <- validate_event_stream_accept(request),
          {:ok, session} <- admit_session(request, sessions, opts, nil),
-         :ok <- validate_session_version(request, session, nil) do
-      {:standalone, session}
+         :ok <- validate_session_version(request, session, nil),
+         {:ok, stream} <- standalone_stream(request, session) do
+      stream
     else
       {:http_error, status, %Error{} = error, id} ->
         {:response, error_response(status, error, id)}
@@ -147,6 +156,34 @@ defmodule Snodo.Transport.StreamableHTTP do
         {:response, error_response(status, error, id)}
     end
   end
+
+  defp standalone_stream(request, %Session{event_replay?: true} = session) do
+    case header_values(request.headers, @cursor_header) do
+      [] -> {:ok, {:standalone, session, nil}}
+      [""] -> {:ok, {:standalone, session, nil}}
+      [cursor] -> {:ok, {:standalone, session, cursor}}
+      _multiple -> header_error("Expected at most one Last-Event-ID header", nil)
+    end
+  end
+
+  defp standalone_stream(_request, session), do: {:ok, {:standalone, session}}
+
+  @doc false
+  @spec attach_standalone(pid(), :legacy | String.t() | nil) ::
+          {:ok, [Snodo.Session.Replay.frame()]}
+          | {:error, :conflict | :closed | :cursor_unavailable}
+  def attach_standalone(pid, :legacy) do
+    with :ok <- Session.attach_stream(pid, self()), do: {:ok, []}
+  end
+
+  def attach_standalone(pid, cursor), do: Session.attach_stream(pid, self(), cursor)
+
+  @doc false
+  @spec replay_frame(Snodo.Session.Replay.frame()) :: iodata()
+  def replay_frame({id, ""}), do: ["id: ", id, "\r\ndata:\r\n\r\n"]
+
+  def replay_frame({id, json}),
+    do: ["id: ", id, "\r\nevent: message\r\ndata: ", json, "\r\n\r\n"]
 
   # The body is decoded once; errors after this point answer with its id.
   defp prepare_decoded(runtime, request, raw, opts) do
@@ -225,7 +262,11 @@ defmodule Snodo.Transport.StreamableHTTP do
         |> keep_session(prepared, response)
 
       {_phase, {:stream, subscription}} when prepared.policy.stream_mode == :sse ->
-        %StreamResponse{subscription: subscription}
+        response = %StreamResponse{subscription: subscription}
+
+        if prepared.policy.stream_keepalive?,
+          do: response,
+          else: %{response | keepalive_ms: :infinity}
 
       {_phase, {:stream, subscription}} ->
         :ok = Snodo.Subscription.close(subscription, {:error, :stream_not_allowed})
@@ -268,6 +309,9 @@ defmodule Snodo.Transport.StreamableHTTP do
         response
 
       {:standalone, _session} ->
+        error_response(405, Error.invalid_request("Standalone streams are not served here"), nil)
+
+      {:standalone, _session, _cursor} ->
         error_response(405, Error.invalid_request("Standalone streams are not served here"), nil)
     end
   end
@@ -416,6 +460,30 @@ defmodule Snodo.Transport.StreamableHTTP do
       {:ok, response} -> json_response(status, response)
     end
   end
+
+  @doc """
+  Checks HTTP argument header mirrors for an extension-owned component.
+
+  Pass the mirror map derived from the component's input schema after
+  confirming its visibility to the caller. A mismatch returns a transport
+  error with code -32020. Other transports return `:ok`.
+  """
+  @spec validate_parameter_headers(TransportContext.t(), map(), %{
+          optional(String.t()) => Policy.mirror()
+        }) ::
+          :ok | {:error, Error.t()}
+  def validate_parameter_headers(
+        %TransportContext{transport: :streamable_http, request_headers: headers},
+        arguments,
+        mirrors
+      ) do
+    case validate_mirrors(headers, %{"params" => %{"arguments" => arguments}}, mirrors, nil) do
+      :ok -> :ok
+      {:http_error, _status, error, _id} -> {:error, error}
+    end
+  end
+
+  def validate_parameter_headers(%TransportContext{}, _arguments, _mirrors), do: :ok
 
   defp validate_http_method(_runtime, %Request{method: "POST"}, _sessions), do: :ok
 
@@ -814,6 +882,18 @@ defmodule Snodo.Transport.StreamableHTTP do
     compare_mirror(expected, values, encoding, name, id)
   end
 
+  # An optional argument needs no header, but a supplied parameter header
+  # still needs a valid encoding.
+  defp compare_mirror(
+         nil,
+         [_first | _rest] = values,
+         :base64_sentinel,
+         "mcp-param-" <> _ = name,
+         id
+       ) do
+    compare_present_mirror(nil, values, :base64_sentinel, name, id)
+  end
+
   # The dialect owns required request-body fields and reports their protocol
   # error before a mirror can be meaningfully compared.
   defp compare_mirror(nil, _values, _encoding, _name, _id), do: :ok
@@ -827,10 +907,13 @@ defmodule Snodo.Transport.StreamableHTTP do
       else: missing_or_repeated_header(name, id)
   end
 
-  defp compare_mirror(expected, [header], encoding, name, id) do
+  defp compare_mirror(expected, values, encoding, name, id),
+    do: compare_present_mirror(expected, values, encoding, name, id)
+
+  defp compare_present_mirror(expected, [header], encoding, name, id) do
     case decode_header_value(header, encoding) do
       {:ok, decoded} ->
-        if ParamHeaders.matches?(decoded, expected),
+        if is_nil(expected) or ParamHeaders.matches?(decoded, expected),
           do: :ok,
           else: header_error("#{name} does not match the request body", id)
 
@@ -839,7 +922,7 @@ defmodule Snodo.Transport.StreamableHTTP do
     end
   end
 
-  defp compare_mirror(_expected, _values, _encoding, name, id),
+  defp compare_present_mirror(_expected, _values, _encoding, name, id),
     do: missing_or_repeated_header(name, id)
 
   defp missing_or_repeated_header(name, id) do

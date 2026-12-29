@@ -2,6 +2,7 @@ defmodule Snodo.ExtensionAcceptanceTest do
   use ExUnit.Case, async: true
 
   alias Snodo.Client
+  alias Snodo.Extension.Method
   alias Snodo.Protocol.V2025_06_18
   alias Snodo.Protocol.V2025_11_25
   alias Snodo.Protocol.V2026_07_28
@@ -41,6 +42,131 @@ defmodule Snodo.ExtensionAcceptanceTest do
 
     @impl true
     def server_settings(options), do: Access.fetch!(options, :settings)
+  end
+
+  defmodule CoreSessionFilter do
+    use SnodoTest.TestExtensions.Definition,
+      id: "com.example/core-session-filter",
+      name: "com.example/core-session-filter",
+      version: "2025-11-25"
+
+    @impl true
+    def session_subscription_filter(_context),
+      do: {:ok, %{"resourceSubscriptions" => ["test://unsubscribed"]}}
+
+    @impl true
+    def subscription_filter(_requested, _context), do: {:ok, %{}}
+
+    @impl true
+    def shape_subscription_event(_event, _id, _context), do: :drop
+  end
+
+  defmodule InitializeSubscriptionSettings do
+    use SnodoTest.TestExtensions.Definition,
+      id: "com.example/initialize-subscription",
+      name: "com.example/initialize-subscription",
+      version: "2025-11-25"
+
+    @impl true
+    def initialize_capability_name, do: "testSubscription"
+
+    @impl true
+    def server_settings(options), do: Keyword.fetch!(options, :settings)
+
+    @impl true
+    def validate_subscription_settings!(%{"stream" => true}, false) do
+      raise ArgumentError, "testSubscription requires a configured subscription_source"
+    end
+
+    def validate_subscription_settings!(_settings, _source_configured?), do: :ok
+  end
+
+  test "validates explicit settings and settings projected to initialize for an adapter" do
+    with_stream = %{"stream" => true}
+
+    for {explicit, projected} <- [{%{}, with_stream}, {with_stream, %{}}] do
+      assert_raise ArgumentError, ~r/testSubscription requires/, fn ->
+        TestFixtures.runtime(
+          protocols: [V2025_11_25],
+          extensions: [{InitializeSubscriptionSettings, settings: projected}],
+          capabilities: %{"extensions" => %{InitializeSubscriptionSettings.id() => explicit}}
+        )
+      end
+    end
+  end
+
+  test "session extension filters cannot supply core fields even when omitted" do
+    runtime =
+      TestFixtures.runtime(
+        protocols: [V2025_11_25],
+        extensions: [CoreSessionFilter]
+      )
+
+    context = %Snodo.Context{
+      protocol_version: "2025-11-25",
+      protocol: V2025_11_25,
+      transport: %TransportContext{transport: :session},
+      server_capabilities: runtime.capabilities
+    }
+
+    assert {:error, %Snodo.Error{message: "Extension requested a core subscription field"}} =
+             Snodo.Extension.Registry.session_subscription_filters(
+               runtime.extension_registry,
+               context
+             )
+  end
+
+  defmodule OptionalClientCapability do
+    @behaviour Snodo.Extension
+
+    alias Snodo.Context
+    alias Snodo.Error
+    alias Snodo.Result
+    alias SnodoTest.TestExtensions.DefaultCallbacks
+
+    @impl true
+    def id, do: "com.example/optional-client"
+
+    @impl true
+    def methods do
+      for {version, name, capability} <- [
+            {"2026-07-28", "required", :required},
+            {"2026-07-28", "optional", :optional},
+            {"2025-11-25", "legacy", :optional}
+          ] do
+        Method.new!(
+          protocol_version: version,
+          name: "#{id()}/#{name}",
+          operation: :echo,
+          client_capability: capability
+        )
+      end
+    end
+
+    @impl true
+    def negotiate(%{"enabled" => true}, settings), do: {:ok, settings}
+    def negotiate(_client, _server), do: :not_negotiated
+
+    @impl true
+    def validate_operation(:echo, %{"value" => value}, _context) when is_binary(value), do: :ok
+
+    def validate_operation(:echo, _params, _context),
+      do: {:error, Error.invalid_params("value must be a string")}
+
+    @impl true
+    def dispatch(:echo, %{"value" => value}, context) do
+      {:ok,
+       Result.structured(%{
+         "echo" => value,
+         "negotiated" => Context.extension_settings(context, id())
+       })}
+    end
+
+    @impl true
+    defdelegate shape_result(operation, result, context), to: DefaultCallbacks
+
+    @impl true
+    defdelegate shape_error(error, context), to: DefaultCallbacks
   end
 
   test "discovery advertises installed modules alongside the derived core capabilities" do
@@ -700,6 +826,148 @@ defmodule Snodo.ExtensionAcceptanceTest do
            |> method_not_found?()
   end
 
+  test "an advertised optional route accepts an omitted client declaration and validates the request" do
+    runtime = optional_client_runtime()
+    method = "#{OptionalClientCapability.id()}/optional"
+    raw = request("optional", method, %{"value" => "hello"})
+    expected = %{"value" => %{"echo" => "hello", "negotiated" => nil}}
+
+    assert %{"result" => ^expected} = dispatch_direct(runtime, raw)
+    assert %{"result" => ^expected} = dispatch_stdio(runtime, raw)
+
+    assert %{status: 200, body: body} =
+             StreamableHTTP.handle(runtime, %StreamableHTTP.Request{
+               method: "POST",
+               path: "/mcp",
+               headers: [
+                 {"content-type", "application/json"},
+                 {"accept", "application/json, text/event-stream"},
+                 {"mcp-protocol-version", "2026-07-28"},
+                 {"mcp-method", method}
+               ],
+               body: JSON.encode!(raw)
+             })
+
+    assert %{"result" => ^expected} = JSON.decode!(body)
+
+    assert %{"error" => %{"code" => -32_602, "message" => "value must be a string"}} =
+             dispatch_direct(runtime, request("invalid", method, %{"value" => 1}))
+
+    assert method_not_found?(
+             dispatch_direct(
+               runtime,
+               request("required", "#{OptionalClientCapability.id()}/required", %{
+                 "value" => "hello"
+               })
+             )
+           )
+  end
+
+  test "optional routes require server advertisement and honor a client declaration" do
+    id = OptionalClientCapability.id()
+    method = "#{id}/optional"
+    params = %{"value" => "hello"}
+    settings = %{"mode" => "server"}
+
+    runtime =
+      optional_client_runtime(
+        capabilities: extension_capabilities(OptionalClientCapability, settings)
+      )
+
+    assert %{"result" => %{"value" => %{"negotiated" => ^settings}}} =
+             dispatch_direct(
+               runtime,
+               request("accept", method, params, %{id => %{"enabled" => true}})
+             )
+
+    assert method_not_found?(
+             dispatch_direct(runtime, request("declined", method, params, %{id => %{}}))
+           )
+
+    hidden = optional_client_runtime(capabilities: %{})
+    assert method_not_found?(dispatch_direct(hidden, request("hidden", method, params)))
+  end
+
+  test "optional extension routes still require their exact protocol version" do
+    id = OptionalClientCapability.id()
+
+    runtime = optional_client_runtime()
+
+    for version <- ["2025-11-25", "2025-06-18"] do
+      {:ok, session} = start_supervised({Session, runtime: runtime})
+
+      transport = %TransportContext{
+        transport: :stdio,
+        metadata: %{session: Session.info(session)}
+      }
+
+      initialize = %{
+        "jsonrpc" => "2.0",
+        "id" => 1,
+        "method" => "initialize",
+        "params" => %{
+          "protocolVersion" => version,
+          "capabilities" => %{},
+          "clientInfo" => %{"name" => "test", "version" => "1"}
+        }
+      }
+
+      assert {:ok,
+              %{"result" => %{"protocolVersion" => ^version, "capabilities" => capabilities}}} =
+               Exchange.dispatch(runtime, initialize, transport)
+
+      transport = %{
+        transport
+        | request_headers: %{"mcp-protocol-version" => version},
+          metadata: %{session: Session.info(session)}
+      }
+
+      assert {:ok, nil} =
+               Exchange.dispatch(
+                 runtime,
+                 %{"jsonrpc" => "2.0", "method" => "notifications/initialized"},
+                 transport
+               )
+
+      raw = %{
+        "jsonrpc" => "2.0",
+        "id" => 2,
+        "method" => "#{id}/optional",
+        "params" => %{"value" => "hello"}
+      }
+
+      if version == "2025-11-25" do
+        assert capabilities["extensions"] == %{id => %{}}
+
+        assert {:ok, %{"result" => %{"value" => %{"echo" => "hello", "negotiated" => nil}}}} =
+                 Exchange.dispatch(
+                   runtime,
+                   %{raw | "id" => 3, "method" => "#{id}/legacy"},
+                   transport
+                 )
+      else
+        refute Map.has_key?(capabilities, "extensions")
+      end
+
+      assert {:ok, response} = Exchange.dispatch(runtime, raw, transport)
+      assert method_not_found?(response)
+      stop_supervised!(Session)
+    end
+  end
+
+  test "an extension method rejects an invalid client capability policy" do
+    assert_raise ArgumentError,
+                 "extension method client_capability must be :required or :optional",
+                 fn ->
+                   Method.new!(
+                     protocol_version: "2026-07-28",
+                     name: "com.example/invalid",
+                     operation: :test,
+                     client_capability: :unsupported
+                   )
+                 end
+  end
+
   @tag mcp_contract: ["extension-negotiation-dispatch"]
   test "negotiated settings reach validation, dispatch, and result shaping" do
     runtime = echo_runtime()
@@ -832,6 +1100,13 @@ defmodule Snodo.ExtensionAcceptanceTest do
     TestFixtures.runtime(
       extensions: [Echo],
       capabilities: extension_capabilities(Echo, %{"mode" => "server"})
+    )
+  end
+
+  defp optional_client_runtime(opts \\ []) do
+    TestFixtures.runtime(
+      [extensions: [OptionalClientCapability], protocols: [V2026_07_28, V2025_11_25, V2025_06_18]] ++
+        opts
     )
   end
 

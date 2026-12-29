@@ -18,7 +18,7 @@ defmodule Snodo.Pagination do
   @max_cursor_bytes 2_048
 
   @type operation ::
-          :tools_list | :prompts_list | :resources_list | :resource_templates_list
+          :tools_list | :prompts_list | :resources_list | :resource_templates_list | :events_list
 
   @type t :: %__MODULE__{page_size: pos_integer()}
 
@@ -150,6 +150,7 @@ defmodule Snodo.Pagination do
   defp method(:prompts_list), do: "prompts/list"
   defp method(:resources_list), do: "resources/list"
   defp method(:resource_templates_list), do: "resources/templates/list"
+  defp method(:events_list), do: "events/list"
 
   defp invalid_cursor, do: Error.invalid_params("Invalid pagination cursor")
   defp expired_cursor, do: Error.invalid_params("Pagination cursor has expired")

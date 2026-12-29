@@ -1,0 +1,1036 @@
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { EventEmitter, on, once } from "node:events";
+import { createServer } from "node:http";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import { Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+import { Client, ProtocolError, SdkHttpError, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { EventsClientExtension, verifyWebhookRequest } from "@modelcontextprotocol/client/ext/events";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+
+const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const fixture = path.join(project, "interop/official_client/events_fixture.exs");
+const elixir = process.env.SNODO_ELIXIR ?? "elixir";
+const env = { ...process.env, ERL_FLAGS: process.env.ERL_FLAGS ?? "+S 4:4" };
+const protocol = "2026-07-28";
+const subscriptionKey = "io.modelcontextprotocol/subscriptionId";
+const addedType = "catalog.added";
+const cursorlessType = "cursorless.changed";
+const retiringType = "retiring.changed";
+const retiringHttpAbort = Symbol("retiring HTTP request aborted");
+const region = "Région 1";
+const expectedHeader = "=?base64?" + Buffer.from(region).toString("base64") + "?=";
+const pollEvent = "santé.changed";
+
+function observe() {
+  const values = [];
+  const updates = new EventEmitter();
+  return {
+    values,
+    record(value) {
+      values.push(value);
+      updates.emit("value", value);
+    },
+    async waitFor(predicate, timeout = 10_000) {
+      const existing = values.find(predicate);
+      if (existing !== undefined) return existing;
+      for await (const [value] of on(updates, "value", { signal: AbortSignal.timeout(timeout) })) {
+        if (predicate(value)) return value;
+      }
+    },
+  };
+}
+
+function observeStderr(stream) {
+  const lines = createInterface({ input: stream });
+  const closed = observe();
+  let diagnostics = "";
+  lines.on("line", (line) => {
+    diagnostics = (diagnostics + line + "\n").slice(-16_384);
+    const prefix = "events fixture closed ";
+    if (line.startsWith(prefix)) closed.record(JSON.parse(line.slice(prefix.length)));
+  });
+  return { closed, diagnostics: () => diagnostics, close: () => lines.close() };
+}
+
+function observeTraffic(transport, timeline = []) {
+  const received = observe();
+  const sent = [];
+  const onmessage = transport.onmessage.bind(transport);
+  transport.onmessage = (message, ...args) => {
+    const snapshot = structuredClone(message);
+    timeline.push(snapshot);
+    received.record(snapshot);
+    return onmessage(message, ...args);
+  };
+  const send = transport.send.bind(transport);
+  transport.send = (message, ...args) => {
+    const snapshot = structuredClone(message);
+    timeline.push(snapshot);
+    sent.push(snapshot);
+    return send(message, ...args);
+  };
+  return { sent, received, timeline };
+}
+
+function within(promise, timeout) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Events acceptance timed out")), timeout);
+  });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+
+async function withCleanup(check, cleanup) {
+  let failure;
+  try {
+    return await check();
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    try {
+      await cleanup();
+    } catch (error) {
+      if (failure) throw new AggregateError([failure, error], "Events acceptance and cleanup both failed");
+      throw error;
+    }
+  }
+}
+
+async function verifyRefusal(endpoint, exchange, {
+  header = "mcp-param-region", mirror, argument = region, code, status, message,
+}) {
+  const headers = new Headers(exchange.headers);
+  headers.set(header, mirror);
+  const body = structuredClone(exchange.body);
+  body.id = `rejected-${code}`;
+  body.params.arguments.region = argument;
+  const response = await fetch(endpoint, {
+    method: "POST", headers, body: JSON.stringify(body), signal: AbortSignal.timeout(10_000),
+  });
+  assert.match(response.headers.get("content-type"), /^application\/json/);
+  if (status) assert.equal(response.status, status);
+  const reply = await response.json();
+  assert.equal(reply.id, body.id);
+  assert.equal(reply.error.code, code);
+  if (message !== undefined) assert.equal(reply.error.message, message);
+}
+
+async function exercise(transport, name, fixtureOutput, http) {
+  const events = new EventsClientExtension();
+  const client = new Client({ name: "snodo-events-check", version: "1.0.0" }, {
+    extensions: [events], versionNegotiation: { mode: { pin: protocol } },
+  });
+
+  return withCleanup(async () => {
+    await client.connect(transport, { signal: AbortSignal.timeout(10_000) });
+    return within(verify(client, events, transport, name, fixtureOutput, http), 35_000);
+  }, () => client.close());
+}
+
+async function verifyLivePoll(events, wire) {
+  const poll = await events.subscribe({ name: "live.changed", delivery: "poll", arguments: { region } });
+
+  try {
+    const iterator = poll[Symbol.asyncIterator]();
+    for (const id of ["live-1", "live-2"]) {
+      const { value } = await within(iterator.next(), 10_000);
+      assert.equal(value.eventId, id);
+      assert.deepEqual(value.data, { region });
+    }
+    assert.equal(poll.cursor, null);
+
+    const requests = wire.sent.filter((message) =>
+      message.method === "events/poll" && message.params.name === "live.changed");
+    assert.equal(requests.length, 3);
+
+    const batches = [];
+    for (const request of requests) {
+      assert.equal(request.params.cursor, null);
+      const { result } = await wire.received.waitFor((message) => message.id === request.id);
+      assert.equal(result.cursor, null);
+      assert.equal(result.truncated, false);
+      batches.push([result.events.map((event) => event.eventId), result.hasMore, result.nextPollMs]);
+    }
+    assert.deepEqual(batches, [
+      [[], false, 1_000],
+      [["live-1"], true, 60_000],
+      [["live-2"], false, 60_000],
+    ]);
+  } finally {
+    await poll.cancel();
+  }
+}
+
+async function verifyCursorlessPush(events, wire, fixtureOutput) {
+  const sentStart = wire.sent.length;
+  const receivedStart = wire.received.values.length;
+  const gaps = [];
+  const push = await events.subscribe({
+    name: cursorlessType, delivery: "push", arguments: { region },
+    onGap: (cursor) => gaps.push(cursor),
+  });
+  const request = wire.sent.slice(sentStart).find((message) => message.method === "events/stream");
+  try {
+    assert.ok(request);
+    assert.equal(request.params.name, cursorlessType);
+    assert.equal(request.params.cursor ?? null, null);
+    const iterator = push[Symbol.asyncIterator]();
+    const { value: before } = await within(iterator.next(), 5_000);
+    const { value: after } = await within(iterator.next(), 5_000);
+    assert.deepEqual([before.eventId, after.eventId], ["live-before-gap", "live-after-gap"]);
+    assert.deepEqual([before.cursor, after.cursor], [null, null]);
+    assert.deepEqual(after.data, { region });
+
+    const belongsToStream = (message) => message.params?._meta?.[subscriptionKey] === request.id;
+    const heartbeat = await wire.received.waitFor((message) =>
+      belongsToStream(message) && message.method === "notifications/events/heartbeat");
+    const frames = wire.received.values.filter(belongsToStream);
+    assert.deepEqual(frames.slice(0, 5).map((message) => message.method), [
+      "notifications/events/active", "notifications/events/event", "notifications/events/active",
+      "notifications/events/event", "notifications/events/heartbeat",
+    ]);
+    const [active, first, gap, second] = frames;
+    const position = {
+      cursor: null, truncated: false, heartbeatMs: 30_000, _meta: { [subscriptionKey]: request.id },
+    };
+    assert.deepEqual([active.params, gap.params], [position, position]);
+    assert.deepEqual([first.params.eventId, second.params.eventId], [before.eventId, after.eventId]);
+    assert.equal(heartbeat.params.cursor, null);
+    assert.deepEqual(wire.received.values.slice(receivedStart).filter((message) =>
+      message.method === "notifications/events/active"), [active, gap]);
+    assert.deepEqual(gaps, []);
+  } finally {
+    await push.cancel();
+  }
+  await fixtureOutput.closed.waitFor((value) => value.id === request.id, 10_000);
+  assert.deepEqual(wire.sent.slice(sentStart).filter((message) => message.method === "events/stream"),
+    [request]);
+}
+
+async function verifyPlugSubscriptionCapacity(client, events, wire, fixtureOutput, exchanges) {
+  const options = { name: cursorlessType, delivery: "push", arguments: { region } };
+  const filter = { eventsListChanged: true };
+  const listen = () => client.listen(filter, { timeout: 5_000 });
+  const push = await events.subscribe(options);
+  const pushRequest = wire.sent.findLast((message) => message.method === "events/stream");
+
+  try {
+    const { value } = await within(push[Symbol.asyncIterator]().next(), 5_000);
+    assert.equal(value.eventId, "live-before-gap");
+
+    await assert.rejects(listen, (error) => {
+      const refused = wire.sent.findLast((message) => message.method === "subscriptions/listen");
+      const exchange = exchanges.find(({ body }) => body.id === refused.id);
+      assert.ok(exchange, "expected an HTTP response to the refused listener");
+
+      // Plug can commit SSE headers while the executor is still running.
+      const sse = exchange.status === 200;
+      const mediaType = exchange.contentType?.split(";", 1)[0].trim().toLowerCase();
+      if (sse) {
+        assert.equal(mediaType, "text/event-stream");
+        assert.ok(error instanceof ProtocolError);
+      } else {
+        assert.equal(exchange.status, 503);
+        assert.equal(mediaType, "application/json");
+        assert.ok(error instanceof SdkHttpError);
+        assert.equal(error.data.status, exchange.status);
+      }
+      const reply = sse
+        ? wire.received.values.find((message) => message.id === refused.id)
+        : JSON.parse(error.data.text);
+      assert.ok(reply, "expected a subscription capacity error from Plug");
+      assert.equal(reply.id, refused.id);
+      assert.deepEqual(reply.error, { code: -32603, message: "Server subscription capacity exhausted" });
+      if (sse) {
+        assert.equal(error.code, reply.error.code);
+        assert.equal(error.message, reply.error.message);
+      }
+      return true;
+    });
+  } finally {
+    await push.cancel();
+  }
+
+  const close = await fixtureOutput.closed.waitFor((value) => value.id === pushRequest.id);
+  assert.equal(close.reason, "disconnected");
+
+  const replacement = await listen();
+  const listenRequest = wire.sent.findLast((message) => message.method === "subscriptions/listen");
+  const listenExchange = exchanges.find(({ body }) => body.id === listenRequest?.id);
+  try {
+    assert.ok(listenExchange, "expected an HTTP exchange for the acknowledged listener");
+    const acknowledgement = await wire.received.waitFor((message) =>
+      message.method === "notifications/subscriptions/acknowledged" &&
+      message.params?._meta?.[subscriptionKey] === listenRequest.id);
+    assert.deepEqual(acknowledgement.params.notifications, filter);
+
+    await assert.rejects(events.subscribe(options), (error) => error.kind === "resourceExhausted");
+    const refused = wire.sent.findLast((message) => message.method === "events/stream");
+    const reply = await wire.received.waitFor((message) => message.id === refused.id);
+    assert.equal(reply.error.code, -32025);
+    assert.deepEqual(reply.error.data, { limit: "subscriptions", max: 1 });
+    assert.equal(listenExchange.signal.aborted, false);
+  } finally {
+    await replacement.close();
+  }
+
+  assert.equal(await replacement.closed, "local");
+  assert.equal(listenExchange.signal.aborted, true);
+  assert.ok(wire.sent.some((message) =>
+    message.method === "notifications/cancelled" && message.params.requestId === listenRequest.id));
+
+  const reopened = await openPushAfterListenerClose(events, options);
+  const reopenedRequest = wire.sent.findLast((message) => message.method === "events/stream");
+  try {
+    const { value } = await within(reopened[Symbol.asyncIterator]().next(), 5_000);
+    assert.equal(value.eventId, "live-before-gap");
+  } finally {
+    await reopened.cancel();
+  }
+  const reopenedClose = await fixtureOutput.closed.waitFor((value) => value.id === reopenedRequest.id);
+  assert.equal(reopenedClose.reason, "disconnected");
+}
+
+async function openPushAfterListenerClose(events, options) {
+  // The SDK closes the local stream before Plug observes the disconnect and releases its slot.
+  const deadline = performance.now() + 5_000;
+  let quotaError;
+  for (;;) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw quotaError ?? new Error("Plug subscription capacity wait timed out");
+
+    const opening = events.subscribe(options);
+    try {
+      return await within(opening, remaining);
+    } catch (error) {
+      if (error.kind !== "resourceExhausted" || error.data?.limit !== "subscriptions") {
+        // The SDK can still return a handle after the local timeout.
+        void opening.then((subscription) => subscription.cancel()).catch(() => {});
+        throw error;
+      }
+      quotaError = error;
+      await delay(25);
+    }
+  }
+}
+
+function verifyTerminatedFrames(frames, id) {
+  assert.deepEqual(frames.map((message) => message.method ?? message.id), [
+    "notifications/events/active", "notifications/events/terminated", id,
+  ]);
+  const [active, terminated, final] = frames;
+  assert.equal(active.params._meta[subscriptionKey], id);
+  assert.equal(terminated.params._meta[subscriptionKey], id);
+  assert.deepEqual(terminated.params.error, {
+    code: -32023, message: "Event type removed", data: { kind: "event" },
+  });
+  const { _meta, ...result } = final.result ?? {};
+  assert.deepEqual({ ...final, result }, {
+    jsonrpc: "2.0", id, result: { resultType: "complete" },
+  });
+  assert.equal(_meta?.[subscriptionKey], id);
+  return terminated;
+}
+
+async function verifyRemovedPush(client, events, wire, fixtureOutput) {
+  const startingAt = wire.sent.length;
+  const push = await events.subscribe({ name: retiringType, delivery: "push", arguments: { region } });
+  try {
+    const iteratorRejected = Symbol("iterator rejected");
+    await assert.rejects(within(push[Symbol.asyncIterator]().next(), 10_000), (error) => {
+      wire.timeline.push(iteratorRejected);
+      return error.kind === "notFound" && error.data?.kind === "event";
+    });
+
+    const stream = wire.sent.slice(startingAt).find((message) => message.method === "events/stream");
+    assert.ok(stream);
+    assert.equal(stream.params.name, retiringType);
+    const final = await wire.received.waitFor((message) => message.id === stream.id);
+
+    const beforeFinal = wire.timeline.slice(0, wire.timeline.indexOf(final));
+    const cancelled = beforeFinal.some((message) => message === retiringHttpAbort ||
+      (message.method === "notifications/cancelled" && message.params?.requestId === stream.id));
+    assert.equal(cancelled, false, "SDK cancelled the Events stream before its final response");
+
+    const refresh = wire.sent.slice(wire.sent.indexOf(stream) + 1)
+      .filter((message) => message.method === "events/list");
+    assert.equal(refresh.length, 1);
+    const refreshed = await wire.received.waitFor((message) => message.id === refresh[0].id);
+    assert.deepEqual(refreshed.result.events.map((event) => event.name),
+      [addedType, "counter.changed", cursorlessType, "live.changed", pollEvent]);
+    await fixtureOutput.closed.waitFor((value) => value.id === stream.id, 10_000);
+    // A later stdout response gives the stdio observer a checkpoint after completion.
+    await within(client.discover(), 5_000);
+
+    const frames = wire.received.values.filter((message) =>
+      message.id === stream.id || message.params?._meta?.[subscriptionKey] === stream.id ||
+      message.result?._meta?.[subscriptionKey] === stream.id);
+    const terminated = verifyTerminatedFrames(frames, stream.id);
+    const recovery = [terminated, refresh[0], refreshed, iteratorRejected];
+    assert.deepEqual(wire.timeline.filter((entry) => recovery.includes(entry)), recovery);
+
+    const streams = wire.sent.slice(startingAt).filter((message) => message.method === "events/stream");
+    assert.deepEqual(streams, [stream]);
+  } finally {
+    await push.cancel();
+  }
+}
+
+async function verify(client, events, transport, name, fixtureOutput, http) {
+  assert.equal(client.getProtocolEra(), "modern");
+  const wire = observeTraffic(transport, http?.timeline);
+
+  const catalog = await events.list();
+  assert.deepEqual(catalog.events.map((event) => [event.name, event.delivery]), [
+    ["counter.changed", ["push"]],
+    [cursorlessType, ["push"]],
+    ["live.changed", ["poll"]],
+    ["retiring.changed", ["push"]],
+    [pollEvent, ["poll"]],
+  ]);
+  for (const descriptor of catalog.events) {
+    assert.equal(descriptor.inputSchema.properties.region["x-mcp-header"], "Region");
+  }
+
+  const pollGaps = [];
+  const poll = await events.subscribe({
+    name: pollEvent, delivery: "poll", cursor: "stale",
+    maxAgeMs: 300_000, arguments: { region }, onGap: (cursor) => pollGaps.push(cursor),
+  });
+
+  try {
+    const { value } = await within(poll[Symbol.asyncIterator]().next(), 5_000);
+    assert.equal(value.eventId, "polled");
+    assert.deepEqual(value.data, { region });
+    assert.deepEqual(pollGaps, ["before"]);
+
+    const requests = wire.sent.filter((message) =>
+      message.method === "events/poll" && message.params.name === pollEvent);
+    assert.deepEqual(requests.map((message) => message.params.cursor), ["stale", "before"]);
+
+    const stale = await wire.received.waitFor((message) => message.id === requests[0].id);
+    assert.deepEqual(stale.result, {
+      resultType: "complete", events: [], cursor: "before", truncated: true,
+      hasMore: false, nextPollMs: 1_000,
+    });
+    const resumed = await wire.received.waitFor((message) => message.id === requests[1].id);
+    assert.equal(resumed.result.cursor, "after");
+    assert.equal(resumed.result.truncated, false);
+  } finally {
+    await poll.cancel();
+  }
+
+  await verifyLivePoll(events, wire);
+
+  const gaps = [];
+  const reports = [];
+  const pushError = { code: -32603, message: "Temporary upstream failure" };
+  client.onerror = (error) => reports.push(error);
+  const options = { name: "counter.changed", delivery: "push", arguments: { region }, maxAgeMs: 300_000 };
+  const push = await events.subscribe({ ...options, cursor: "stale", onGap: (cursor) => gaps.push(cursor) });
+  const request = wire.sent.find((message) => message.method === "events/stream");
+  assert.ok(request);
+  assert.equal(request.params.cursor, "stale");
+  assert.ok(Number.isSafeInteger(request.params.maxAgeMs) && request.params.maxAgeMs >= options.maxAgeMs);
+
+  try {
+    const { value } = await push[Symbol.asyncIterator]().next();
+    assert.equal(value.eventId, "pushed");
+    assert.equal(value.cursor, "after");
+    assert.deepEqual(value.data, { region });
+    assert.deepEqual(gaps, ["before"]);
+    assert.deepEqual(reports.map((error) => error.cause?.code), [pushError.code]);
+    assert.ok(reports[0].message.includes(pushError.message));
+
+    const belongsToPush = (message) => message.params?._meta?.[subscriptionKey] === request.id;
+    await wire.received.waitFor((message) => belongsToPush(message) &&
+      message.method === "notifications/events/heartbeat");
+    const frames = wire.received.values.filter(belongsToPush);
+    assert.deepEqual(frames.slice(0, 4).map((message) => message.method), [
+      "notifications/events/active", "notifications/events/error",
+      "notifications/events/event", "notifications/events/heartbeat",
+    ]);
+    const [active, error, event, heartbeat] = frames;
+    assert.deepEqual(active.params, {
+      cursor: "before", truncated: true, heartbeatMs: 30_000, _meta: { [subscriptionKey]: request.id },
+    });
+    assert.deepEqual(error.params.error, pushError);
+    assert.equal(event.params.cursor, "after");
+    assert.equal(heartbeat.params.cursor, "caught-up");
+    assert.deepEqual(wire.sent.filter((message) => message.method === "events/stream"), [request]);
+  } finally {
+    await push.cancel();
+  }
+
+  const close = await fixtureOutput.closed.waitFor((value) => value.id === request.id, 10_000);
+  assert.equal(close.reason, name === "stdio" ? "cancelled" : "disconnected");
+
+  const liveGaps = [];
+  const liveStart = wire.received.values.length;
+  const replacement = await events.subscribe({
+    ...options, cursor: null, onGap: (cursor) => liveGaps.push(cursor),
+  });
+  const replacementRequest = wire.sent.findLast((message) => message.method === "events/stream");
+  let quotaRequest;
+  try {
+    assert.ok(replacementRequest);
+    assert.notEqual(replacementRequest.id, request.id);
+    assert.equal(replacementRequest.params.cursor ?? null, null);
+    const belongsToReplacement = (message) => message.params?._meta?.[subscriptionKey] === replacementRequest.id;
+    const iterator = replacement[Symbol.asyncIterator]();
+    const { value } = await within(iterator.next(), 5_000);
+    assert.equal(value.eventId, "live");
+    assert.equal(value.cursor, "live-after");
+    const { value: resumed } = await within(iterator.next(), 5_000);
+    assert.equal(resumed.eventId, "resumed");
+    assert.equal(resumed.cursor, "after-resume");
+    assert.deepEqual(resumed.data, { region });
+    assert.deepEqual(liveGaps, ["after-gap"]);
+    await wire.received.waitFor((message) =>
+      belongsToReplacement(message) && message.method === "notifications/events/heartbeat");
+    const frames = wire.received.values.filter(belongsToReplacement);
+    assert.deepEqual(frames.slice(0, 6).map((message) => message.method), [
+      "notifications/events/active", "notifications/events/error",
+      "notifications/events/event", "notifications/events/active",
+      "notifications/events/event", "notifications/events/heartbeat",
+    ]);
+    const [active, error, event, gap, resumedEvent, heartbeat] = frames;
+    const _meta = { [subscriptionKey]: replacementRequest.id };
+    assert.deepEqual(active.params, { cursor: "caught-up", truncated: false, heartbeatMs: 30_000, _meta });
+    assert.deepEqual(error.params.error, pushError);
+    assert.equal(event.params.eventId, value.eventId);
+    assert.deepEqual(gap.params, { cursor: "after-gap", truncated: true, heartbeatMs: 30_000, _meta });
+    assert.equal(resumedEvent.params.eventId, resumed.eventId);
+    assert.equal(heartbeat.params.cursor, resumed.cursor);
+
+    const updatedCatalog = await within(events.list(), 5_000);
+    const additions = updatedCatalog.events.filter((descriptor) => descriptor.name === addedType);
+    assert.deepEqual(additions.map((descriptor) => descriptor.delivery), [["poll"]]);
+    assert.deepEqual(updatedCatalog.events.filter((descriptor) => descriptor.name !== addedType), catalog.events);
+
+    const continuedResult = await within(client.callTool({ name: "catalog_continue", arguments: {} }), 5_000);
+    assert.equal(Boolean(continuedResult.isError), false);
+    const { value: continued } = await within(iterator.next(), 5_000);
+    assert.equal(continued.eventId, "catalog-continued");
+    assert.equal(continued.cursor, "after-catalog");
+    const continuedEvent = await wire.received.waitFor((message) =>
+      belongsToReplacement(message) && message.method === "notifications/events/event" &&
+      message.params.eventId === continued.eventId);
+    assert.equal(continuedEvent.params.cursor, continued.cursor);
+    const liveHeartbeat = await wire.received.waitFor((message) =>
+      belongsToReplacement(message) && message.method === "notifications/events/heartbeat" &&
+      message.params.cursor === continued.cursor);
+    assert.ok(wire.received.values.indexOf(liveHeartbeat) > wire.received.values.indexOf(continuedEvent));
+
+    await assert.rejects(events.subscribe({ ...options, arguments: { region: "over-quota" } }),
+      (error) => error.kind === "resourceExhausted");
+    quotaRequest = wire.sent.find((message) => message.method === "events/stream" &&
+      message.params.arguments?.region === "over-quota");
+    assert.ok(quotaRequest);
+
+    if (http) {
+      for (const [method, eventName] of [
+        ["events/poll", pollEvent], ["events/poll", "live.changed"], ["events/stream", "counter.changed"],
+      ]) {
+        const exchange = http.exchanges.find((candidate) =>
+          candidate.body.method === method && candidate.body.params.name === eventName);
+        assert.ok(exchange);
+        if (eventName === pollEvent) {
+          const nameHeader = `=?base64?${Buffer.from(pollEvent).toString("base64")}?=`;
+          assert.equal(exchange.headers.get("mcp-name"), nameHeader);
+          await verifyRefusal(http.endpoint, exchange, {
+            header: "mcp-name", mirror: `=?base64?${Buffer.from("réseau.changed").toString("base64")}?=`,
+            code: -32020, status: 400, message: "mcp-name does not match the request body",
+          });
+        } else {
+          assert.equal(exchange.headers.get("mcp-name"), eventName);
+        }
+        assert.equal(exchange.headers.get("mcp-param-region"), expectedHeader);
+        assert.equal(exchange.body.params.arguments.region, region);
+      }
+
+      const exchange = http.exchanges.find((candidate) => candidate.body.id === request.id);
+      assert.ok(exchange);
+      await verifyRefusal(http.endpoint, exchange, { mirror: "mismatched", code: -32020, status: 400 });
+      await verifyRefusal(http.endpoint, exchange, { mirror: "denied", argument: "denied", code: -32024 });
+    }
+
+    const liveFrames = wire.received.values.slice(liveStart);
+    assert.deepEqual(liveFrames.filter((message) => message.method === "notifications/events/active"), [active, gap]);
+    assert.deepEqual(liveFrames.filter((message) => belongsToReplacement(message) &&
+      message.method === "notifications/events/error"), [error]);
+    assert.equal(liveFrames.some((message) => belongsToReplacement(message) &&
+      message.method === "notifications/events/terminated"), false);
+    assert.deepEqual(liveGaps, ["after-gap"]);
+    assert.deepEqual(reports.map((error) => error.cause?.code), [pushError.code, pushError.code]);
+  } finally {
+    await replacement.cancel();
+  }
+  const replacementClose = await fixtureOutput.closed.waitFor((value) => value.id === replacementRequest.id, 10_000);
+  assert.equal(replacementClose.reason, name === "stdio" ? "cancelled" : "disconnected");
+  assert.deepEqual(wire.sent.filter((message) => message.method === "events/stream"),
+    [request, replacementRequest, quotaRequest]);
+  await verifyCursorlessPush(events, wire, fixtureOutput);
+  await verifyRemovedPush(client, events, wire, fixtureOutput);
+  if (name === "plug") await verifyPlugSubscriptionCapacity(client, events, wire, fixtureOutput, http.exchanges);
+
+  return {
+    transport: name, poll: "polled", pollGap: pollGaps[0], push: "pushed", gap: gaps[0], heartbeat: "caught-up",
+    livePoll: ["live-1", "live-2"], livePushCursor: "live-after", livePushGap: liveGaps[0],
+    addedType,
+    cursorlessPush: true, cancellation: close.reason, quota: "resourceExhausted", removedType: "notFound",
+    ...(name === "plug" && { mixedSubscriptionQuota: true }),
+    mirroredHeaders: Boolean(http),
+  };
+}
+
+async function stdio() {
+  const transport = new StdioClientTransport({
+    command: elixir, args: [fixture, "--stdio"], cwd: project, env, stderr: "pipe",
+  });
+  const output = observeStderr(transport.stderr);
+  try {
+    return await exercise(transport, "stdio", output);
+  } catch (error) {
+    process.stderr.write(output.diagnostics());
+    throw error;
+  } finally {
+    output.close();
+  }
+}
+
+async function withHttpFixture(args, check) {
+  const child = spawn(elixir, [fixture, ...args], { cwd: project, env, stdio: ["pipe", "pipe", "pipe"] });
+  const exited = once(child, "exit");
+  const lines = createInterface({ input: child.stdout });
+  const output = observeStderr(child.stderr);
+
+  return withCleanup(async () => {
+    try {
+      const { url } = await Promise.race([
+        once(lines, "line", { signal: AbortSignal.timeout(10_000) }).then(([line]) => JSON.parse(line)),
+        exited.then(([code, signal]) => { throw new Error(`Events fixture exited before readiness: ${signal ?? code}`); }),
+      ]);
+      const endpoint = new URL(url);
+      assert.equal(endpoint.hostname, "127.0.0.1");
+      return await check(endpoint, output, child, lines);
+    } catch (error) {
+      process.stderr.write(output.diagnostics());
+      throw error;
+    }
+  }, async () => {
+    child.stdin.end();
+    const timer = setTimeout(() => child.kill("SIGKILL"), 8_000);
+    try {
+      const [code, signal] = await exited;
+      assert.equal(code, 0, `Events fixture exited uncleanly: ${signal ?? code}\n${output.diagnostics()}`);
+    } finally {
+      clearTimeout(timer);
+      lines.close();
+      output.close();
+    }
+  });
+}
+
+async function http(name) {
+  const exchanges = [];
+  const timeline = [];
+  const result = await withHttpFixture([`--${name}`], (endpoint, output) => {
+    const transport = new StreamableHTTPClientTransport(endpoint, {
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        if (["events/poll", "events/stream", "subscriptions/listen"].includes(request.headers.get("mcp-method"))) {
+          const body = await request.clone().json();
+          const exchange = { headers: new Headers(request.headers), body, signal: request.signal };
+          exchanges.push(exchange);
+          if (body.method === "events/stream" && body.params.name === retiringType) {
+            request.signal.addEventListener("abort", () => timeline.push(retiringHttpAbort), { once: true });
+          }
+          const response = await fetch(input, init);
+          exchange.status = response.status;
+          exchange.contentType = response.headers.get("content-type");
+          return response;
+        }
+        return fetch(input, init);
+      },
+    });
+
+    return exercise(transport, name, output, { endpoint, exchanges, timeline });
+  });
+
+  // A fresh fixture lets a raw reader verify EOF on the retiring stream after the SDK closes its reader.
+  const retirement = exchanges.find(({ body }) => body.method === "events/stream" &&
+    body.params.name === retiringType);
+  assert.ok(retirement);
+  await withHttpFixture([`--${name}`], async (endpoint) => {
+    const response = await fetch(endpoint, {
+      method: "POST", headers: retirement.headers, body: JSON.stringify(retirement.body),
+      signal: AbortSignal.timeout(10_000),
+    });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type"), /^text\/event-stream\b/);
+    const records = (await response.text()).replace(/\r\n?/gu, "\n").split("\n\n");
+    records.pop(); // SSE dispatches only records followed by a blank line.
+    const frames = records.flatMap((frame) => {
+      const data = frame.split("\n")
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).replace(/^ /u, ""))
+        .join("\n");
+      return data ? [JSON.parse(data)] : [];
+    });
+    verifyTerminatedFrames(frames, retirement.body.id);
+  });
+  return result;
+}
+
+async function withWebhookReceiver(check, acknowledgement) {
+  const callback = "https://receiver.example.invalid/events";
+  const events = new EventsClientExtension({ webhook: { url: callback } });
+  const receive = events.createWebhookHandler();
+
+  const receiver = createServer(async (incoming, outgoing) => {
+    if (incoming.method !== "POST" || incoming.url !== "/events") {
+      outgoing.writeHead(404).end();
+      return;
+    }
+
+    try {
+      const response = await receive(new Request(callback, {
+        method: incoming.method, headers: incoming.headers,
+        body: Readable.toWeb(incoming), duplex: "half",
+      }));
+      const bytes = Buffer.from(await response.arrayBuffer());
+      if (response.ok) await acknowledgement;
+      outgoing.writeHead(response.status).end(bytes);
+    } catch (error) {
+      process.stderr.write(`Webhook receiver fixture failed: ${error.message}\n`);
+      outgoing.writeHead(500).end();
+    }
+  });
+  receiver.listen(0, "127.0.0.1");
+  await once(receiver, "listening");
+
+  return withCleanup(() => check(events, String(receiver.address().port)), async () => {
+    const closed = once(receiver, "close");
+    receiver.close();
+    receiver.closeAllConnections();
+    await closed;
+  });
+}
+
+async function webhookRoutes() {
+  let releaseAcknowledgement;
+  const acknowledgement = new Promise((resolve) => { releaseAcknowledgement = resolve; });
+  let recordGapRefresh;
+  const firstGapRefresh = new Promise((resolve) => { recordGapRefresh = resolve; });
+  let releaseGapRefresh;
+  const gapCheckpoint = new Promise((resolve) => { releaseGapRefresh = resolve; });
+  let activeSubscription;
+  let phase = "initial";
+  const checkpointReached = () => { phase = "pending"; };
+  const gapReceived = () => { phase = "gap-reported"; };
+  const acknowledge = () => {
+    phase = "acknowledged";
+    releaseAcknowledgement();
+  };
+
+  return withWebhookReceiver((events, port) => {
+    return withHttpFixture(["--webhook-routes", port], async (endpoint, _output, child, lines) => {
+      const exchanges = observe();
+      const transport = new StreamableHTTPClientTransport(endpoint, {
+        fetch: async (input, init) => {
+          const request = new Request(input, init);
+          const method = request.headers.get("mcp-method");
+          const sentPhase = phase;
+          const subscriptionRequest = method === "events/subscribe" || method === "events/unsubscribe";
+          const sentParams = subscriptionRequest ? (await request.clone().json()).params : undefined;
+          if (method === "events/subscribe" && sentPhase === "gap-reported") {
+            recordGapRefresh(sentParams?.cursor);
+            await gapCheckpoint;
+          }
+          const response = await fetch(input, init);
+          if (subscriptionRequest) {
+            exchanges.record({
+              method, sentPhase, receivedPhase: phase, name: request.headers.get("mcp-name"),
+              region: request.headers.get("mcp-param-region"),
+              statusBeforeReply: activeSubscription?.deliveryStatus,
+              sentCursor: sentParams?.cursor, status: response.status, body: await response.clone().json(),
+            });
+          }
+          return response;
+        },
+      });
+      const client = new Client({ name: "snodo-webhook-routes-check", version: "1.0.0" }, {
+        extensions: [events], versionNegotiation: { mode: { pin: protocol } },
+      });
+
+      return withCleanup(async () => {
+        await client.connect(transport, { signal: AbortSignal.timeout(10_000) });
+        return within(
+          verifyWebhookRoutes(events, exchanges, child.stdin, lines, {
+            checkpointReached, acknowledge, gapReceived, firstGapRefresh, releaseGapRefresh,
+            observeSubscription: (subscription) => { activeSubscription = subscription; },
+          }), 20_000,
+        );
+      }, () => {
+        acknowledge();
+        releaseGapRefresh();
+        return client.close();
+      });
+    });
+  }, acknowledgement);
+}
+
+async function verifyWebhookRoutes(
+  events, exchanges, fixtureInput, fixtureLines,
+  { checkpointReached, acknowledge, gapReceived, firstGapRefresh, releaseGapRefresh, observeSubscription },
+) {
+  const name = "counter.changed";
+  const gaps = observe();
+  const listed = (await events.list()).events;
+  assert.deepEqual(listed.map((event) => [event.name, event.delivery]), [[name, ["webhook"]]]);
+
+  const subscription = await events.subscribe({
+    name, delivery: "webhook", arguments: { region }, cursor: "before",
+    onGap: (cursor) => {
+      gapReceived();
+      gaps.record(cursor);
+    },
+  });
+  observeSubscription(subscription);
+  const { continuation } = await withCleanup(async () => {
+    assert.equal(subscription.deliveryMode, "webhook");
+    assert.equal(subscription.cursor, "before");
+    const initial = await exchanges.waitFor((item) => item.method === "events/subscribe");
+    assert.equal(initial.body.result.cursor, "before");
+    assert.equal(initial.body.result.deliveryStatus, undefined);
+
+    const checkpoint = once(fixtureLines, "line", { signal: AbortSignal.timeout(4_000) })
+      .then(([line]) => JSON.parse(line));
+    const iterator = subscription[Symbol.asyncIterator]();
+    const delivered = iterator.next();
+    fixtureInput.write("emit\n");
+    const [source, { value }] = await Promise.all([checkpoint, delivered]);
+    assert.equal(source.webhook_checkpoint, "after");
+    assert.equal(value.eventId, "webhook-event");
+    assert.equal(value.cursor, "before");
+    assert.deepEqual(value.data, { region });
+
+    checkpointReached();
+    const pending = await exchanges.waitFor((item) =>
+      item.method === "events/subscribe" && item.sentPhase === "pending", 4_000);
+    assert.equal(pending.body.result.id, initial.body.result.id);
+    assert.equal(pending.body.result.cursor, "before");
+    assert.deepEqual(pending.body.result.deliveryStatus, {
+      active: true, lastDeliveryAt: null, lastError: null,
+    });
+
+    acknowledge();
+    const refreshed = await exchanges.waitFor((item) =>
+      item.method === "events/subscribe" && item.sentPhase === "acknowledged" &&
+      item.body.result?.cursor === "after");
+    assert.equal(refreshed.body.result.id, initial.body.result.id);
+    assert.ok(Date.parse(refreshed.body.result.refreshBefore) > Date.parse(initial.body.result.refreshBefore));
+    const status = refreshed.body.result.deliveryStatus;
+    assert.equal(status.active, true);
+    assert.ok(Number.isFinite(Date.parse(status.lastDeliveryAt)));
+    assert.equal(status.lastError, null);
+
+    // A fresh request means the SDK accepted the preceding refresh result.
+    const known = new Set(exchanges.values);
+    await exchanges.waitFor((item) => item.method === "events/subscribe" && !known.has(item));
+    assert.deepEqual(subscription.deliveryStatus, status);
+
+    for (const item of exchanges.values) {
+      if (item.method === "events/subscribe" && item.receivedPhase !== "acknowledged") {
+        assert.equal(item.body.result.id, initial.body.result.id);
+        assert.equal(item.body.result.cursor, "before");
+      }
+    }
+
+    fixtureInput.write("arm-gap\n");
+    const armed = await exchanges.waitFor((item) =>
+      item.method === "events/subscribe" && Date.parse(item.body.result?.refreshBefore) - Date.now() > 6_000);
+    const acceptSignal = AbortSignal.timeout(4_000);
+    while (subscription.deliveryStatus === armed.statusBeforeReply) {
+      await delay(5, undefined, { signal: acceptSignal });
+    }
+    // The pinned SDK refreshes at 75% of the eight-second grant. Deliver
+    // the gap inside that window with the last refresh already applied.
+    const gapTimeout = Math.max(1, Math.min(4_000, Date.parse(armed.body.result.refreshBefore) - Date.now() - 2_000));
+    const gapAcknowledged = once(fixtureLines, "line", { signal: AbortSignal.timeout(gapTimeout) })
+      .then(([line]) => JSON.parse(line));
+    const gapReported = gaps.waitFor((cursor) => cursor === "after-gap", gapTimeout).catch((error) => {
+      throw new Error("Webhook gap was not reported through onGap", { cause: error });
+    });
+    fixtureInput.write("gap\n");
+    const [gapReply] = await Promise.all([gapAcknowledged, gapReported]);
+    assert.deepEqual(gapReply, { webhook_gap: "after-gap" });
+    assert.deepEqual(gaps.values, ["after-gap"]);
+
+    // Inspect both cursors before the server can reply with the new checkpoint.
+    assert.equal(await within(firstGapRefresh, 8_000), "after-gap");
+    // The public cursor stays behind while the consumer holds the first event.
+    assert.equal(subscription.cursor, "before");
+    const continuation = iterator.next();
+    // Observe both outcomes while the fixture releases the held refresh.
+    continuation.catch(() => {});
+    assert.equal(subscription.cursor, "after-gap");
+
+    const gapCheckpoint = once(fixtureLines, "line", { signal: AbortSignal.timeout(4_000) })
+      .then(([line]) => JSON.parse(line));
+    fixtureInput.write("checkpoint\n");
+    assert.deepEqual(await gapCheckpoint, { webhook_checkpoint: "after-gap" });
+    releaseGapRefresh();
+
+    const afterGap = await exchanges.waitFor((item) =>
+      item.method === "events/subscribe" && item.sentPhase === "gap-reported");
+    assert.equal(afterGap.sentCursor, "after-gap");
+    assert.equal(afterGap.body.result.id, initial.body.result.id);
+    assert.equal(afterGap.body.result.cursor, "after-gap");
+    assert.equal(afterGap.body.result.truncated, false);
+    return { continuation };
+  }, () => {
+    acknowledge();
+    releaseGapRefresh();
+    return subscription.cancel();
+  });
+
+  assert.equal((await within(continuation, 4_000)).done, true);
+  const removed = await exchanges.waitFor((item) => item.method === "events/unsubscribe");
+  assert.ok(removed.body.result);
+  for (const exchange of exchanges.values) {
+    assert.equal(exchange.status, 200);
+    assert.equal(exchange.name, name);
+    assert.equal(exchange.region, expectedHeader);
+  }
+
+  return { transport: "http", event: "webhook-event", pendingCursor: "before", refreshCursor: "after", gapCursor: "after-gap", deliveryStatus: true, unsubscribed: true };
+}
+
+async function webhook() {
+  const { stdout } = await promisify(execFile)(elixir, [fixture, "--webhook"], {
+    cwd: project, env, timeout: 10_000,
+  });
+  const sample = JSON.parse(stdout);
+  const { event, retry, gap, terminated, verification } = sample.attempts;
+  const request = (attempt) => new Request("https://receiver.example.invalid/events", attempt);
+  const known = (secret) => ({
+    forSubscription: (id) => id === sample.subscription_id ? [secret] : undefined,
+    pending: () => [],
+  });
+
+  const delivered = await verifyWebhookRequest(request(event), known(sample.current));
+  assert.equal(delivered.kind, "event");
+  assert.equal(delivered.subscriptionId, sample.subscription_id);
+  assert.equal(delivered.webhookId, event.headers["webhook-id"]);
+  assert.equal(delivered.event.eventId, "webhook-event");
+  assert.deepEqual(delivered.event.data, { region });
+
+  // The same signed attempt verifies with either key during rotation.
+  assert.equal((await verifyWebhookRequest(request(event), known(sample.previous))).kind, "event");
+
+  assert.equal(retry.body, event.body);
+  assert.equal(retry.headers["webhook-id"], event.headers["webhook-id"]);
+  assert.notEqual(retry.headers["webhook-timestamp"], event.headers["webhook-timestamp"]);
+  assert.notEqual(retry.headers["webhook-signature"], event.headers["webhook-signature"]);
+  assert.equal((await verifyWebhookRequest(request(retry), known(sample.current))).kind, "event");
+
+  const verifiedGap = await verifyWebhookRequest(request(gap), known(sample.current));
+  assert.equal(verifiedGap.kind, "gap");
+  assert.equal(verifiedGap.cursor, "new-position");
+
+  const verifiedTermination = await verifyWebhookRequest(request(terminated), known(sample.current));
+  assert.equal(verifiedTermination.kind, "terminated");
+  assert.equal(verifiedTermination.error.code ?? verifiedTermination.error.protocolError?.code, -32024);
+
+  const challenge = await verifyWebhookRequest(request(verification), {
+    forSubscription: () => undefined,
+    pending: () => [sample.current],
+  });
+  assert.equal(challenge.kind, "verification");
+  assert.deepEqual(await challenge.response.json(), { challenge: "fixture-nonce" });
+
+  const modified = { ...event, body: event.body + " " };
+  const refused = await verifyWebhookRequest(request(modified), known(sample.current));
+  assert.equal(refused.kind, "rejected");
+  assert.equal(refused.response.status, 401);
+
+  return { event: delivered.kind, retry: true, rotation: true, gap: true, terminated: true, verification: true };
+}
+
+async function webhookTermination() {
+  return withWebhookReceiver((events, port) =>
+    withHttpFixture(["--webhook-termination", port], async (endpoint, _output, child, lines) => {
+      const exchanges = [];
+      const transport = new StreamableHTTPClientTransport(endpoint, {
+        fetch: async (input, init) => {
+          const request = new Request(input, init);
+          const method = request.headers.get("mcp-method");
+          if (method !== "events/subscribe" && method !== "events/unsubscribe") {
+            return fetch(input, init);
+          }
+          const exchange = { method };
+          exchanges.push(exchange);
+          const response = await fetch(input, init);
+          exchange.body = await response.clone().json();
+          return response;
+        },
+      });
+      const client = new Client({ name: "snodo-webhook-termination-check", version: "1.0.0" }, {
+        extensions: [events], versionNegotiation: { mode: { pin: protocol } },
+      });
+      const options = {
+        name: "counter.changed", delivery: "webhook", arguments: { region }, cursor: "before",
+      };
+
+      return withCleanup(async () => {
+        await client.connect(transport, { signal: AbortSignal.timeout(10_000) });
+        const subscription = await within(events.subscribe(options), 5_000);
+        await withCleanup(async () => {
+          assert.equal(subscription.deliveryMode, "webhook");
+          const { id, refreshBefore } = exchanges[0].body.result;
+          const refreshDeadline = Date.parse(refreshBefore);
+          assert.ok(Number.isFinite(refreshDeadline));
+          const removed = once(lines, "line", { signal: AbortSignal.timeout(4_000) })
+            .then(([line]) => JSON.parse(line));
+          const ended = assert.rejects(within(subscription[Symbol.asyncIterator]().next(), 4_000),
+            (error) => error.kind === "forbidden" && error.data?.reason === "fixture retired access");
+          child.stdin.write("terminate\n");
+          const [result] = await Promise.all([removed, ended]);
+          assert.deepEqual(result, { webhook_terminated: id });
+
+          // Wait inside the subscription scope so cleanup cannot stop a retained refresh timer.
+          await delay(Math.max(0, refreshDeadline - Date.now()));
+          assert.deepEqual(exchanges.map(({ method }) => method), ["events/subscribe"]);
+        }, () => subscription.cancel());
+
+        assert.deepEqual(exchanges.map(({ method }) => method), ["events/subscribe"]);
+        await assert.rejects(within(events.subscribe(options), 4_000),
+          (error) => error.kind === "forbidden");
+        assert.deepEqual(exchanges.map(({ method }) => method), ["events/subscribe", "events/subscribe"]);
+        return { transport: "http", terminated: "forbidden", freshSubscribe: "forbidden" };
+      }, () => client.close());
+    }));
+}
+
+const args = process.argv.slice(2);
+const modes = ["stdio", "http", "plug", "webhook", "webhook-routes", "webhook-termination"];
+assert.ok(args.length === 0 || (args.length === 1 && modes.some((mode) => args[0] === `--${mode}`)),
+  `usage: npm run check:events -- [${modes.map((mode) => `--${mode}`).join("|")}]`);
+const selected = args.length === 0 ? modes : [args[0].slice(2)];
+const results = { events: [] };
+for (const mode of selected) {
+  if (mode === "webhook") results.webhookMessages = await webhook();
+  else if (mode === "webhook-routes") results.webhookRoutes = await webhookRoutes();
+  else if (mode === "webhook-termination") results.webhookTermination = await webhookTermination();
+  else results.events.push(await (mode === "stdio" ? stdio() : http(mode)));
+}
+process.stdout.write(JSON.stringify(results) + "\n");

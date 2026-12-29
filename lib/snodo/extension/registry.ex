@@ -5,8 +5,9 @@ defmodule Snodo.Extension.Registry do
   Registration rejects collisions against the complete core catalog for an
   exact protocol revision, including unsupported and MRTR-only method names.
   Installation, advertisement, and peer negotiation are separate. Extension
-  routes require negotiation; advertised compatible middleware can observe an
-  unnegotiated request and enforce policy before core execution.
+  routes require negotiation by default. A method can accept an omitted
+  client declaration when the server advertises the extension. Advertised
+  compatible middleware can enforce policy before core execution.
   """
 
   alias Snodo.Context
@@ -32,6 +33,7 @@ defmodule Snodo.Extension.Registry do
     shape_error: 2
   ]
 
+  @initialize_core_capabilities ~w(tools prompts resources completions logging experimental extensions)
   @extension_id ~r/^(?:(?:[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?)(?:\.(?:[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?))*\/)(?:[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)$/
 
   @type extension_options :: keyword() | map()
@@ -45,11 +47,25 @@ defmodule Snodo.Extension.Registry do
           routes: %{optional({String.t(), String.t()}) => Route.t()},
           versions_by_id: %{optional(String.t()) => MapSet.t(String.t())},
           options_by_id: %{optional(String.t()) => extension_options()},
+          initialize_capabilities: %{
+            optional(String.t()) => %{
+              name: String.t(),
+              settings: map(),
+              tool_parameter: String.t() | nil
+            }
+          },
           ordered_ids: [String.t()]
         }
 
-  @enforce_keys [:by_id, :routes, :versions_by_id, :options_by_id, :ordered_ids]
-  defstruct [:by_id, :routes, :versions_by_id, :options_by_id, :ordered_ids]
+  @enforce_keys [
+    :by_id,
+    :routes,
+    :versions_by_id,
+    :options_by_id,
+    :initialize_capabilities,
+    :ordered_ids
+  ]
+  defstruct @enforce_keys
 
   @doc false
   @spec new([entry()], ProtocolRegistry.t()) :: t()
@@ -67,6 +83,7 @@ defmodule Snodo.Extension.Registry do
       routes: %{},
       versions_by_id: %{},
       options_by_id: %{},
+      initialize_capabilities: %{},
       ordered_ids: []
     }
   end
@@ -86,10 +103,20 @@ defmodule Snodo.Extension.Registry do
   @spec default_advertisement(t()) :: %{optional(String.t()) => map()}
   def default_advertisement(%__MODULE__{} = registry) do
     Map.new(registry.ordered_ids, fn id ->
-      module = Map.fetch!(registry.by_id, id)
-      options = Map.fetch!(registry.options_by_id, id)
-      {id, server_settings(module, options)}
+      {id, default_settings(registry, id)}
     end)
+  end
+
+  defp default_settings(registry, id) do
+    case registry.initialize_capabilities do
+      %{^id => %{settings: settings}} ->
+        settings
+
+      _other ->
+        module = Map.fetch!(registry.by_id, id)
+        options = Map.fetch!(registry.options_by_id, id)
+        server_settings(module, options)
+    end
   end
 
   defp server_settings(Snodo.Extension.Declared, settings), do: settings
@@ -121,13 +148,28 @@ defmodule Snodo.Extension.Registry do
   end
 
   @doc false
-  @spec validate_advertisement!(t(), map()) :: :ok
-  def validate_advertisement!(%__MODULE__{} = registry, capabilities) when is_map(capabilities) do
+  @spec validate_advertisement!(t(), map(), boolean()) :: :ok
+  def validate_advertisement!(%__MODULE__{} = registry, capabilities, subscription_source?)
+      when is_map(capabilities) and is_boolean(subscription_source?) do
     advertised = Map.get(capabilities, "extensions", %{})
 
-    case Enum.find(Map.keys(advertised), &(not Map.has_key?(registry.by_id, &1))) do
-      nil -> :ok
-      id -> raise ArgumentError, "server advertises unregistered extension #{inspect(id)}"
+    Enum.each(advertised, fn {id, settings} ->
+      case Map.fetch(registry.by_id, id) do
+        {:ok, module} ->
+          projected = get_in(registry.initialize_capabilities, [id, :settings]) || settings
+          validate_subscription_settings!(module, [settings, projected], subscription_source?)
+
+        :error ->
+          raise ArgumentError, "server advertises unregistered extension #{inspect(id)}"
+      end
+    end)
+  end
+
+  defp validate_subscription_settings!(module, settings_maps, subscription_source?) do
+    if function_exported?(module, :validate_subscription_settings!, 2) do
+      Enum.each(Enum.uniq(settings_maps), fn settings ->
+        :ok = module.validate_subscription_settings!(settings, subscription_source?)
+      end)
     end
   end
 
@@ -311,6 +353,63 @@ defmodule Snodo.Extension.Registry do
     end)
   end
 
+  @core_subscription_fields ~w(toolsListChanged promptsListChanged resourcesListChanged resourceSubscriptions)
+
+  @doc false
+  def session_subscription_filters(%__MODULE__{} = registry, %Context{} = context) do
+    registry
+    |> subscription_modules(
+      context.protocol_version,
+      context.server_capabilities,
+      :session_subscription_filter,
+      1
+    )
+    |> Enum.reduce_while({:ok, %{}, context}, fn {id, module}, {:ok, requested, context} ->
+      collect_session_filter(registry, id, module, requested, context)
+    end)
+  end
+
+  defp collect_session_filter(registry, id, module, requested, context) do
+    extension_context =
+      put_in(context.extension_options[id], Map.fetch!(registry.options_by_id, id))
+
+    with {:ok, filter} <-
+           safe_callback(
+             module,
+             :session_subscription_filter,
+             [extension_context],
+             &normalize_session_filter/1
+           ),
+         {:ok, merged} <- merge_subscription_contribution(requested, filter, id) do
+      context =
+        if map_size(filter) > 0,
+          do: put_in(extension_context.extensions[id], %{}),
+          else: context
+
+      {:cont, {:ok, merged, context}}
+    else
+      {:error, %Error{} = error} -> {:halt, {:error, error}}
+    end
+  end
+
+  defp normalize_session_filter({:ok, filter}) do
+    cond do
+      not SubscriptionFilter.valid?(filter) ->
+        {:error, Error.internal("Extension returned a non-JSON session filter")}
+
+      map_size(Map.take(filter, @core_subscription_fields)) > 0 ->
+        {:error, Error.internal("Extension requested a core subscription field")}
+
+      true ->
+        {:ok, filter}
+    end
+  end
+
+  defp normalize_session_filter({:error, %Error{}} = error), do: error
+
+  defp normalize_session_filter(other),
+    do: {:error, Error.internal("Extension returned an invalid session filter", other)}
+
   @doc "Shapes a protocol-neutral event through its negotiated owning extension."
   @spec shape_subscription_event(
           t(),
@@ -388,6 +487,111 @@ defmodule Snodo.Extension.Registry do
     end
   end
 
+  @doc false
+  @spec project_initialize_capabilities(t(), map()) :: map()
+  def project_initialize_capabilities(%__MODULE__{} = registry, capabilities) do
+    Enum.reduce(registry.initialize_capabilities, capabilities, &project_initialize_capability/2)
+  end
+
+  defp project_initialize_capability(
+         {id, %{name: name, settings: settings}},
+         %{"extensions" => extensions} = caps
+       )
+       when is_map_key(extensions, id) do
+    remaining = Map.delete(extensions, id)
+
+    caps =
+      if map_size(remaining) == 0,
+        do: Map.delete(caps, "extensions"),
+        else: Map.put(caps, "extensions", remaining)
+
+    Map.put(caps, name, settings)
+  end
+
+  defp project_initialize_capability(_capability, caps), do: caps
+
+  @doc false
+  @spec initialize_tool_owner(t(), String.t(), map(), String.t()) :: module() | nil
+  def initialize_tool_owner(registry, "2025-11-25", capabilities, parameter) do
+    registry
+    |> initialize_tool_adapters(capabilities)
+    |> Enum.find_value(fn
+      {_id, module, ^parameter} -> module
+      _other -> nil
+    end)
+  end
+
+  def initialize_tool_owner(_registry, _version, _capabilities, _parameter), do: nil
+
+  @doc false
+  @spec project_initialize_tools(t(), map(), Context.t()) :: map()
+  def project_initialize_tools(registry, %{"tools" => tools} = result, %Context{} = context) do
+    adapters = initialize_tool_adapters(registry, context.server_capabilities)
+
+    case adapters do
+      [] ->
+        result
+
+      adapters ->
+        tools = Enum.map(tools, &project_initialize_tool(registry, adapters, &1))
+        %{result | "tools" => tools}
+    end
+  end
+
+  defp project_initialize_tool(registry, adapters, %{"name" => name} = tool) do
+    Enum.reduce(adapters, tool, fn {id, module, _parameter}, definition ->
+      fields = module.initialize_tool_fields(name, Map.fetch!(registry.options_by_id, id))
+      Map.merge(fields, definition)
+    end)
+  end
+
+  defp initialize_tool_adapters(registry, capabilities) do
+    advertised = Map.get(capabilities, "extensions", %{})
+
+    for id <- registry.ordered_ids,
+        Map.has_key?(advertised, id),
+        %{tool_parameter: parameter} when is_binary(parameter) <-
+          [Map.get(registry.initialize_capabilities, id)],
+        do: {id, Map.fetch!(registry.by_id, id), parameter}
+  end
+
+  @doc false
+  @spec shape_initialize_tool_result(t(), Result.t(), Context.t(), String.t()) ::
+          {:ok, map()} | {:error, Error.t()} | :unhandled
+  def shape_initialize_tool_result(registry, result, %Context{} = context, parameter) do
+    owner =
+      initialize_tool_owner(
+        registry,
+        context.protocol_version,
+        context.server_capabilities,
+        parameter
+      )
+
+    case owner do
+      nil ->
+        :unhandled
+
+      module ->
+        safe_callback(
+          module,
+          :shape_initialize_tool_result,
+          [result, context],
+          &normalize_initialize_tool_result/1
+        )
+    end
+  end
+
+  defp normalize_initialize_tool_result({:ok, value}) when is_map(value) do
+    if JSONValue.valid?(value),
+      do: {:ok, value},
+      else: {:error, Error.internal("Initialize tool adapter returned a non-JSON result")}
+  end
+
+  defp normalize_initialize_tool_result({:error, %Error{}} = error), do: error
+
+  defp normalize_initialize_tool_result(_other),
+    do: {:error, Error.internal("Initialize tool adapter returned an invalid result")}
+
   # A declared extension has no methods: it is advertised with its server
   # settings, negotiates to the client's settings, and applies to every
   # enabled protocol version.
@@ -433,9 +637,12 @@ defmodule Snodo.Extension.Registry do
             "extension #{inspect(id)} must declare at least one Snodo.Extension.Method"
     end
 
+    initialize_capabilities = initialize_capabilities!(registry, extension, id, methods, options)
+
     registry = %{
       registry
-      | by_id: Map.put(registry.by_id, id, extension),
+      | initialize_capabilities: initialize_capabilities,
+        by_id: Map.put(registry.by_id, id, extension),
         options_by_id: Map.put(registry.options_by_id, id, options),
         ordered_ids: registry.ordered_ids ++ [id]
     }
@@ -443,6 +650,55 @@ defmodule Snodo.Extension.Registry do
     Enum.reduce(methods, registry, fn method, acc ->
       register_method(acc, id, extension, method, protocol_registry)
     end)
+  end
+
+  defp initialize_capabilities!(registry, extension, id, methods, options) do
+    capabilities = registry.initialize_capabilities
+
+    if function_exported?(extension, :initialize_capability_name, 0) do
+      name = extension.initialize_capability_name()
+      taken? = Enum.any?(capabilities, fn {_id, entry} -> entry.name == name end)
+
+      unless is_binary(name) and name != "" and String.valid?(name) and
+               name not in @initialize_core_capabilities and not taken? and
+               Enum.all?(methods, &(&1.protocol_version == "2025-11-25")) do
+        raise ArgumentError,
+              "extension #{inspect(id)} must declare a unique initialize capability for 2025-11-25"
+      end
+
+      settings = server_settings(extension, options)
+      parameter = initialize_tool_parameter!(capabilities, extension, settings)
+      Map.put(capabilities, id, %{name: name, settings: settings, tool_parameter: parameter})
+    else
+      capabilities
+    end
+  end
+
+  defp initialize_tool_parameter!(capabilities, extension, settings) do
+    if function_exported?(extension, :initialize_tool_parameter, 1) do
+      validate_initialize_tool_parameter!(
+        extension.initialize_tool_parameter(settings),
+        capabilities,
+        extension
+      )
+    end
+  end
+
+  defp validate_initialize_tool_parameter!(nil, _capabilities, _extension), do: nil
+
+  defp validate_initialize_tool_parameter!(parameter, capabilities, extension) do
+    taken? = Enum.any?(capabilities, fn {_id, entry} -> entry.tool_parameter == parameter end)
+    callbacks = [around_dispatch: 4, initialize_tool_fields: 2, shape_initialize_tool_result: 2]
+
+    unless parameter == "task" and not taken? and
+             Enum.all?(callbacks, fn {name, arity} ->
+               function_exported?(extension, name, arity)
+             end) do
+      raise ArgumentError,
+            "extension #{inspect(extension)} must be the sole initialize adapter for the tools/call task parameter and define its callbacks"
+    end
+
+    parameter
   end
 
   defp register_method(registry, id, extension, %Method{} = method, protocol_registry) do
@@ -488,7 +744,8 @@ defmodule Snodo.Extension.Registry do
   end
 
   defp resolve_route(registry, route, envelope, context) do
-    if Map.has_key?(context.extensions, route.extension_id) do
+    if Map.has_key?(context.extensions, route.extension_id) or
+         admits_undeclared_client?(route, context) do
       case Inspector.inspect_method(route.method.rule, envelope, :client_to_server) do
         :ok -> {:ok, route}
         {:error, %Error{} = error} -> {:error, error}
@@ -496,6 +753,12 @@ defmodule Snodo.Extension.Registry do
     else
       missing_capability_error(registry, route, envelope.method, context)
     end
+  end
+
+  defp admits_undeclared_client?(%Route{method: method, extension_id: id}, context) do
+    method.client_capability == :optional and
+      advertised?(context.server_capabilities, id) and
+      not advertised?(context.client_capabilities, id)
   end
 
   defp missing_capability_error(registry, route, method, context) do
@@ -621,6 +884,8 @@ defmodule Snodo.Extension.Registry do
       else: {:error, Error.internal("Extension shaped a non-JSON subscription event")}
   end
 
+  defp normalize_subscription_event(:drop), do: :drop
+
   defp normalize_subscription_event(other) do
     {:error, Error.internal("Extension shaped an invalid subscription event", other)}
   end
@@ -694,7 +959,8 @@ defmodule Snodo.Extension.Registry do
     filter? = function_exported?(module, :subscription_filter, 2)
     shaper? = function_exported?(module, :shape_subscription_event, 3)
 
-    if filter? != shaper? do
+    if filter? != shaper? or
+         (function_exported?(module, :session_subscription_filter, 1) and not filter?) do
       raise ArgumentError,
             "extension module #{inspect(module)} must export both subscription_filter/2 and shape_subscription_event/3"
     end

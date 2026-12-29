@@ -1,0 +1,259 @@
+defmodule Snodo.Extensions.Events.WebhookSubscriptionTest do
+  use ExUnit.Case, async: true
+
+  alias Snodo.Extensions.Events.Webhook.{Message, SubscriptionKey, SubscriptionStore}
+
+  @url "https://subscriber.example/hooks/mcp"
+  @name "counter.changed"
+  @unix_start 1_798_319_600_000
+
+  test "derived keys compare canonical arguments and retain the exact URL and principal" do
+    assert {:ok, first} =
+             SubscriptionKey.new("alice", @url, @name, %{
+               "labels" => %{"region" => "east", "priority" => 1},
+               "weights" => [2, 3.5]
+             })
+
+    assert {:ok, equivalent} =
+             SubscriptionKey.new("alice", @url, @name, %{
+               "weights" => [2.0, 3.5],
+               "labels" => %{"priority" => 1.0, "region" => "east"}
+             })
+
+    assert first.id == equivalent.id
+    assert first.id =~ ~r/\Asub_[A-Za-z0-9_-]+\z/
+
+    for {principal, url, name, arguments} <- [
+          {"bob", @url, @name, first.arguments},
+          {"alice", @url <> "?", @name, first.arguments},
+          {"alice", @url, "counter.reset", first.arguments},
+          {"alice", @url, @name, %{first.arguments | "weights" => [3.5, 2]}}
+        ] do
+      assert {:ok, distinct} = SubscriptionKey.new(principal, url, name, arguments)
+      refute distinct.id == first.id
+    end
+  end
+
+  test "identity requires a principal, an HTTPS endpoint, and bounded JSON arguments" do
+    for url <- [
+          "http://subscriber.example/hooks",
+          "https:///hooks",
+          "https://user@subscriber.example/hooks",
+          "https://subscriber.example/hooks#local",
+          "https://subscriber.example:65536/hooks"
+        ] do
+      assert {:error, :invalid_key} = SubscriptionKey.new("alice", url, @name)
+    end
+
+    assert {:error, :invalid_key} = SubscriptionKey.new(nil, @url, @name)
+    assert {:error, :invalid_key} = SubscriptionKey.new("alice", @url, "")
+    assert {:error, :invalid_key} = SubscriptionKey.new("alice", @url, @name, %{region: "east"})
+
+    assert {:error, :invalid_key} =
+             SubscriptionKey.new("alice", @url, @name, %{"items" => [1 | 2]})
+
+    assert {:error, :key_too_large} =
+             SubscriptionKey.new("alice", @url, @name, %{"value" => String.duplicate("a", 16_384)})
+  end
+
+  test "rejects imprecise integer and exponent forms beyond the safe numeric boundary" do
+    args = fn spelling -> JSON.decode!("{\"value\":#{spelling}}") end
+
+    assert {:ok, integer} =
+             SubscriptionKey.new("alice", @url, @name, args.("9007199254740991"))
+
+    assert {:ok, exponent} =
+             SubscriptionKey.new("alice", @url, @name, args.("9007199254740991e0"))
+
+    assert integer.id == exponent.id
+
+    for number <- ["100000000000000000000000", "1e23", "-9007199254740992"] do
+      assert {:error, :invalid_key} = SubscriptionKey.new("alice", @url, @name, args.(number))
+    end
+  end
+
+  test "canonicalizes numeric arguments by decoded binary64 value" do
+    assert {:ok, integer} =
+             SubscriptionKey.new("alice", @url, @name, %{"value" => 9_007_199_254_740_990})
+
+    assert {:ok, rounded} =
+             SubscriptionKey.new(
+               "alice",
+               @url,
+               @name,
+               JSON.decode!("{\"value\":9007199254740990.5}")
+             )
+
+    assert integer.id == rounded.id
+  end
+
+  test "retains compact strings and keeps callback details out of diagnostics" do
+    {store, _clock} = store()
+    padding = String.duplicate("x", 32_768)
+    principal = sub_binary(String.duplicate("p", 80), padding)
+    url = sub_binary(@url <> "/" <> String.duplicate("u", 80), padding)
+    arg = sub_binary(String.duplicate("a", 80), padding)
+    secret = sub_binary("whsec_" <> Base.encode64(:binary.copy(<<9>>, 64)), padding)
+    assert :binary.referenced_byte_size(url) > byte_size(url)
+
+    assert {:ok, key} = SubscriptionKey.new(principal, url, @name, %{arg => [arg]})
+    assert {:ok, :created, record} = SubscriptionStore.put_verified(store, key, secret)
+    assert [{arg_key, [arg_value]}] = Map.to_list(record.key.arguments)
+
+    for retained <- [record.key.principal, record.key.url, arg_key, arg_value, record.secret] do
+      assert :binary.referenced_byte_size(retained) == byte_size(retained)
+    end
+
+    diagnostics = inspect(:sys.get_status(store))
+
+    for sensitive <- [principal, url, arg, secret] do
+      refute diagnostics =~ sensitive
+    end
+  end
+
+  test "refreshes one lease without permitting another principal to read or delete it" do
+    {store, clock} = store()
+    assert {:ok, alice} = SubscriptionKey.new("alice", @url, @name, %{"priority" => 1})
+    assert {:ok, refresh_key} = SubscriptionKey.new("alice", @url, @name, %{"priority" => 1.0})
+    bob = key("bob")
+    initial_secret = secret(7)
+
+    assert {:ok, :created, created} =
+             SubscriptionStore.put_verified(store, alice, initial_secret, 0)
+
+    assert DateTime.to_unix(created.refresh_before, :millisecond) == @unix_start + 60_000
+    assert :not_found = SubscriptionStore.get(store, bob)
+    assert :not_found = SubscriptionStore.delete(store, %{bob | id: alice.id})
+    assert :not_found = SubscriptionStore.get(store, %{bob | id: alice.id})
+
+    advance(clock, 5)
+
+    assert {:ok, :refreshed, refreshed} =
+             SubscriptionStore.put_verified(store, refresh_key, initial_secret)
+
+    assert refreshed.key.id == created.key.id
+    assert refreshed.key.arguments === created.key.arguments
+    assert DateTime.to_unix(refreshed.refresh_before, :millisecond) == @unix_start + 3_600_005
+    assert {:ok, ^refreshed} = SubscriptionStore.get(store, alice)
+    assert {:ok, ^refreshed} = SubscriptionStore.delete(store, alice)
+    assert :not_found = SubscriptionStore.get(store, alice)
+  end
+
+  test "rotates signing secrets for five minutes without extending the grace on ordinary refresh" do
+    {store, clock} = store()
+    key = key()
+    first = secret(7)
+    next = secret(11)
+    assert {:ok, :created, original} = SubscriptionStore.put_verified(store, key, first)
+    assert {:ok, :refreshed, rotated} = SubscriptionStore.put_verified(store, key, next)
+
+    assert {:ok, message} = Message.new(key.id, %{"type" => "gap", "cursor" => nil})
+
+    assert {:ok, signed} = SubscriptionStore.sign(store, original, message)
+    assert [_new_signature, _previous_signature] = signatures(signed)
+
+    refute inspect(rotated) =~ first
+    refute inspect(rotated) =~ next
+    refute inspect(rotated) =~ @url
+
+    advance(clock, 299_999)
+    assert {:ok, :refreshed, _record} = SubscriptionStore.put_verified(store, key, next)
+    assert {:ok, signed} = SubscriptionStore.sign(store, original, message)
+    assert [_new_signature, _previous_signature] = signatures(signed)
+
+    advance(clock, 1)
+    assert {:ok, signed} = SubscriptionStore.sign(store, original, message)
+    assert [_new_signature] = signatures(signed)
+  end
+
+  test "treats expiry as absence and frees capacity for a different key" do
+    {store, clock} = store(limit: 1)
+    first = key("alice")
+    second = key("bob")
+    secret = secret(7)
+
+    assert {:ok, :created, original} =
+             SubscriptionStore.put_verified(store, first, secret, 60_000)
+
+    assert {:error, :subscription_limit} = SubscriptionStore.put_verified(store, second, secret)
+
+    assert {:ok, :refreshed, _record} =
+             SubscriptionStore.put_verified(store, first, secret, 60_000)
+
+    advance(clock, 60_000)
+    assert {:ok, message} = Message.new(first.id, %{"type" => "gap", "cursor" => nil})
+    assert {:ok, :created, _record} = SubscriptionStore.put_verified(store, second, secret, 0)
+    assert :not_found = SubscriptionStore.sign(store, original, message)
+    assert :not_found = SubscriptionStore.get(store, first)
+    assert :not_found = SubscriptionStore.delete(store, first)
+
+    advance(clock, 60_000)
+    assert :not_found = SubscriptionStore.delete(store, second)
+    assert {:ok, :created, replacement} = SubscriptionStore.put_verified(store, first, secret)
+    assert replacement.key.id == first.id
+    assert :not_found = SubscriptionStore.sign(store, original, message)
+    assert {:ok, signed} = SubscriptionStore.sign(store, replacement, message)
+    assert [_current_secret] = signatures(signed)
+
+    assert {:ok, other_message} = Message.new(second.id, %{"type" => "gap", "cursor" => nil})
+
+    assert {:error, :invalid_subscription_id} =
+             SubscriptionStore.sign(store, replacement, other_message)
+  end
+
+  test "invalid refresh parameters leave the live lease intact" do
+    {store, _clock} = store()
+    key = key()
+    assert {:ok, :created, live} = SubscriptionStore.put_verified(store, key, secret(7))
+    assert {:error, :invalid_secret} = SubscriptionStore.put_verified(store, key, "bad")
+    assert {:error, :invalid_ttl} = SubscriptionStore.put_verified(store, key, secret(7), -1)
+    assert {:ok, ^live} = SubscriptionStore.get(store, key)
+  end
+
+  test "concurrent registrations of the same key consume one slot" do
+    {store, _clock} = store(limit: 1)
+    key = key()
+
+    outcomes =
+      1..8
+      |> Task.async_stream(fn _ -> SubscriptionStore.put_verified(store, key, secret(7)) end)
+      |> Enum.frequencies_by(fn {:ok, {:ok, action, record}} ->
+        assert record.key.id == key.id
+        action
+      end)
+
+    assert outcomes == %{created: 1, refreshed: 7}
+
+    assert {:error, :subscription_limit} =
+             SubscriptionStore.put_verified(store, key("bob"), secret(7))
+  end
+
+  defp store(opts \\ []) do
+    clock = :atomics.new(1, [])
+
+    time = fn ->
+      elapsed = :atomics.get(clock, 1)
+      {elapsed, @unix_start + elapsed}
+    end
+
+    {start_supervised!({SubscriptionStore, Keyword.put(opts, :clock, time)}), clock}
+  end
+
+  defp advance(clock, amount), do: :atomics.add(clock, 1, amount)
+
+  defp signatures(attempt) do
+    attempt.headers |> Map.new() |> Map.fetch!("webhook-signature") |> String.split(" ")
+  end
+
+  defp sub_binary(value, padding) do
+    size = byte_size(value)
+    :binary.part(value <> padding, 0, size)
+  end
+
+  defp key(principal \\ "alice") do
+    {:ok, key} = SubscriptionKey.new(principal, @url, @name)
+    key
+  end
+
+  defp secret(byte), do: "whsec_" <> Base.encode64(:binary.copy(<<byte>>, 32))
+end

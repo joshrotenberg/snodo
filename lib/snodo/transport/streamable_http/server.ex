@@ -124,6 +124,7 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
   alias Snodo.Session
   alias Snodo.Session.Manager, as: SessionManager
   alias Snodo.Subscription
+  alias Snodo.Subscription.RequestOwner
   alias Snodo.Transport.StreamableHTTP
   alias Snodo.Transport.StreamableHTTP.Card
   alias Snodo.Transport.StreamableHTTP.Request
@@ -509,6 +510,18 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
         {:response, response} -> {response, nil}
       end
 
+    case response do
+      {:subscription_stream, stream_response, worker, response_started?} ->
+        # A stream ends the connection. Drop any pipelined bytes that might
+        # still reference the request body before serving it.
+        serve_subscription(socket, stream_response, worker, opts.server_ref, response_started?)
+
+      response ->
+        continue_requests(socket, peer, opts, count, response, next)
+    end
+  end
+
+  defp continue_requests(socket, peer, opts, count, response, next) do
     keep? =
       match?({:keep, _leftover}, next) and
         match?(%Response{status: status} when status in [200, 202], response) and
@@ -546,19 +559,48 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
       {:response, response} ->
         response
 
-      {:standalone, session} ->
-        {:standalone, session}
+      {:standalone, _session} = stream ->
+        stream
+
+      {:standalone, _session, _cursor} = stream ->
+        stream
 
       {:ok, prepared} ->
         execute_prepared(socket, request, prepared, auth, opts)
     end
   end
 
+  # An admitted session cancellation can release a request occupying the
+  # executor, so it must stay outside that request's execution queue.
+  defp execute_prepared(
+         _socket,
+         _request,
+         %{
+           kind: :notification,
+           session: %Session{},
+           raw: %{"method" => "notifications/cancelled"}
+         } =
+           prepared,
+         auth,
+         opts
+       ) do
+    StreamableHTTP.execute(opts.runtime, with_auth(prepared, auth, opts.request_gate))
+  end
+
   defp execute_prepared(socket, request, prepared, auth, opts) do
     prepared = with_auth(prepared, auth, opts.request_gate)
     sink = Progress.sink(self())
-    prepared = put_in(prepared.transport.metadata[:progress_sink], sink)
-    prepared = put_in(prepared.transport.metadata[:subscription_owner], self())
+    prepared = install_progress(prepared, sink)
+    subscription_owner = if prepared.policy.stream_mode == :sse, do: RequestOwner.start(self())
+
+    prepared =
+      update_in(prepared.transport.metadata, fn metadata ->
+        Map.merge(metadata, %{
+          subscription_owner: subscription_owner,
+          subscription_slot: subscription_slot(opts)
+        })
+      end)
+
     opts = Map.merge(opts, %{progress: Progress.state(sink), progress_started?: false})
 
     work = fn cancellation ->
@@ -607,6 +649,7 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
           )
       end
     after
+      RequestOwner.stop(subscription_owner)
       Progress.close(sink)
       untrack_request(tracked, opts.cancel_ref)
     end
@@ -651,6 +694,17 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
 
   defp with_auth(prepared, _auth, nil), do: prepared
   defp with_auth(prepared, auth, _gate), do: put_in(prepared.transport.metadata[:auth], auth)
+
+  defp install_progress(%{policy: %{stream_mode: :json}} = prepared, _sink), do: prepared
+
+  defp install_progress(
+         %{policy: %{stream_mode: :sse, stream_keepalive?: false}} = prepared,
+         _sink
+       ),
+       do: prepared
+
+  defp install_progress(prepared, sink),
+    do: put_in(prepared.transport.metadata[:progress_sink], sink)
 
   defp await_execution(socket, executor, execution_ref, key, prepared, opts) do
     case :inet.setopts(socket, active: :once) do
@@ -765,14 +819,24 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
     nil
   end
 
+  defp finish_execution(_socket, %StreamResponse{} = response, opts) do
+    # The worker takes ownership before the pending request ends. The socket
+    # will serve it after the execution stack releases the request body.
+    worker = Subscription.start_notification_worker(response.subscription, self())
+    {:subscription_stream, response, worker, opts.progress_started?}
+  end
+
   defp finish_execution(_socket, response, _opts), do: response
 
   defp execution_response({:completed, %Response{} = response}, _prepared, _opts), do: response
 
   defp execution_response({:completed, %StreamResponse{} = response}, prepared, opts) do
-    case acquire_subscription_slot(opts) do
+    case acquire_subscription_slot(opts, response.subscription) do
       :ok ->
-        %{response | keepalive_ms: opts.subscription_keepalive_ms}
+        case response.keepalive_ms do
+          :infinity -> response
+          _default -> %{response | keepalive_ms: opts.subscription_keepalive_ms}
+        end
 
       {:error, :exhausted} ->
         :ok = Subscription.close(response.subscription, {:error, :overloaded})
@@ -1161,25 +1225,26 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
   defp maybe_send_response(socket, %Response{} = response, _opts, keep?),
     do: send_response(socket, response, keep?)
 
-  defp maybe_send_response(socket, %StreamResponse{} = response, opts, _keep?) do
-    serve_subscription(socket, response, opts.server_ref)
+  defp maybe_send_response(socket, {:standalone, session}, opts, _keep?) do
+    serve_standalone(socket, session, :legacy, opts)
   end
 
-  defp maybe_send_response(socket, {:standalone, session}, opts, _keep?) do
-    serve_standalone(socket, session, opts)
+  defp maybe_send_response(socket, {:standalone, session, cursor}, opts, _keep?) do
+    serve_standalone(socket, session, cursor, opts)
   end
 
   defp maybe_send_response(_socket, _cancelled, _opts, _keep?), do: :ok
 
   # The session's standalone stream: list changes and resource updates, one
   # event at a time, each acknowledged to the session once written.
-  defp serve_standalone(socket, %Session{pid: pid}, opts) do
-    case Session.attach_stream(pid, self()) do
-      :ok ->
+  defp serve_standalone(socket, %Session{pid: pid}, cursor, opts) do
+    case StreamableHTTP.attach_standalone(pid, cursor) do
+      {:ok, frames} ->
         monitor = Process.monitor(pid)
 
         with :ok <- maybe_start_progress(socket, false),
-             :ok <- arm_socket(socket) do
+             :ok <- arm_socket(socket),
+             :ok <- send_replay(socket, frames) do
           stream_standalone(socket, pid, monitor, opts)
         end
 
@@ -1192,7 +1257,21 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
 
       {:error, :closed} ->
         send_response(socket, basic_error(404, "Session not found", -32_001), false)
+
+      {:error, :cursor_unavailable} ->
+        response = basic_error(410, "Event cursor unavailable")
+        response = update_in(response.headers, &[{"cache-control", "no-store"} | &1])
+        send_response(socket, response, false)
     end
+  end
+
+  defp send_replay(socket, frames) do
+    Enum.reduce_while(frames, :ok, fn frame, :ok ->
+      case :gen_tcp.send(socket, StreamableHTTP.replay_frame(frame)) do
+        :ok -> {:cont, :ok}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
   end
 
   defp stream_standalone(socket, pid, monitor, opts) do
@@ -1201,8 +1280,11 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
     receive do
       {:mcp_session_message, ^pid, ref, message} ->
         result = send_sse_message(socket, message)
-        send(pid, {:mcp_session_written, ref, result})
-        if result == :ok, do: stream_standalone(socket, pid, monitor, opts), else: :ok
+        standalone_written(result, socket, pid, ref, monitor, opts)
+
+      {:mcp_session_event, ^pid, ref, frame} ->
+        result = :gen_tcp.send(socket, StreamableHTTP.replay_frame(frame))
+        standalone_written(result, socket, pid, ref, monitor, opts)
 
       {:DOWN, ^monitor, :process, ^pid, _reason} ->
         :ok
@@ -1227,18 +1309,21 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
     end
   end
 
+  defp standalone_written(result, socket, pid, ref, monitor, opts) do
+    send(pid, {:mcp_session_written, ref, result})
+    if result == :ok, do: stream_standalone(socket, pid, monitor, opts), else: :ok
+  end
+
   defp serve_subscription(
          socket,
          %StreamResponse{subscription: subscription} = response,
-         server_ref
+         {worker, monitor},
+         server_ref,
+         response_started?
        ) do
-    # The guard already watches this process before the handoff. Start the
-    # worker before the first write, which can block for the socket's send timeout.
-    {worker, monitor} = Subscription.start_worker(subscription, self())
-
     case Subscription.acknowledgement(subscription) do
       {:ok, acknowledgement} ->
-        with :ok <- send_stream_headers(socket, response),
+        with :ok <- start_subscription_response(socket, response, response_started?),
              :ok <- send_sse_message(socket, acknowledgement),
              :ok <- arm_socket(socket) do
           :ok = Subscription.continue(worker)
@@ -1257,6 +1342,11 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
         stop_subscription(subscription, worker, monitor, {:error, reason})
     end
   end
+
+  defp start_subscription_response(_socket, _response, true), do: :ok
+
+  defp start_subscription_response(socket, response, false),
+    do: send_stream_headers(socket, response)
 
   defp stream_subscription(socket, subscription, worker, monitor, stream) do
     server_ref = stream.server_ref
@@ -1288,26 +1378,13 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
     end
   end
 
-  defp handle_stream_outcome(
-         socket,
-         subscription,
-         worker,
-         monitor,
-         stream,
-         {:ok, event}
-       ) do
-    case Subscription.notification(subscription, event) do
-      {:ok, notification} ->
-        result = send_sse_message(socket, notification)
-        continue_source(result, socket, subscription, worker, monitor, stream)
+  defp handle_stream_outcome(socket, subscription, worker, monitor, stream, {:ok, notification}) do
+    result = send_sse_message(socket, notification)
+    continue_source(result, socket, subscription, worker, monitor, stream)
+  end
 
-      :drop ->
-        continue_source(:ok, socket, subscription, worker, monitor, stream)
-
-      {:error, error} ->
-        _send_result = send_sse_message(socket, Subscription.failure(subscription, error))
-        stop_subscription(subscription, worker, monitor, {:error, error})
-    end
+  defp handle_stream_outcome(socket, subscription, worker, monitor, stream, :drop) do
+    continue_source(:ok, socket, subscription, worker, monitor, stream)
   end
 
   defp handle_stream_outcome(
@@ -1428,6 +1505,7 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
   defp reason_phrase(411), do: "Length Required"
   defp reason_phrase(413), do: "Content Too Large"
   defp reason_phrase(409), do: "Conflict"
+  defp reason_phrase(410), do: "Gone"
   defp reason_phrase(415), do: "Unsupported Media Type"
   defp reason_phrase(431), do: "Request Header Fields Too Large"
   defp reason_phrase(500), do: "Internal Server Error"
@@ -1461,9 +1539,16 @@ defmodule Snodo.Transport.StreamableHTTP.Server do
   # The connection process holds the slot, so the executor returns it when the
   # connection ends, whether the stream completed, the client left, or the
   # process crashed.
-  defp acquire_subscription_slot(opts) do
-    pool = {__MODULE__, opts.server_ref}
-    Executor.acquire_slot(opts.executor, pool, opts.max_subscriptions)
+  defp subscription_slot(opts),
+    do: {opts.executor, {__MODULE__, opts.server_ref}, opts.max_subscriptions}
+
+  defp acquire_subscription_slot(_opts, %Subscription{slot_reservation: {executor, _reference}})
+       when is_pid(executor),
+       do: :ok
+
+  defp acquire_subscription_slot(opts, _subscription) do
+    {executor, pool, limit} = subscription_slot(opts)
+    Executor.acquire_slot(executor, pool, limit)
   catch
     :exit, reason -> {:error, {:executor_unavailable, reason}}
   end

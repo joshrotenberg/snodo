@@ -10,6 +10,7 @@ defmodule Snodo.Extension.Method do
           kind: :request,
           direction: :client_to_server,
           params: :required | :optional,
+          client_capability: :required | :optional,
           rule: ProfileMethod.t()
         }
 
@@ -21,7 +22,8 @@ defmodule Snodo.Extension.Method do
     :rule,
     kind: :request,
     direction: :client_to_server,
-    params: :required
+    params: :required,
+    client_capability: :required
   ]
 
   @doc """
@@ -37,6 +39,10 @@ defmodule Snodo.Extension.Method do
       and `c:Snodo.Extension.shape_result/3`. Required.
     * `:params` - `:required` (the default) or `:optional`: whether a request
       must carry `params`.
+    * `:client_capability` - `:required` (the default) requires successful peer
+      negotiation. `:optional` also admits requests that omit the client
+      extension declaration when the server advertises the extension. A
+      client declaration, when supplied, still goes through `c:Snodo.Extension.negotiate/2`.
     * `:kind` and `:direction` - only `:request` and `:client_to_server`,
       the defaults, are supported.
 
@@ -78,6 +84,7 @@ defmodule Snodo.Extension.Method do
       kind: kind,
       direction: direction,
       params: params,
+      client_capability: Keyword.get(opts, :client_capability, :required),
       rule: rule
     }
     |> validate!()
@@ -90,6 +97,11 @@ defmodule Snodo.Extension.Method do
     validate_surface!(method.kind, method.direction)
     rule = ProfileMethod.validate!(method.rule)
     validate_rule_agreement!(method, rule)
+
+    unless method.client_capability in [:required, :optional] do
+      raise ArgumentError, "extension method client_capability must be :required or :optional"
+    end
+
     method
   end
 

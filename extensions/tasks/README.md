@@ -81,9 +81,91 @@ MCP_PORT=3001 mix run ../fixture_server.exs
   input size, and `taskId` lengths, described under [Limits](#limits);
 - client helpers on `Snodo.Client`, described under [Client](#client).
 
-Removed v1 methods (`tasks/list`, `tasks/result`) remain method-not-found. The
-legacy `tools/call.params.task` hint is tolerated and ignored. There is no
-legacy `capabilities.tasks` or `tools/list` task-support decoration.
+On 2026-07-28, `tasks/list` and `tasks/result` return method-not-found.
+
+### Tasks over 2025-11-25
+
+Install `{Snodo.Extensions.Tasks.Legacy, store: store_ref}` on a runtime
+that enables 2025-11-25, and give its transport `sessions: true`. Use the
+same store reference as the modern Tasks extension or supply an existing
+store. With only a store configured, the legacy session advertises
+`"tasks": {}` during initialization and serves `tasks/get` and
+`tasks/result` for callers authorized by the store's scope policy. Array
+and scalar structured results keep their JSON text content on this dialect.
+
+To accept task-augmented calls from legacy clients, add `:runner` and a
+list of optional task-capable names to the adapter's options.
+
+```elixir
+{Snodo.Extensions.Tasks.Legacy,
+ store: store_ref, runner: MyApp.TaskRunner, task_tools: ["slow_job"]}
+```
+
+The session advertises `tasks.requests.tools.call` in this configuration.
+Those names advertise optional support in `tools/list`, so a call with
+ordinary arguments still runs synchronously. A call with `params.task`
+returns a nested task handle. A positive `task.ttl` hint can shorten the
+configured `:ttl_ms` (default 3,600,000 ms). The resulting expiration must
+fit the supported timestamp range. Invalid hints return -32602. Use tools
+that can finish without requesting input during the task.
+
+Set `cancel: true` (default `false`) on the adapter to advertise
+`tasks.cancel`, even with an empty `:task_tools` list. Supply the adapter
+with a `:runner` from the same Snodo Tasks version. An authorized
+`tasks/cancel` commits the cancellation, asks the runner to stop the
+worker, and returns the legacy task status. A terminal, unknown, or
+inaccessible task ID returns -32602.
+
+With `Store.Memory`, `Store.Dets`, `Store.SQLite`, or `Store.Postgres`, enable
+`list: true` (default `false`) to advertise `tasks.list`. The adapter returns
+live tasks the caller's scope can read. `:list_page_size` defaults to 100 and accepts 1
+through 100. Follow `nextCursor` until it is absent. New tasks follow insertion
+order. Entries already present during an in-process upgrade are
+ordered by creation timestamp and ID when the index is first built.
+DETS also rebuilds that order from durable records when reopened. A cursor
+from an earlier store process expires on reopen.
+Tasks added during traversal may appear on later pages. A cursor
+expires if its last returned task expires or is removed. Invalid or stale
+cursors, including cursors longer than 2,048 bytes, return -32602. With
+`scope: :shared`, all clients can enumerate the tasks in the shared scope.
+SQLite and PostgreSQL require separate V3 migrations before enabling listing.
+The [SQLite adapter](https://github.com/joshrotenberg/snodo/blob/main/extensions/tasks_sqlite/README.md#authorization-scope)
+and [PostgreSQL adapter](https://github.com/joshrotenberg/snodo/blob/main/extensions/tasks_postgres/README.md#authorization-scope)
+document their page order and cursor lifetimes.
+
+Set `status_notifications: true` on the legacy adapter and configure the
+runtime's `:subscription_source` to deliver task status events. With a
+`Snodo.Subscription.Hub` source, the runner publishes committed status changes
+to the session that started the task-augmented call during its initial local
+execution. The runner rechecks the authorized revision before publishing.
+Delivery is best effort. A status can be skipped when read authorization
+or publication takes more than 1,000 ms, a newer revision is visible, or the
+publication queue is full. A task may transition again while a notification is in
+transit. Use `tasks/get` for its current status.
+
+Applications can publish subsequent changes, including for recovered work,
+using the originating session's request context. Capture that context
+at the request boundary. Deferred tool handlers receive a detached context,
+so publish from the application's session-aware code. For a Hub:
+
+```elixir
+with {:ok, event} <- Snodo.Extensions.Tasks.Legacy.status_event(context, task_id) do
+  Snodo.Subscription.Hub.publish(hub, event)
+end
+```
+
+The helper uses the same store authorization as `tasks/get`. The event is
+addressed to that session only, including when another session can read the
+same task. It carries `notifications/tasks/status` on the stdio connection or
+the standalone HTTP GET stream. The option defaults to `false`. Clients can
+continue polling task status with `tasks/get`.
+For explicit runtime capabilities, include
+`io.modelcontextprotocol/tasks-2025-11-25` in the `"extensions"` map.
+
+A pending result is read from the store every 100 ms until the task settles
+or the transport cancels the request. The transport's `:request_timeout`
+defaults to 30 seconds and sends JSON-RPC -32603 on expiry. Cancelling the
+request stops waiting and the task can continue independently.
 
 ## Application setup
 

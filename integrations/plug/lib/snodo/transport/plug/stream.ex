@@ -47,12 +47,12 @@ defmodule Snodo.Transport.Plug.Stream do
     do: conn |> Conn.merge_resp_headers(response.headers) |> Conn.send_chunked(response.status)
 
   @impl true
-  def init({subscription, owner, lease, {executor, pool, limit}}) do
-    case acquire_slot(executor, pool, limit) do
+  def init({subscription, owner, lease, slot}) do
+    case acquire_slot(slot, subscription) do
       {:ok, executor_pid} ->
         executor_monitor = Process.monitor(executor_pid)
         lease_monitor = Process.monitor(lease)
-        {worker, worker_monitor} = Subscription.start_worker(subscription, self())
+        {worker, worker_monitor} = Subscription.start_notification_worker(subscription, self())
 
         {:ok,
          %{
@@ -157,18 +157,12 @@ defmodule Snodo.Transport.Plug.Stream do
     end
   end
 
-  defp stream_outcome({:ok, event}, conn, stream, monitor, subscription, keepalive_ms) do
-    case Subscription.notification(subscription, event) do
-      {:ok, message} ->
-        continue(conn, stream, monitor, subscription, keepalive_ms, message)
+  defp stream_outcome({:ok, message}, conn, stream, monitor, subscription, keepalive_ms),
+    do: continue(conn, stream, monitor, subscription, keepalive_ms, message)
 
-      :drop ->
-        GenServer.cast(stream, :continue)
-        loop(conn, stream, monitor, subscription, keepalive_ms)
-
-      {:error, reason} ->
-        finish(conn, stream, subscription, {:error, reason})
-    end
+  defp stream_outcome(:drop, conn, stream, monitor, subscription, keepalive_ms) do
+    GenServer.cast(stream, :continue)
+    loop(conn, stream, monitor, subscription, keepalive_ms)
   end
 
   defp stream_outcome(:closed, conn, stream, _monitor, subscription, _keepalive_ms),
@@ -215,7 +209,11 @@ defmodule Snodo.Transport.Plug.Stream do
   defp chunk(conn, message),
     do: Conn.chunk(conn, ["event: message\r\ndata: ", JSON.encode!(message), "\r\n\r\n"])
 
-  defp acquire_slot(executor, pool, limit) do
+  defp acquire_slot(_slot, %Subscription{slot_reservation: {executor, _reference}})
+       when is_pid(executor),
+       do: {:ok, executor}
+
+  defp acquire_slot({executor, pool, limit}, _subscription) do
     Executor.acquire_slot_with_executor(executor, pool, limit)
   catch
     :exit, _reason -> {:error, :unavailable}

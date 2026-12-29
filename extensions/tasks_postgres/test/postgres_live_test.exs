@@ -49,6 +49,7 @@ defmodule Snodo.Extensions.Tasks.Postgres.LiveTest do
   alias Snodo.Extensions.Tasks.Store.Postgres.Migration
   alias Snodo.Extensions.Tasks.Store.Postgres.Migration.V1, as: MigrationV1
   alias Snodo.Extensions.Tasks.Store.Postgres.Migration.V2, as: MigrationV2
+  alias Snodo.Extensions.Tasks.Store.Postgres.Migration.V3, as: MigrationV3
   alias Snodo.Extensions.Tasks.Store.Postgres.Persistence
   alias Snodo.Extensions.Tasks.Store.Postgres.TaskRow
   alias Snodo.Extensions.Tasks.Task, as: ProtocolTask
@@ -66,6 +67,7 @@ defmodule Snodo.Extensions.Tasks.Postgres.LiveTest do
   @migration_version 2_026_082_502
   @migration_v1_version 2_026_082_501
   @migration_v2_version 2_026_082_502
+  @migration_v3_version 2_026_082_503
   @lease_ms 10_000
   @retry_delay_ms 2_000
   @session_timezone "Asia/Kathmandu"
@@ -103,6 +105,7 @@ defmodule Snodo.Extensions.Tasks.Postgres.LiveTest do
     on_exit(fn -> drop_schema!(schema) end)
 
     migrate_up!(schema)
+    migrate_up!(schema, @migration_v3_version, MigrationV3)
 
     config =
       Postgres.new!(
@@ -182,6 +185,67 @@ defmodule Snodo.Extensions.Tasks.Postgres.LiveTest do
       assert {:ok, ^history_before} = Postgres.history(config, task_id, access)
       assert [[1]] = migration_index_count(schema)
 
+      listing = authorize!(store, context("tenant-a"), :list)
+      assert {:error, {:unsupported_schema_version, 2}} = Store.list_page(store, nil, 1, listing)
+      metadata = qualified(schema, "mcp_task_store_metadata")
+
+      assert {:ok, :existing_task_visible} =
+               LiveRepo.transact(fn ->
+                 query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                 assert [[2]] = query!("SELECT schema_version FROM #{metadata}").rows
+
+                 upgrade =
+                   Task.async(fn -> migrate_up!(schema, @migration_v3_version, MigrationV3) end)
+
+                 assert :ok = Task.await(upgrade, 5_000)
+                 assert {:ok, ^terminal} = Store.get(store, task_id, access)
+                 {:ok, :existing_task_visible}
+               end)
+
+      assert :ok = Postgres.check_schema(config)
+      second = create_task!(store, unique_id("second"))
+      assert {:ok, [first_task], cursor} = Store.list_page(store, nil, 1, listing)
+      assert first_task == terminal.task
+      assert {:ok, [second_task], nil} = Store.list_page(store, cursor, 1, listing)
+      assert second_task == second.task
+      assert {:ok, ^history_before} = Postgres.history(config, task_id, access)
+
+      assert {:ok, :snapshot_survived} =
+               LiveRepo.transact(fn ->
+                 query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                 assert [[3]] = query!("SELECT schema_version FROM #{metadata}").rows
+
+                 rollback =
+                   Task.async(fn -> migrate_down!(schema, @migration_v3_version, MigrationV3) end)
+
+                 assert :ok = Task.await(rollback, 5_000)
+                 assert {:error, :invalid_cursor} = Store.list_page(store, cursor, 1, listing)
+                 assert [[3]] = query!("SELECT schema_version FROM #{metadata}").rows
+
+                 reapply =
+                   Task.async(fn -> migrate_up!(schema, @migration_v3_version, MigrationV3) end)
+
+                 assert :ok = Task.await(reapply, 5_000)
+                 assert {:error, :invalid_cursor} = Store.list_page(store, cursor, 1, listing)
+
+                 assert {:error, :listing_schema_unavailable} =
+                          Store.list_page(store, nil, 1, listing)
+
+                 assert {:ok, ^terminal} = Store.get(store, task_id, access)
+                 {:ok, :snapshot_survived}
+               end)
+
+      assert :ok = Postgres.check_schema(config)
+      assert :ok = migrate_down!(schema, @migration_v3_version, MigrationV3)
+      assert {:ok, ^terminal} = Store.get(store, task_id, access)
+      assert {:ok, ^history_before} = Postgres.history(config, task_id, access)
+      assert {:error, :invalid_cursor} = Store.list_page(store, cursor, 1, listing)
+      assert {:error, {:unsupported_schema_version, 2}} = Store.list_page(store, nil, 1, listing)
+      assert :ok = migrate_up!(schema, @migration_v3_version, MigrationV3)
+      assert {:error, :invalid_cursor} = Store.list_page(store, cursor, 1, listing)
+      assert :ok = migrate_down!(schema, @migration_v3_version, MigrationV3)
+      query!("DELETE FROM #{qualified(schema, "mcp_tasks")} WHERE task_id = $1", [second.task.id])
+
       assert :ok = migrate_down!(schema, @migration_v2_version, MigrationV2)
       assert {:error, {:unsupported_schema_version, 1}} = Postgres.check_schema(config)
       assert [[1]] = query!("SELECT count(*) FROM #{qualified(schema, "mcp_tasks")}").rows
@@ -207,6 +271,90 @@ defmodule Snodo.Extensions.Tasks.Postgres.LiveTest do
     assert {:ok, tenant_b} = authorize(store, context("tenant-b"), {:get, task_id})
     assert :not_found = Store.get(store, task_id, tenant_b)
     assert :not_found = Postgres.history(elem(store, 1), task_id, tenant_b)
+  end
+
+  test "listing uses get scope and database time and resumes across store instances", %{
+    schema: schema,
+    store: store
+  } do
+    first = create_task!(store, unique_id("listed"))
+    foreign = create_task!(store, unique_id("foreign"), "tenant-b")
+
+    expired =
+      create_task!(store, unique_id("expired"), "tenant-a",
+        created_at: database_now() |> DateTime.add(-10, :second) |> DateTime.to_iso8601(),
+        ttl_ms: 1
+      )
+
+    last = create_task!(store, unique_id("listed"))
+    table = qualified(schema, "mcp_tasks")
+    query!("UPDATE #{table} SET revision = revision + 1 WHERE task_id = $1", [foreign.task.id])
+
+    tenant_a = authorize!(store, context("tenant-a"), :list)
+    tenant_b = authorize!(store, context("tenant-b"), :list)
+    getter = authorize!(store, context("tenant-a"), {:get, expired.task.id})
+    assert :not_found = Store.get(store, expired.task.id, getter)
+    assert {:error, :unauthorized} = Store.list_page(store, nil, 1, getter)
+    assert {:ok, [first_task], cursor} = Store.list_page(store, nil, 1, tenant_a)
+    assert first_task == first.task
+    assert {:error, :invalid_cursor} = Store.list_page(store, cursor, 1, tenant_b)
+    assert {:error, :invalid_cursor} = Store.list_page(store, "postgres-tasks1.bad", 1, tenant_a)
+
+    other_config =
+      Postgres.new!(
+        repo: LiveRepo,
+        prefix: schema,
+        scope: fn context -> context.auth["tenant"] end
+      )
+
+    other = {Postgres, other_config}
+    other_tenant_a = authorize!(other, context("tenant-a"), :list)
+    assert {:error, :unauthorized} = Store.list_page(other, cursor, 1, tenant_a)
+    assert {:ok, [last_task], nil} = Store.list_page(other, cursor, 1, other_tenant_a)
+    assert last_task == last.task
+
+    assert {:ok, :still_in_transaction} =
+             LiveRepo.transact(fn ->
+               assert {:error, :invalid_cursor} = Store.list_page(store, cursor, 1, tenant_b)
+
+               assert [[true]] =
+                        query!(
+                          "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() " <>
+                            "AND relation = to_regclass($1) AND mode = 'AccessShareLock' AND granted)",
+                          [table]
+                        ).rows
+
+               {:ok, :still_in_transaction}
+             end)
+  end
+
+  test "pagination breaks timestamp ties and a reinserted or expired anchor stays stale", %{
+    schema: schema,
+    store: store
+  } do
+    first = create_task!(store, unique_id("same-time"))
+    second = create_task!(store, unique_id("same-time"))
+    table = qualified(schema, "mcp_tasks")
+    inserted_at = database_now()
+    query!("UPDATE #{table} SET inserted_at = $1", [inserted_at])
+
+    assert [[first_id], [second_id]] =
+             query!("SELECT task_id FROM #{table} ORDER BY listing_generation").rows
+
+    assert Enum.sort([first_id, second_id]) == Enum.sort([first.task.id, second.task.id])
+    access = authorize!(store, context("tenant-a"), :list)
+    assert {:ok, [%{id: ^first_id}], cursor} = Store.list_page(store, nil, 1, access)
+    assert {:ok, [%{id: ^second_id}], nil} = Store.list_page(store, cursor, 1, access)
+
+    query!("UPDATE #{table} SET expires_at = statement_timestamp() WHERE task_id = $1", [first_id])
+
+    assert {:error, :invalid_cursor} = Store.list_page(store, cursor, 1, access)
+
+    query!("DELETE FROM #{table} WHERE task_id = $1", [first_id])
+    original = Enum.find([first, second], &(&1.task.id == first_id))
+    create_task!(store, first_id, "tenant-a", created_at: original.task.created_at)
+    query!("UPDATE #{table} SET inserted_at = $1 WHERE task_id = $2", [inserted_at, first_id])
+    assert {:error, :invalid_cursor} = Store.list_page(store, cursor, 1, access)
   end
 
   @tag mcp_contract: ["tasks-postgres-live-concurrency"]

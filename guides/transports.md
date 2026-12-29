@@ -397,8 +397,27 @@ by default, and the core does not route requests between nodes. A deployment
 with more than one node behind a load balancer needs sticky routing that sends
 every request carrying a given `Mcp-Session-Id` to the node that issued it;
 otherwise a request that lands elsewhere gets 404 and the client starts over.
-There is no `Last-Event-ID` replay: a dropped stream loses the events sent
-while it was closed, and the client opens a new one with `GET`.
+By default, a client opens a new standalone stream with `GET` after a
+disconnect. Events delivered while the stream was closed are dropped.
+
+Enable replay for standalone GET streams of 2025-11-25 sessions with
+`sessions: [event_replay: true]` on the native server. With Plug pass
+`event_replay: true` to its `Snodo.Session.Manager`. A fresh stream begins
+with an SSE cursor. Reconnect with the same session and `Last-Event-ID`
+to receive the retained events after that cursor in order, followed by live
+events. A GET without a cursor begins a new stream and replaces its history.
+Replay covers the standalone GET stream. POST response streams use their
+existing disconnect behavior.
+
+Pass `event_replay: [max_events: 64, max_bytes: 262_144, ttl_ms: 60_000]`
+to override the defaults. The limits bound each session's retained event
+count, combined JSON payload bytes and event age. The cursor immediately
+before the retained payloads also remains available until it expires.
+An event exceeding the byte budget clears earlier history and is still
+sent on an open stream.
+Only its cursor is retained, so clients that received it can resume from it.
+An unknown or expired cursor gets HTTP 410. The client can start
+a fresh stream on the same session.
 
 ## Component limits
 

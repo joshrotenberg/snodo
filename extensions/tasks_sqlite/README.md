@@ -75,7 +75,7 @@ defmodule MyApp.Repo.Migrations.AddMcpTasks do
 end
 ```
 
-That facade creates the current version-two schema from an empty database. To
+That facade creates the version-two base schema from an empty database. To
 upgrade an existing version-one file, wrap the data-preserving step in its own
 application migration:
 
@@ -95,8 +95,12 @@ end
 
 `Migration.V1` remains immutable for historical fixtures. `Migration.V2`
 preserves Tasks and events while adding the commit-time ledger index and
-updating schema metadata. The current facade's `down/0` remains destructive
-because it owns the complete fresh-install schema.
+updating schema metadata. To enable legacy task listing on either a new
+installation or an existing version-two database, add a separate application
+migration calling `Migration.V3.up/0` and `Migration.V3.down/0`. Version three
+adds listing positions and preserves task and event records. Roll back that
+step before rolling back the base migration. Version two supports all other
+store operations.
 
 SQLite and `ecto_sqlite3` do not support table prefixes. The migration has no
 prefix option. It creates:
@@ -108,13 +112,16 @@ prefix option. It creates:
   foreign-key cascade; and
 - `mcp_task_store_metadata`, which records the adapter schema version.
 
+Version three adds `mcp_task_listing`, containing a durable cursor position
+and insertion identity for each task, deleted with the corresponding task.
+
 SQLite has no native instant type. Every physical time projection is an
 integer count of Unix-epoch microseconds. The SQLite wall clock currently has
 millisecond resolution; the wider representation preserves exact Snapshot and
 event timestamps, lease arithmetic, and strictly increasing commit times.
 
 Migration execution is never automatic. Deploy schema changes before starting
-code that requires them. `SQLite.check_schema/1` verifies the current metadata,
+code that requires them. `SQLite.check_schema/1` verifies a supported schema version,
 a file-backed database, WAL mode, and foreign-key enforcement.
 
 ## Store and runner setup
@@ -188,6 +195,20 @@ reads and request mutations are concealed as not-found. The adapter loads a
 row by its primary Task ID and compares decoded scope values in Elixir; it does
 not rely on textual JSON equality. Worker claims intentionally span scopes,
 matching the generic Tasks store contract.
+
+For MCP 2025-11-25 sessions, configure the legacy Tasks adapter with
+`store: store_ref, list: true` to advertise `tasks/list`. Each page uses a
+consistent read transaction and SQLite's clock. The store scans scope
+metadata in bounded batches and decodes full snapshots only for the
+authorized page. Apply the version-three migration before enabling listing
+on an existing database.
+
+Pages follow persistent insertion order and omit expired tasks. The migration
+orders existing tasks by creation time and ID. A cursor belongs to its store
+configuration. It becomes invalid when its anchor expires, is deleted, or is
+replaced, or when the V3 migration is rolled back. Follow `nextCursor` until it
+is absent. Invalid cursors return -32602. With a shared scope, clients can
+enumerate tasks in that scope.
 
 ## Serialization, recovery, and contention
 
