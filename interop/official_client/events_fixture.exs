@@ -424,13 +424,16 @@ defmodule EventsFixture do
 
   def next(handle, _opts) do
     case {:atomics.add_get(handle.pulls, 1, 1), handle.live?} do
-      {1, true} ->
+      {1, _live?} ->
+        {:error, Error.internal("Temporary upstream failure")}
+
+      {2, true} ->
         {:event, occurrence("live", handle.region) |> Map.put("cursor", "live-after")}
 
-      {1, false} ->
+      {2, false} ->
         {:event, occurrence("pushed", handle.region) |> Map.put("cursor", "after")}
 
-      {2, _live?} ->
+      {3, _live?} ->
         {:position, handle.checkpoint}
 
       {_position, _live?} ->

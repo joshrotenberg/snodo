@@ -251,6 +251,9 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
   await verifyLivePoll(events, wire);
 
   const gaps = [];
+  const reports = [];
+  const pushError = { code: -32603, message: "Temporary upstream failure" };
+  client.onerror = (error) => reports.push(error);
   const options = { name: "counter.changed", delivery: "push", arguments: { region }, maxAgeMs: 300_000 };
   const push = await events.subscribe({ ...options, cursor: "stale", onGap: (cursor) => gaps.push(cursor) });
   const request = wire.sent.find((message) => message.method === "events/stream");
@@ -264,20 +267,25 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
     assert.equal(value.cursor, "after");
     assert.deepEqual(value.data, { region });
     assert.deepEqual(gaps, ["before"]);
+    assert.deepEqual(reports.map((error) => error.cause?.code), [pushError.code]);
+    assert.ok(reports[0].message.includes(pushError.message));
 
     const belongsToPush = (message) => message.params?._meta?.[subscriptionKey] === request.id;
     await wire.received.waitFor((message) => belongsToPush(message) &&
       message.method === "notifications/events/heartbeat");
     const frames = wire.received.values.filter(belongsToPush);
-    assert.deepEqual(frames.slice(0, 3).map((message) => message.method), [
-      "notifications/events/active", "notifications/events/event", "notifications/events/heartbeat",
+    assert.deepEqual(frames.slice(0, 4).map((message) => message.method), [
+      "notifications/events/active", "notifications/events/error",
+      "notifications/events/event", "notifications/events/heartbeat",
     ]);
-    const [active, event, heartbeat] = frames;
+    const [active, error, event, heartbeat] = frames;
     assert.deepEqual(active.params, {
       cursor: "before", truncated: true, heartbeatMs: 30_000, _meta: { [subscriptionKey]: request.id },
     });
+    assert.deepEqual(error.params.error, pushError);
     assert.equal(event.params.cursor, "after");
     assert.equal(heartbeat.params.cursor, "caught-up");
+    assert.deepEqual(wire.sent.filter((message) => message.method === "events/stream"), [request]);
   } finally {
     await push.cancel();
   }
@@ -291,15 +299,25 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
     assert.ok(replacementRequest);
     assert.notEqual(replacementRequest.id, request.id);
     assert.equal(replacementRequest.params.cursor ?? null, null);
+    const belongsToReplacement = (message) => message.params?._meta?.[subscriptionKey] === replacementRequest.id;
     const active = await wire.received.waitFor((message) =>
-      message.method === "notifications/events/active" &&
-      message.params?._meta?.[subscriptionKey] === replacementRequest.id);
+      belongsToReplacement(message) && message.method === "notifications/events/active");
     assert.equal(active.params.cursor, "caught-up");
     assert.equal(active.params.truncated, false);
 
     const { value } = await replacement[Symbol.asyncIterator]().next();
     assert.equal(value.eventId, "live");
     assert.equal(value.cursor, "live-after");
+    await wire.received.waitFor((message) =>
+      belongsToReplacement(message) && message.method === "notifications/events/heartbeat");
+    const frames = wire.received.values.filter(belongsToReplacement);
+    assert.deepEqual(frames.slice(0, 4).map((message) => message.method), [
+      "notifications/events/active", "notifications/events/error",
+      "notifications/events/event", "notifications/events/heartbeat",
+    ]);
+    assert.deepEqual(frames[1].params.error, pushError);
+    assert.equal(frames[2].params.eventId, value.eventId);
+    assert.equal(frames[3].params.cursor, "live-after");
 
     await assert.rejects(events.subscribe({ ...options, arguments: { region: "over-quota" } }),
       (error) => error.kind === "resourceExhausted");
@@ -330,6 +348,11 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
       await verifyRefusal(http.endpoint, exchange, { mirror: "mismatched", code: -32020, status: 400 });
       await verifyRefusal(http.endpoint, exchange, { mirror: "denied", argument: "denied", code: -32024 });
     }
+
+    const errors = wire.received.values.filter((message) =>
+      belongsToReplacement(message) && message.method === "notifications/events/error");
+    assert.deepEqual(errors.map((message) => message.params.error), [pushError]);
+    assert.deepEqual(reports.map((error) => error.cause?.code), [pushError.code, pushError.code]);
   } finally {
     await replacement.cancel();
   }
