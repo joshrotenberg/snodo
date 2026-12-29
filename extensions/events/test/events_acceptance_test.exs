@@ -366,6 +366,16 @@ defmodule Snodo.Extensions.EventsAcceptanceTest do
     assert %{"result" => %{"events" => [], "cursor" => "head"}} = JSON.decode!(body)
   end
 
+  test "HTTP rejects missing and invalid poll names as invalid parameters" do
+    runtime = runtime(events: [definition("counter")])
+    invalid_params = [%{}, %{"name" => nil}, %{"name" => ""}, %{"name" => 42}]
+
+    for params <- invalid_params, headers <- [[], [{"mcp-name", "counter"}]] do
+      assert %{status: 400, body: body} = http_poll(runtime, headers, params)
+      assert %{"id" => 1, "error" => %{"code" => -32_602}} = JSON.decode!(body)
+    end
+  end
+
   test "HTTP returns an internal error for malformed UTF-8 from the source" do
     replies = [
       {:ok, %{"events" => [], "cursor" => <<255>>}},
