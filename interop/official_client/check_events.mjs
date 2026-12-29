@@ -211,6 +211,67 @@ async function verifyEmptyPollPages(events, wire) {
   }
 }
 
+async function verifyCursorlessPollDedup(events, wire) {
+  const start = wire.sent.length;
+  const options = { name: "live.changed", delivery: "poll", arguments: { region: "Dedup region" } };
+  const requests = () => wire.sent.slice(start).filter((message) => message.method === "events/poll");
+  const primary = await events.subscribe(options);
+  let peer;
+
+  try {
+    // Let the SDK process the repeat before the application reads the original occurrence.
+    const afterDuplicate = await wire.received.waitFor((message) =>
+      message.result?.events?.some((event) => event.eventId === "after-duplicate"));
+    assert.equal(requests().length, 3);
+
+    // The primary subscription remains open, but its final page parks its next poll.
+    peer = await events.subscribe(options);
+    const polls = requests();
+    assert.equal(polls.length, 4);
+    const [initial, repeated, followingPoll, peerPoll] = polls;
+    assert.equal(afterDuplicate.id, followingPoll.id);
+    for (const request of polls) {
+      assert.equal(request.params.name, options.name);
+      assert.deepEqual(request.params.arguments, options.arguments);
+      assert.equal(request.params.cursor, null);
+    }
+
+    const [first, duplicate, other] = await Promise.all(
+      [initial, repeated, peerPoll].map((request) =>
+        wire.received.waitFor((message) => message.id === request.id)),
+    );
+    assert.equal(first.result.events.length, 1);
+    assert.equal(first.result.events[0].eventId, "shared-live");
+    assert.deepEqual(duplicate.result.events, first.result.events);
+    assert.deepEqual(other.result.events, first.result.events);
+    for (const reply of [first, duplicate, other, afterDuplicate]) {
+      assert.equal(reply.result.cursor, null);
+      assert.equal(reply.result.truncated, false);
+      assert.equal(reply.result.nextPollMs, 60_000);
+    }
+    assert.equal(first.result.hasMore, true);
+    assert.equal(duplicate.result.hasMore, true);
+    assert.equal(afterDuplicate.result.hasMore, false);
+    assert.equal(other.result.hasMore, false);
+
+    const drainMs = wire.times.get(repeated) - wire.times.get(first);
+    const backoffMs = wire.times.get(followingPoll) - wire.times.get(duplicate);
+    assert.ok(drainMs < 1_000, `new cursorless event waited ${drainMs}ms before the next poll`);
+    assert.ok(backoffMs >= pollIntervalFloorMs - 100 && backoffMs < pollIntervalFloorMs + 1_000,
+      `duplicate-only cursorless page waited ${backoffMs}ms around a ${pollIntervalFloorMs}ms floor`);
+
+    const primaryIterator = primary[Symbol.asyncIterator]();
+    const { value: original } = await within(primaryIterator.next(), 5_000);
+    const { value: following } = await within(primaryIterator.next(), 5_000);
+    const { value: peerEvent } = await within(peer[Symbol.asyncIterator]().next(), 5_000);
+    assert.equal(original.eventId, "shared-live");
+    assert.equal(following.eventId, "after-duplicate");
+    assert.deepEqual(peerEvent, original);
+  } finally {
+    await Promise.all([primary.cancel(), peer?.cancel()]);
+  }
+}
+
 async function verifyCursorlessPush(events, wire, fixtureOutput) {
   const sentStart = wire.sent.length;
   const receivedStart = wire.received.values.length;
@@ -472,6 +533,7 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
 
   await verifyLivePoll(events, wire);
   await verifyEmptyPollPages(events, wire);
+  await verifyCursorlessPollDedup(events, wire);
 
   const gaps = [];
   const reports = [];
@@ -627,7 +689,8 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
 
   return {
     transport: name, poll: "polled", pollGap: pollGaps[0], push: "pushed", gap: gaps[0], heartbeat: "caught-up",
-    livePoll: ["live-1", "live-2"], emptyPollPages: true, livePushCursor: "live-after", livePushGap: liveGaps[0],
+    livePoll: ["live-1", "live-2"], emptyPollPages: true, cursorlessPollDedup: true,
+    livePushCursor: "live-after", livePushGap: liveGaps[0],
     addedType,
     cursorlessPush: true, cancellation: close.reason, quota: "resourceExhausted", removedType: "notFound",
     ...(name === "plug" && { mixedSubscriptionQuota: true }),
