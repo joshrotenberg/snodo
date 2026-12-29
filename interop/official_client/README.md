@@ -106,9 +106,10 @@ their output as `official-client-acceptance`, including on check failures.
   batch, a live event on the next poll, and an empty batch after delivery.
   The initial request omits the cursor and later requests send an explicit
   null. Each response returns a null cursor. The HTTP check observes Snodo's
-  Base64 `Mcp-Name` on a poll with a Unicode event name. The annotated event
-  preserves Unicode arguments through the HTTP mirror. The same poll
-  without the advertised schema returns `-32020`. The server reports the
+  Base64 `Mcp-Name` on a Unicode poll and on both concurrent Unicode push
+  requests. Each push carries an `Mcp-Param-Region` header matching its own
+  argument. A poll for the annotated event without the advertised schema
+  returns `-32020`. The server reports the
   targeted source release when
   HTTP closes its stream or stdio sends cancellation with the original
   request ID. The surviving stream receives a new event after the first
