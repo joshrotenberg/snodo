@@ -64,8 +64,9 @@ their output as `official-client-acceptance`, including on check failures.
   HTTP, and Plug on Bandit. The SDK reports a recoverable push error through
   `onerror` and receives the next event on the same stream. A stale poll
   cursor yields a truncated empty batch. The SDK reports the fresh cursor
-  through `onGap` and uses it on the next poll to resume delivery. The live
-  poll uses a null cursor and waits for the server's 3.5-second interval
+  through `onGap` and uses it on the next poll to resume delivery. The next
+  poll waits for the SDK's two-second floor after a one-second server hint.
+  The live poll uses a null cursor and waits for the server's 3.5-second interval
   before polling again, with the SDK floor set to two seconds. It then drains
   two event pages. The HTTP harness omits the normally null cursor from
   the first event page. The SDK still delivers both events and sends null

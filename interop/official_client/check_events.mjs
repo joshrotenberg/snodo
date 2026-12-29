@@ -555,6 +555,7 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
     name: pollEvent, delivery: "poll", cursor: "stale",
     maxAgeMs: 300_000, arguments: { region }, onGap: (cursor) => pollGaps.push(cursor),
   });
+  let stalePollWaitMs;
 
   try {
     const { value } = await within(poll[Symbol.asyncIterator]().next(), 5_000);
@@ -571,6 +572,11 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
       resultType: "complete", events: [], cursor: "before", truncated: true,
       hasMore: false, nextPollMs: 1_000,
     });
+    const waitMs = wire.times.get(requests[1]) - wire.times.get(stale);
+    // Allow scheduling slack while distinguishing the floor from the sum of both delays.
+    assert.ok(waitMs >= pollIntervalFloorMs - 100 && waitMs <= pollIntervalFloorMs + 800,
+      `stale poll waited ${Math.round(waitMs)}ms after a ${stale.result.nextPollMs}ms hint with a ${pollIntervalFloorMs}ms floor`);
+    stalePollWaitMs = Math.round(waitMs);
     const resumed = await wire.received.waitFor((message) => message.id === requests[1].id);
     assert.equal(resumed.result.cursor, "after");
     assert.equal(resumed.result.truncated, false);
@@ -736,7 +742,8 @@ async function verify(client, events, transport, name, fixtureOutput, http) {
   if (name === "plug") await verifyPlugSubscriptionCapacity(client, events, wire, fixtureOutput, http.exchanges);
 
   return {
-    transport: name, poll: "polled", pollGap: pollGaps[0], push: "pushed", gap: gaps[0], heartbeat: "caught-up",
+    transport: name, poll: "polled", pollGap: pollGaps[0], stalePollWaitMs,
+    push: "pushed", gap: gaps[0], heartbeat: "caught-up",
     livePoll: ["live-1", "live-2"], livePollWaitMs, emptyPollPages: true, cursorlessPollDedup: true,
     ...(omitLivePollCursor && { omittedPollCursor: true }),
     livePushCursor: "live-after", livePushGap: liveGaps[0],
