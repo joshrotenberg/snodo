@@ -63,7 +63,9 @@ their output as `official-client-acceptance`, including on check failures.
   event pages before the regular polling interval. A replacement push stream
   can use the released subscription slot, start at the current position with
   a null cursor, and receive a distinct live event. Exceeding capacity returns
-  the SDK's `resourceExhausted` error. The HTTP checks observe the SDK's `Mcp-Name` and
+  the SDK's `resourceExhausted` error. When the fixture removes a type during
+  a push subscription, the SDK receives the termination, refreshes the
+  catalog, and ends the subscription with `notFound`. The HTTP checks observe the SDK's `Mcp-Name` and
   Unicode `Mcp-Param-Region` headers and send separate requests to verify that
   delayed header and authorization refusals use JSON responses. The fixture
   emits heartbeats while idle so Plug can detect a cancelled response on its
