@@ -83,33 +83,20 @@ defmodule Snodo.Extensions.EventsListChangeTest do
         assert {:ok, unselected} = Client.listen(client, %{"eventsListChanged" => false})
         assert unselected.accepted == %{}
 
-        assert {:ok, push} =
-                 Client.open_stream(
-                   client,
-                   "events/stream",
-                   %{"name" => feed["name"], "arguments" => %{}},
-                   extension: Events,
-                   decode: &decode_push_frame/3
-                 )
-
+        push = open_feed(client, feed)
         selected_id = selected.id
         push_id = push.id
         assert length(Enum.uniq([selected_id, cancelled.id, unselected.id, push_id])) == 4
-
-        assert {:notification, "notifications/events/event",
-                %{
-                  "eventId" => "before-catalog",
-                  "cursor" => "first",
-                  "_meta" => %{@subscription_id => ^push_id}
-                }} = Subscription.next(push, 1_000)
 
         assert :ok = Subscription.close(cancelled)
 
         assert {:closed, {:error, %Snodo.Error{kind: :transport}}} =
                  Subscription.next(cancelled, 1_000)
 
-        reason = if transport == :stdio, do: "cancelled", else: "disconnected"
-        assert {:ok, %{"remaining" => 2, "reason" => ^reason}} = await_close.()
+        reason = close_reason(transport)
+
+        assert {:ok, %{"stream" => "listener", "remaining" => 2, "reason" => ^reason}} =
+                 await_close.()
 
         assert :ok = reveal.()
 
@@ -128,6 +115,52 @@ defmodule Snodo.Extensions.EventsListChangeTest do
         assert {:closed, :complete} = Subscription.next(selected, 1_000)
         assert {:closed, :complete} = Subscription.next(unselected, 1_000)
         assert {:closed, :complete} = Subscription.next(push, 1_000)
+
+        assert {:ok, %{"events" => [%{"name" => "catalog.ready"}, ^feed]}} =
+                 Client.request(client, "events/list")
+      after
+        Client.close(client)
+      end
+    end
+
+    @tag transport: transport
+    test "cancelling Events push leaves catalog listeners active over #{transport}", %{
+      transport: transport
+    } do
+      {client, reveal, complete, await_close} = connect_catalog(transport)
+
+      try do
+        assert {:ok, %{"events" => [%{"name" => "feed.changed"} = feed]}} =
+                 Client.request(client, "events/list")
+
+        assert {:ok, selected} = Client.listen(client, @filter)
+        assert selected.accepted == @filter
+        assert {:ok, unselected} = Client.listen(client, %{"eventsListChanged" => false})
+        assert unselected.accepted == %{}
+        push = open_feed(client, feed)
+        push_id = push.id
+        selected_id = selected.id
+        assert length(Enum.uniq([selected_id, unselected.id, push_id])) == 3
+
+        assert :ok = Subscription.close(push)
+
+        assert {:closed, {:error, %Snodo.Error{kind: :transport}}} =
+                 Subscription.next(push, 1_000)
+
+        reason = close_reason(transport)
+
+        assert {:ok, %{"stream" => "push", "id" => ^push_id, "reason" => ^reason}} =
+                 await_close.()
+
+        assert :ok = reveal.()
+
+        assert {:notification, "notifications/events/list_changed",
+                %{"_meta" => %{@subscription_id => ^selected_id}}} =
+                 Subscription.next(selected, 1_000)
+
+        assert :ok = complete.()
+        assert {:closed, :complete} = Subscription.next(selected, 1_000)
+        assert {:closed, :complete} = Subscription.next(unselected, 1_000)
 
         assert {:ok, %{"events" => [%{"name" => "catalog.ready"}, ^feed]}} =
                  Client.request(client, "events/list")
@@ -182,6 +215,31 @@ defmodule Snodo.Extensions.EventsListChangeTest do
     end
   end
 
+  defp open_feed(client, feed) do
+    assert {:ok, push} =
+             Client.open_stream(
+               client,
+               "events/stream",
+               %{"name" => feed["name"], "arguments" => %{}},
+               extension: Events,
+               decode: &decode_push_frame/3
+             )
+
+    push_id = push.id
+
+    assert {:notification, "notifications/events/event",
+            %{
+              "eventId" => "before-catalog",
+              "cursor" => "first",
+              "_meta" => %{@subscription_id => ^push_id}
+            }} = Subscription.next(push, 1_000)
+
+    push
+  end
+
+  defp close_reason(:stdio), do: "cancelled"
+  defp close_reason(:http), do: "disconnected"
+
   # Deliver every notification on the push response so the test sees misrouted methods.
   defp decode_push_frame(:opening, id, %{
          "method" => "notifications/events/active",
@@ -211,11 +269,11 @@ defmodule Snodo.Extensions.EventsListChangeTest do
 
   defp connect_catalog(:http) do
     publication = start_supervised!({Agent, &CatalogFixture.publication_state/0})
-    observer = start_supervised!({Task, &CatalogFixture.observe_listener_close/0})
+    observer = start_supervised!({Task, &CatalogFixture.observe_close/0})
 
     {hub, runtime} =
       runtime(
-        [list_changed: true, events: CatalogFixture.network_events(publication)],
+        [list_changed: true, events: CatalogFixture.network_events(publication, observer)],
         instrumentation: {CatalogFixture, observer}
       )
 
@@ -229,7 +287,7 @@ defmodule Snodo.Extensions.EventsListChangeTest do
        assert {:ok, %{matched: 1}} = CatalogFixture.reveal_for_network(hub, publication)
        :ok
      end, fn -> CatalogFixture.complete_listeners(hub) end,
-     fn -> CatalogFixture.await_listener_close(observer) end}
+     fn -> CatalogFixture.await_close(observer) end}
   end
 
   defp connect_catalog(:stdio) do
