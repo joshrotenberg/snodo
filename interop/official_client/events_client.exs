@@ -22,8 +22,9 @@ alias Snodo.Extensions.Events.Client, as: EventsClient
 
 check_delivery = fn client, transport ->
   {:ok, %{"events" => descriptors}} = Client.request(client, "events/list")
+  push_name = "régional.changed"
 
-  ["live.changed", "regional.changed", "santé.changed"] =
+  ["live.changed", ^push_name, "santé.changed"] =
     descriptors |> Enum.map(&Map.fetch!(&1, "name")) |> Enum.sort()
 
   {[%{"delivery" => ["poll"], "inputSchema" => live_schema}], replay_descriptors} =
@@ -35,7 +36,7 @@ check_delivery = fn client, transport ->
       true = "poll" in delivery
       params = %{"name" => name, "arguments" => %{"region" => "Région 1"}}
 
-      if transport == :http and name == "regional.changed" do
+      if transport == :http and name == push_name do
         "Region" = get_in(schema, ["properties", "region", "x-mcp-header"])
 
         {:error, %{__struct__: Snodo.Error, code: -32_020}} =
@@ -82,7 +83,7 @@ check_delivery = fn client, transport ->
       %{region: region, cursor: nil, event_id: event_id}
     end
 
-  descriptor = Enum.find(descriptors, &(&1["name"] == "regional.changed"))
+  descriptor = Enum.find(descriptors, &(&1["name"] == push_name))
   ["poll", "push"] = Enum.sort(descriptor["delivery"])
 
   {first_region, second_region} = {"Snodo Région", "Snodo 東"}

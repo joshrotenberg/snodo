@@ -19,10 +19,11 @@ const advanced = new Set();
 const livePolls = new Map();
 const polledRegions = new Set();
 const unicodePollName = "santé.changed";
+const unicodePushName = "régional.changed";
 
 for (const [name, region, push] of [
   [unicodePollName, z.string(), false],
-  ["regional.changed", z.string().meta({ "x-mcp-header": "Region" }), true],
+  [unicodePushName, z.string().meta({ "x-mcp-header": "Region" }), true],
 ]) {
   events.registerEvent(name, {
     inputSchema: z.object({ region }),
@@ -327,6 +328,14 @@ if (process.argv[2] === "--serve-stdio") {
       if (message.method === "events/poll" && message.params.name === unicodePollName) {
         const nameHeader = `=?base64?${Buffer.from(unicodePollName).toString("base64")}?=`;
         assert.equal(request.headers.get("mcp-name"), nameHeader);
+      }
+      if (message.method === "events/stream") {
+        assert.equal(message.params.name, unicodePushName);
+        const nameHeader = `=?base64?${Buffer.from(unicodePushName).toString("base64")}?=`;
+        const regionHeader = `=?base64?${Buffer.from(message.params.arguments.region).toString("base64")}?=`;
+        assert.equal(request.headers.get("mcp-method"), "events/stream");
+        assert.equal(request.headers.get("mcp-name"), nameHeader);
+        assert.equal(request.headers.get("mcp-param-region"), regionHeader);
       }
     }
     return forward();
