@@ -304,12 +304,26 @@ defmodule Snodo.Extensions.EventsPushTest do
   end
 
   test "push handles recoverable errors, null cursors, and graceful termination" do
+    runtime = runtime(position: %{"cursor" => nil, "truncated" => true})
+
     assert {:stream, stream} =
-             dispatch(runtime(), "events/stream", %{"name" => @descriptor["name"]})
+             dispatch(runtime, "events/stream", %{"name" => @descriptor["name"]})
 
     assert_receive {:opened, %{"cursor" => nil, "maxAgeMs" => nil, "heartbeatMs" => 30_000}, _}
-    assert {:ok, %{"params" => %{"cursor" => nil}}} = Subscription.acknowledgement(stream)
+
+    assert {:ok, %{"params" => %{"cursor" => nil, "truncated" => false}}} =
+             Subscription.acknowledgement(stream)
+
     {worker, monitor} = Subscription.start_notification_worker(stream, self())
+
+    send(pull(worker), {:deliver, {:gap, nil}})
+
+    assert_receive {:mcp_subscription, ^worker,
+                    {:ok,
+                     %{
+                       "method" => "notifications/events/active",
+                       "params" => %{"cursor" => nil, "truncated" => false}
+                     }}}
 
     send(pull(worker), {:deliver, {:error, Error.internal("Temporary upstream failure")}})
 

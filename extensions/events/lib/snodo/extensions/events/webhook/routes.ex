@@ -96,7 +96,7 @@ defmodule Snodo.Extensions.Events.Webhook.Routes do
         "id" => id,
         "refreshBefore" => DateTime.to_iso8601(refresh_before),
         "cursor" => cursor,
-        "truncated" => truncated?
+        "truncated" => truncated? and not is_nil(cursor)
       }
 
       response =
