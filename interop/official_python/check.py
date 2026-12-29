@@ -272,7 +272,7 @@ async def events(transport: str):
             assert event["name"] == request.name
             assert event["data"] == {"region": EVENT_REGION}
             request = EventPollParams(name=LIVE_EVENT_NAME, arguments={"region": EVENT_REGION})
-            pages = [([], False, 1000), (["live-1"], True, 60_000), (["live-2"], False, 60_000)]
+            pages = [([], False, 3_500), (["live-1"], True, 60_000), (["live-2"], False, 60_000)]
             for ids, more, interval in pages:
                 live = await client.request(EVENTS_POLL, request)
                 omitted = transport == "http" and ids == ["live-1"]
