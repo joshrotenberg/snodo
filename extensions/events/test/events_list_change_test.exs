@@ -63,11 +63,11 @@ defmodule Snodo.Extensions.EventsListChangeTest do
 
   for transport <- [:stdio, :http] do
     @tag transport: transport
-    test "a catalog change stays on the opted-in listener while push continues over #{transport}",
+    test "cancelling one catalog listener leaves the other listener and push active over #{transport}",
          %{
            transport: transport
          } do
-      {client, reveal, complete} = connect_catalog(transport)
+      {client, reveal, complete, await_close} = connect_catalog(transport)
 
       try do
         assert {:ok, %{"capabilities" => %{"extensions" => %{@id => %{"listChanged" => true}}}}} =
@@ -78,6 +78,8 @@ defmodule Snodo.Extensions.EventsListChangeTest do
 
         assert {:ok, selected} = Client.listen(client, @filter)
         assert selected.accepted == @filter
+        assert {:ok, cancelled} = Client.listen(client, @filter)
+        assert cancelled.accepted == @filter
         assert {:ok, unselected} = Client.listen(client, %{"eventsListChanged" => false})
         assert unselected.accepted == %{}
 
@@ -92,7 +94,7 @@ defmodule Snodo.Extensions.EventsListChangeTest do
 
         selected_id = selected.id
         push_id = push.id
-        assert length(Enum.uniq([selected_id, unselected.id, push_id])) == 3
+        assert length(Enum.uniq([selected_id, cancelled.id, unselected.id, push_id])) == 4
 
         assert {:notification, "notifications/events/event",
                 %{
@@ -100,6 +102,14 @@ defmodule Snodo.Extensions.EventsListChangeTest do
                   "cursor" => "first",
                   "_meta" => %{@subscription_id => ^push_id}
                 }} = Subscription.next(push, 1_000)
+
+        assert :ok = Subscription.close(cancelled)
+
+        assert {:closed, {:error, %Snodo.Error{kind: :transport}}} =
+                 Subscription.next(cancelled, 1_000)
+
+        reason = if transport == :stdio, do: "cancelled", else: "disconnected"
+        assert {:ok, %{"remaining" => 2, "reason" => ^reason}} = await_close.()
 
         assert :ok = reveal.()
 
@@ -190,8 +200,8 @@ defmodule Snodo.Extensions.EventsListChangeTest do
 
   defp decode_push_frame(_phase, _id, _message), do: :ignore
 
-  defp runtime(events_opts) do
-    hub = start_supervised!(Hub)
+  defp runtime(events_opts, hub_opts \\ []) do
+    hub = start_supervised!({Hub, hub_opts})
 
     {hub,
      Runtime.new(
@@ -201,11 +211,12 @@ defmodule Snodo.Extensions.EventsListChangeTest do
 
   defp connect_catalog(:http) do
     publication = start_supervised!({Agent, &CatalogFixture.publication_state/0})
+    observer = start_supervised!({Task, &CatalogFixture.observe_listener_close/0})
 
     {hub, runtime} =
       runtime(
-        list_changed: true,
-        events: CatalogFixture.network_events(publication)
+        [list_changed: true, events: CatalogFixture.network_events(publication)],
+        instrumentation: {CatalogFixture, observer}
       )
 
     server = start_supervised!({Server, runtime: runtime, port: 0})
@@ -217,7 +228,8 @@ defmodule Snodo.Extensions.EventsListChangeTest do
      fn ->
        assert {:ok, %{matched: 1}} = CatalogFixture.reveal_for_network(hub, publication)
        :ok
-     end, fn -> CatalogFixture.complete_listeners(hub) end}
+     end, fn -> CatalogFixture.complete_listeners(hub) end,
+     fn -> CatalogFixture.await_listener_close(observer) end}
   end
 
   defp connect_catalog(:stdio) do
@@ -243,6 +255,12 @@ defmodule Snodo.Extensions.EventsListChangeTest do
                 Client.call_tool(client, "catalog_control", %{"operation" => "complete"})
 
        :ok
+     end,
+     fn ->
+       with {:ok, %{"structuredContent" => report}} <-
+              Client.call_tool(client, "catalog_control", %{"operation" => "await-close"}) do
+         {:ok, report}
+       end
      end}
   end
 end
