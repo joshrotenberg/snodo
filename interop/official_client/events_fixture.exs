@@ -104,7 +104,22 @@ defmodule EventsFixture do
     end
   end
 
-  def runtime(hub \\ nil) do
+  defmodule ToolsListChange do
+    @moduledoc false
+    use Snodo.Tool,
+      name: "publish_tools_list_changed",
+      description: "Publish a tool-list change on the ordinary listener"
+
+    @impl true
+    def call(_arguments, _context) do
+      {hub, published} = Agent.get(__MODULE__, & &1)
+      {:ok, %{matched: 1}} = Hub.notify_tools_list_changed(hub)
+      :ok = :atomics.put(published, 1, 1)
+      {:ok, Snodo.Result.text("published")}
+    end
+  end
+
+  def runtime(hub \\ nil, opts \\ []) do
     # The descriptor starts hidden, becomes visible, then waits for a release before delivery.
     catalog_added = :atomics.new(1, [])
     retired = :atomics.new(1, [])
@@ -114,23 +129,48 @@ defmodule EventsFixture do
     if hub do
       {:ok, _control} = Agent.start_link(fn -> {hub, retired} end, name: CatalogRestore)
       router = Snodo.Router.register_tool(router, CatalogRestore)
-      runtime(extension(catalog_added, retired, true), router, Hub.source(hub))
+
+      {router, options, publication} =
+        add_tools_list_change(router, hub, opts[:tools_list_changed])
+
+      runtime(
+        extension(catalog_added, retired, true, publication),
+        router,
+        Hub.source(hub),
+        options
+      )
     else
       runtime(extension(catalog_added, retired, false), router, nil)
     end
   end
 
-  defp runtime(extension, router, subscription_source) do
+  defp add_tools_list_change(router, hub, true) do
+    published = :atomics.new(1, [])
+    {:ok, _control} = Agent.start_link(fn -> {hub, published} end, name: ToolsListChange)
+
+    capabilities = %{
+      "tools" => %{"listChanged" => true},
+      "extensions" => %{Events.id() => %{"listChanged" => true}}
+    }
+
+    {Snodo.Router.register_tool(router, ToolsListChange), [capabilities: capabilities], published}
+  end
+
+  defp add_tools_list_change(router, _hub, _enabled), do: {router, [], nil}
+
+  defp runtime(extension, router, subscription_source, options \\ []) do
     Snodo.Server.Runtime.new(
-      router: router,
-      protocols: [Snodo.Protocol.V2026_07_28],
-      server_info: %{"name" => "events-acceptance", "version" => "1"},
-      subscription_source: subscription_source,
-      extensions: [extension]
+      [
+        router: router,
+        protocols: [Snodo.Protocol.V2026_07_28],
+        server_info: %{"name" => "events-acceptance", "version" => "1"},
+        subscription_source: subscription_source,
+        extensions: [extension]
+      ] ++ options
     )
   end
 
-  defp extension(catalog_added, retired, list_changed) do
+  defp extension(catalog_added, retired, list_changed, publication \\ nil) do
     {:ok, leases} = Agent.start_link(fn -> %{} end)
     shared_event = occurrence("shared-live", "All regions")
 
@@ -150,7 +190,7 @@ defmodule EventsFixture do
            poll: &poll/2
          ]},
         {descriptor("cursorless.changed"),
-         [authorize: &authorize/2, push: {__MODULE__, [replay: false]}]},
+         [authorize: &authorize/2, push: {__MODULE__, [replay: false, publication: publication]}]},
         {descriptor("santé.changed"), [authorize: &authorize/2, poll: &poll/2]},
         {descriptor("live.changed"),
          [authorize: &authorize/2, poll: {:live, &live_poll(&1, &2, leases, shared_event)}]},
@@ -511,21 +551,27 @@ defmodule EventsFixture do
 
   @impl true
   def open(
-        %{"arguments" => %{"region" => "Idle cursorless region" = region}, "cursor" => nil},
+        %{"arguments" => %{"region" => region}, "cursor" => nil},
         context,
-        replay: false
-      ) do
+        replay: false,
+        publication: publication
+      )
+      when region == "Idle cursorless region" or
+             (region == "Push routing region" and is_reference(publication)) do
+    publication = if region == "Push routing region", do: publication
+
     handle = %{
       id: context.request_id,
       region: region,
       idle_cursorless?: true,
-      pulls: :atomics.new(1, [])
+      publication: publication,
+      pulls: :atomics.new(2, [])
     }
 
     {:ok, %{"cursor" => nil, "truncated" => false}, handle}
   end
 
-  def open(%{"arguments" => %{"region" => region}}, context, replay: false) do
+  def open(%{"arguments" => %{"region" => region}}, context, replay: false, publication: _flag) do
     {:ok, %{"cursor" => nil, "truncated" => true},
      %{id: context.request_id, region: region, replay?: false, pulls: :atomics.new(1, [])}}
   end
@@ -570,8 +616,16 @@ defmodule EventsFixture do
 
   def next(%{idle_cursorless?: true} = handle, _opts) do
     case :atomics.add_get(handle.pulls, 1, 1) do
-      1 -> {:event, occurrence("live:#{handle.id}", handle.region)}
-      _position -> idle_position(nil)
+      1 ->
+        {:event, occurrence("live:#{handle.id}", handle.region)}
+
+      _position ->
+        if handle.publication && :atomics.get(handle.publication, 1) == 1 &&
+             :atomics.exchange(handle.pulls, 2, 1) == 0 do
+          {:event, occurrence("after-tools-change:#{handle.id}", handle.region)}
+        else
+          idle_position(nil)
+        end
     end
   end
 
@@ -707,12 +761,20 @@ case System.argv() do
   [mode] when mode in ["--http", "--silent-push-http", "--concurrent-push-http"] ->
     max_subscriptions =
       case mode do
-        "--concurrent-push-http" -> 3
+        "--concurrent-push-http" -> 4
         "--silent-push-http" -> 2
         "--http" -> 1
       end
 
-    options = [runtime: EventsFixture.runtime(), port: 0, max_subscriptions: max_subscriptions]
+    runtime =
+      if concurrent_push? do
+        {:ok, hub} = Snodo.Subscription.Hub.start_link()
+        EventsFixture.runtime(hub, tools_list_changed: true)
+      else
+        EventsFixture.runtime()
+      end
+
+    options = [runtime: runtime, port: 0, max_subscriptions: max_subscriptions]
 
     {:ok, listener} =
       Snodo.Transport.StreamableHTTP.Server.start_link(options ++ executor_options)
@@ -724,13 +786,13 @@ case System.argv() do
   [mode] when mode in ["--plug", "--concurrent-push-plug"] ->
     {:ok, executor} = Snodo.Server.Executor.start_link(executor_options)
     {:ok, hub} = Snodo.Subscription.Hub.start_link()
-    max_subscriptions = if concurrent_push?, do: 3, else: 1
+    max_subscriptions = if concurrent_push?, do: 4, else: 1
 
     {:ok, listener} =
       Bandit.start_link(
         plug:
           {Snodo.Transport.Plug,
-           runtime: EventsFixture.runtime(hub),
+           runtime: EventsFixture.runtime(hub, tools_list_changed: concurrent_push?),
            executor: executor,
            disconnect_probe_ms: 10,
            subscription_keepalive_ms: 50,
