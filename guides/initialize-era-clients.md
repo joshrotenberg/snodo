@@ -202,6 +202,26 @@ listed `counter.changed` and `health.changed` on both transports. Polling
 advanced the cursor from `before` to `after`.
 [Events fixture][inspector-events-fixture]
 
+### MCP Inspector web client
+
+On 2026-12-30, MCP Inspector 2.21.0 ran in headless Chrome 159 with Node.js
+26.15.1 on macOS arm64. Its authenticated local proxy connected to a Snodo
+fixture over stdio and loopback Streamable HTTP using a read-only catalog.
+[Inspector web client][inspector-web-client]
+
+The fixture adapted `examples/35_mcp_apps.exs` at Snodo revision `02fd846`,
+enabled all three dialects and enabled sessions for initialize-era requests.
+The forecast tool returned the selected protocol version with the requested
+city and temperature.
+
+| Inspector setting | Version on both transports | Methods verified |
+| --- | --- | --- |
+| Auto | 2026-07-28 | `tools/list`, `tools/call`, `resources/read` |
+| Legacy | 2025-11-25 | `tools/list`, `tools/call`, `resources/read` |
+
+In all four cases, opening the forecast app fetched `ui://weather/forecast`
+and rendered its HTML in the Apps tab's sandboxed frame.
+
 ### Visual Studio Code
 
 On 2026-12-28, VS Code 1.151.1 on Debian 13 arm64 used the editor-managed
@@ -240,6 +260,7 @@ still listed tools on both initialize-era dialects. Grok Build reported a DNS
 error for `api2.cursor.sh` while connecting to the stdio server, and the fixture
 received no requests. Tool calls still need verification.
 
+[inspector-web-client]: https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/web
 [inspector-cli]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/clients/cli/README.md
 [inspector-era]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/docs/mcp-server-configuration.md#inspector-specific-per-server-fields
 [inspector-events-fixture]: https://github.com/joshrotenberg/snodo/blob/main/interop/official_client/events_fixture.exs
