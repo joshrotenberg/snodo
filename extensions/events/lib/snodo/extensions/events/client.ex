@@ -1,6 +1,6 @@
 defmodule Snodo.Extensions.Events.Client do
   @moduledoc """
-  Opens MCP Events push subscriptions over stdio, Streamable HTTP, or a direct client.
+  Opens MCP Events push streams and manages webhook subscription requests.
   """
 
   alias Snodo.Client
@@ -11,9 +11,12 @@ defmodule Snodo.Extensions.Events.Client do
   alias Snodo.Extensions.Events
   alias Snodo.Extensions.Events.Push
   alias Snodo.Extensions.Events.Request
+  alias Snodo.Extensions.Events.Webhook.Routes
 
   @version "2026-07-28"
   @stream "events/stream"
+  @subscribe "events/subscribe"
+  @unsubscribe "events/unsubscribe"
   @subscription_id "io.modelcontextprotocol/subscriptionId"
   @active "notifications/events/active"
   @terminated "notifications/events/terminated"
@@ -55,7 +58,7 @@ defmodule Snodo.Extensions.Events.Client do
           {:ok, Subscription.t()} | {:error, Error.t()}
   def open_push(%Client{} = client, descriptor, arguments, opts \\ []) when is_list(opts) do
     with {:ok, params, schema} <- push_params(descriptor, arguments, opts),
-         :ok <- advertised(client, opts) do
+         :ok <- advertised(client, @stream, Keyword.take(opts, [:timeout])) do
       stream_opts =
         opts
         |> Keyword.take([:timeout, :max_buffer, :overflow, :meta, :trace_context])
@@ -67,6 +70,45 @@ defmodule Snodo.Extensions.Events.Client do
         )
 
       Client.open_stream(client, @stream, params, stream_opts)
+    end
+  end
+
+  @doc """
+  Subscribes or refreshes an Events webhook on a server that advertises Events.
+
+  Pass protocol-native string keys in `params`, including the event `"name"`,
+  `"arguments"`, and webhook `"delivery"` object. Options are as in
+  `Snodo.Client.request/4`. Over HTTP, supply the event's `"inputSchema"` as
+  `:argument_schema` to mirror annotated arguments into routing headers.
+
+  The caller keeps the subscription key and schedules refreshes before
+  `"refreshBefore"`. Grant and payload cursors track the server's delivery
+  watermark, which can advance past abandoned deliveries. To recover
+  unprocessed events when recreating a lease, use a source position through
+  which processing is known to be durable.
+  """
+  @spec subscribe_webhook(Client.t(), map(), keyword()) :: Client.response()
+  def subscribe_webhook(%Client{} = client, params, opts \\ [])
+      when is_map(params) and is_list(opts) do
+    request_webhook(client, @subscribe, params, opts)
+  end
+
+  @doc """
+  Removes an Events webhook on a server that advertises Events.
+
+  Pass the subscription's event `"name"`, `"arguments"`, and a `"delivery"`
+  object containing the original callback `"url"`. Options are as in
+  `subscribe_webhook/3`.
+  """
+  @spec unsubscribe_webhook(Client.t(), map(), keyword()) :: Client.response()
+  def unsubscribe_webhook(%Client{} = client, params, opts \\ [])
+      when is_map(params) and is_list(opts) do
+    request_webhook(client, @unsubscribe, params, opts)
+  end
+
+  defp request_webhook(client, method, params, opts) do
+    with :ok <- advertised(client, method, Keyword.take(opts, [:timeout, :bypass_cache])) do
+      Client.request(client, method, params, Keyword.put(opts, :extension, Routes))
     end
   end
 
@@ -101,28 +143,31 @@ defmodule Snodo.Extensions.Events.Client do
     end
   end
 
-  defp advertised(%Client{protocol: @version} = client, opts) do
-    with {:ok, discovery} <- Client.discover(client, Keyword.take(opts, [:timeout])),
+  defp advertised(%Client{protocol: @version} = client, method, opts) do
+    with {:ok, discovery} <- Client.discover(client, opts),
          %{"supportedVersions" => versions, "capabilities" => %{"extensions" => extensions}}
          when is_list(versions) and is_map(extensions) <- discovery,
          true <- @version in versions and is_map(Map.get(extensions, Events.id())) do
       :ok
     else
       {:error, %Error{}} = error -> error
-      _undiscovered -> unavailable(client.protocol, "The server did not advertise Events")
+      _undiscovered -> unavailable(client.protocol, method, "The server did not advertise Events")
     end
   end
 
-  defp advertised(client, _opts),
-    do: unavailable(client.protocol, "Events push requires protocol #{@version}")
+  defp advertised(client, @stream, _opts),
+    do: unavailable(client.protocol, @stream, "Events push requires protocol #{@version}")
 
-  defp unavailable(version, message) do
+  defp advertised(client, method, _opts),
+    do: unavailable(client.protocol, method, "Events webhooks require protocol #{@version}")
+
+  defp unavailable(version, method, message) do
     {:error,
      %Error{
        code: -32_601,
        kind: :protocol,
        message: message,
-       data: %{"method" => @stream, "protocolVersion" => version}
+       data: %{"method" => method, "protocolVersion" => version}
      }}
   end
 
