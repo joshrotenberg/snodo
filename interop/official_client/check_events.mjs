@@ -25,6 +25,7 @@ const cursorlessType = "cursorless.changed";
 const retiringType = "retiring.changed";
 const retiringHttpAbort = Symbol("retiring HTTP request aborted");
 const region = "Région 1";
+const idleCursorlessRegion = "Idle cursorless region";
 const expectedHeader = "=?base64?" + Buffer.from(region).toString("base64") + "?=";
 const pollEvent = "santé.changed";
 const pollIntervalFloorMs = 2_000;
@@ -859,6 +860,119 @@ async function http(name) {
   return result;
 }
 
+async function concurrentPush(transportName) {
+  return withHttpFixture([`--concurrent-push-${transportName}`], async (endpoint, output) => {
+    const exchanges = new Map();
+    const transport = new StreamableHTTPClientTransport(endpoint, {
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        if (request.headers.get("mcp-method") !== "events/stream") return fetch(request);
+
+        const { id } = await request.clone().json();
+        const exchange = { heartbeats: observe(), observer: new AbortController() };
+        exchanges.set(id, exchange);
+        request.signal.addEventListener("abort", () => { exchange.abortedAt = performance.now(); }, { once: true });
+        const response = await fetch(request);
+        const ended = () => { exchange.endedAt ??= performance.now(); };
+        if (!response.body) {
+          ended();
+          return response;
+        }
+
+        const [clientBody, observerBody] = response.body.tee();
+        // Drain this branch independently so SDK backpressure cannot hide early EOF.
+        let pending = "";
+        const records = new WritableStream({
+          write(chunk) {
+            pending += chunk;
+            let boundary;
+            while ((boundary = /\r?\n\r?\n/u.exec(pending))) {
+              const end = boundary.index + boundary[0].length;
+              const [message] = sseFrames(pending.slice(0, end));
+              pending = pending.slice(end);
+              if (message?.method === "notifications/events/heartbeat" && message.params._meta[subscriptionKey] === id) {
+                exchange.heartbeats.record(performance.now());
+              }
+            }
+          },
+        });
+        void observerBody.pipeThrough(new TextDecoderStream())
+          .pipeTo(records, { signal: exchange.observer.signal }).then(ended, ended);
+        return new Response(clientBody, response);
+      },
+    });
+    const events = new EventsClientExtension();
+    const client = new Client({ name: "snodo-concurrent-push-check", version: "1.0.0" }, {
+      extensions: [events], versionNegotiation: { mode: { pin: protocol } },
+    });
+    const pushes = [];
+    const requestIds = [];
+    const streams = (wire) => wire.sent.filter((message) => message.method === "events/stream");
+    const options = { name: cursorlessType, delivery: "push", arguments: { region: idleCursorlessRegion } };
+
+    return withCleanup(async () => {
+      await client.connect(transport, { signal: AbortSignal.timeout(10_000) });
+      const wire = observeTraffic(transport);
+      const capacity = 3;
+
+      await withCleanup(async () => {
+        for (let index = 0; index < capacity; index++) {
+          const push = await within(events.subscribe(options), 5_000);
+          pushes.push(push);
+          const request = streams(wire)[index];
+          assert.ok(request);
+          await wire.received.waitFor((message) =>
+            message.method === "notifications/events/active" &&
+            message.params._meta[subscriptionKey] === request.id, 5_000);
+          requestIds.push(request.id);
+
+          const { value } = await within(push[Symbol.asyncIterator]().next(), 5_000);
+          assert.equal(value.eventId, `live:${request.id}`);
+        }
+
+        const beforeCatalog = wire.sent.length;
+        const catalog = await within(events.list(), 5_000);
+        assert.ok(catalog.events.some(({ name }) => name === cursorlessType));
+        assert.equal(wire.sent.slice(beforeCatalog).filter(({ method }) => method === "events/list").length, 1);
+
+        const listedAt = performance.now();
+        await Promise.all(requestIds.map((id) =>
+          exchanges.get(id).heartbeats.waitFor((at) => at >= listedAt, 5_000)));
+        assert.ok(!wire.received.values.some(({ id }) => requestIds.includes(id)),
+          "expected all three responses to stay open before cancellation");
+        assert.ok(!output.closed.values.some(({ id }) => requestIds.includes(id)),
+          "expected all three sources to stay open before cancellation");
+        for (const id of requestIds) {
+          const exchange = exchanges.get(id);
+          assert.ok(exchange && exchange.abortedAt === undefined && exchange.endedAt === undefined,
+            `expected HTTP stream ${id} to stay open before cancellation`);
+        }
+      }, async () => {
+        const cancellingAt = performance.now();
+        await Promise.all(pushes.map((push) => push.cancel()));
+        for (const id of requestIds) {
+          const exchange = exchanges.get(id);
+          assert.ok(exchange?.abortedAt >= cancellingAt &&
+            (exchange.endedAt === undefined || exchange.endedAt >= exchange.abortedAt),
+            `expected cancellation to abort HTTP stream ${id}`);
+          const closure = await output.closed.waitFor((message) => message.id === id);
+          assert.equal(closure.reason, "disconnected");
+        }
+      });
+
+      assert.equal(new Set(requestIds).size, capacity);
+      assert.deepEqual(streams(wire).map(({ id }) => id), requestIds);
+      return { transport: transportName, concurrentStreams: requestIds.length };
+    }, async () => {
+      try {
+        await client.close();
+      } finally {
+        for (const { observer } of exchanges.values()) observer.abort();
+      }
+    });
+  });
+}
+
 async function omitPollCursor(response) {
   const reply = await response.clone().json();
   if (reply.result?.events?.[0]?.eventId !== "live-1") return response;
@@ -1435,7 +1549,7 @@ async function webhookTermination() {
 
 const args = process.argv.slice(2);
 const modes = [
-  "stdio", "http", "plug", "silent-push", "silent-push-cursorless", "webhook",
+  "stdio", "http", "plug", "concurrent-push", "silent-push", "silent-push-cursorless", "webhook",
   "webhook-routes", "webhook-termination", "webhook-cursorless",
 ];
 assert.ok(args.length === 0 || (args.length === 1 && modes.some((mode) => args[0] === `--${mode}`)),
@@ -1448,10 +1562,12 @@ for (const mode of selected) {
     startCursor: "before", heartbeatCursor: "after-heartbeat",
   });
   else if (mode === "silent-push-cursorless") results.silentCursorlessPush = await silentPush({
-    name: cursorlessType, arguments: { region: "Silent cursorless region" },
+    name: cursorlessType, arguments: { region: idleCursorlessRegion },
     startCursor: null, heartbeatCursor: null,
   });
-  else if (mode === "webhook") results.webhookMessages = await webhook();
+  else if (mode === "concurrent-push") {
+    results.concurrentPush = [await concurrentPush("http"), await concurrentPush("plug")];
+  } else if (mode === "webhook") results.webhookMessages = await webhook();
   else if (mode === "webhook-routes") results.webhookRoutes = await webhookRoutes();
   else if (mode === "webhook-termination") results.webhookTermination = await webhookTermination();
   else if (mode === "webhook-cursorless") results.webhookCursorless = await webhookRoutes(true);
