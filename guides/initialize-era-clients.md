@@ -258,7 +258,32 @@ reports runs with outbound networking enabled. Both servers ran in the same
 container as Grok Build. With networking disabled, loopback Streamable HTTP
 still listed tools on both initialize-era dialects. Grok Build reported a DNS
 error for `api2.cursor.sh` while connecting to the stdio server, and the fixture
-received no requests. Tool calls still need verification.
+received no requests. Desktop tool calls still need verification.
+
+### Grok Build Agent SDK
+
+On 2026-12-30, Grok Build Agent SDK 0.8.8 (MCP TypeScript SDK 1.32.3) ran
+on Node.js 26.15.1 on macOS arm64. The SDK registered a Snodo MCP connection
+with `advertiseTools: true` and invoked the fixture's forecast tool through
+its local CLI without a model turn or API key.
+[Agent SDK tool calls][grok-build-agent-sdk-tools]
+
+```shell
+agent-sdk tool call forecast --input '{"city":"Région 1"}' --json
+```
+
+The Snodo fixture at revision `c123028` recorded the selected protocol at
+`tools/list` and `tools/call`. Both stdio and loopback Streamable HTTP used
+sessions for initialize-era requests.
+
+| Snodo fixture configuration | Result on both transports |
+| --- | --- |
+| All three dialects | Listed and called the tool on 2025-11-25 |
+| 2025-06-18 only | Listed and called the tool on 2025-06-18 |
+| 2026-07-28 only | `initialize` rejected with JSON-RPC `-32600` |
+
+In each successful call, the forecast preserved the city name and returned
+the same protocol version that the fixture recorded.
 
 [inspector-web-client]: https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/web
 [inspector-cli]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/clients/cli/README.md
@@ -267,3 +292,4 @@ received no requests. Tool calls still need verification.
 
 [vscode-tool-api]: https://code.visualstudio.com/api/references/vscode-api#lm.invokeTool
 [grok-build-extension-api]: https://docs.grok.com/build/agents-window/extension-api
+[grok-build-agent-sdk-tools]: https://docs.grok.com/build/agents-window/agent-sdk/reference/tools#call-a-tool-without-a-model-turn
