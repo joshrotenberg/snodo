@@ -431,6 +431,51 @@ from `initialize` on subsequent legacy requests. With `stateless: true`,
 legacy `initialize` succeeded without issuing a session ID.
 [Ruby HTTP routing][ruby-sdk-http] and [legacy session handling][ruby-sdk-session]
 
+## Official PHP SDK
+
+On 2026-12-30, PHP SDK 0.10.0 on PHP 8.4.29 and Snodo revision `bc43435`
+listed and called a tool over stdio and loopback Streamable HTTP. The
+HTTP client used Symfony HttpClient 7.4.28, and the Snodo fixtures enabled
+initialize-era sessions. Successful calls preserved the Unicode input.
+[PHP SDK 0.10.0][php-sdk-release]
+
+The PHP client defaults to a 2026-07-28 discovery probe and a 2025-11-25
+handshake fallback. Setting `setProtocolVersion(ProtocolVersion::V2026_07_28)`
+keeps that fallback. With a modern preference, set
+`setFallbackProtocolVersion(null)` to require the modern lifecycle.
+A legacy preference starts with `initialize`.
+[PHP client builder][php-sdk-client]
+
+```php
+use Mcp\Client\Client;
+
+$client = Client::builder()
+    ->setFallbackProtocolVersion(null)
+    ->build();
+```
+
+| Protocols enabled on Snodo | Default on both transports | November preference | Fallback disabled |
+| --- | --- | --- | --- |
+| All three Snodo dialects | 2026-07-28 | 2025-11-25 | 2026-07-28 |
+| 2026-07-28 only | 2026-07-28 | Rejected | 2026-07-28 |
+| 2025-11-25 only | 2025-11-25 | 2025-11-25 | Rejected |
+| 2025-06-18 only | 2025-06-18 | 2025-06-18 | Rejected |
+
+On legacy-only HTTP fixtures, discovery received HTTP 400 with `-32022`.
+The fallback sent `initialize` without an `MCP-Protocol-Version` header
+and proposed 2025-11-25. Setting
+`setFallbackProtocolVersion(ProtocolVersion::V2025_06_18)` changed the
+proposal to June. The client accepted a November counteroffer on the
+November-only fixture. [PHP discovery and fallback][php-sdk-fallback]
+
+In the reverse direction, `Snodo.Client` selected 2026-07-28 over stdio
+and on ReactPHP HTTP with the SDK's `StreamableHttpTransport`. Both
+legacy pins also passed on stdio and on HTTP with sessions on or off.
+Modern HTTP requests carried no session ID in either setting. Legacy
+HTTP requests reused the session ID returned by `initialize` when
+sessions were enabled through `setSession`.
+[PHP HTTP routing][php-sdk-http] and [PHP session options][php-sdk-session]
+
 ## Native client evidence
 
 HTTP loopback checks on 2026-09-21 against a real application server:
@@ -621,6 +666,11 @@ the same protocol version that the fixture recorded.
 [ruby-sdk-legacy]: https://github.com/modelcontextprotocol/ruby-sdk/blob/v1.15.0/lib/mcp/client/http.rb#L686-L747
 [ruby-sdk-http]: https://github.com/modelcontextprotocol/ruby-sdk/blob/v1.15.0/lib/mcp/server/transports/streamable_http_transport.rb#L596-L649
 [ruby-sdk-session]: https://github.com/modelcontextprotocol/ruby-sdk/blob/v1.15.0/lib/mcp/server/transports/streamable_http_transport.rb#L2377-L2387
+[php-sdk-release]: https://github.com/modelcontextprotocol/php-sdk/releases/tag/v0.10.0
+[php-sdk-client]: https://github.com/modelcontextprotocol/php-sdk/blob/v0.10.0/src/Client/Builder.php#L68-L85
+[php-sdk-fallback]: https://github.com/modelcontextprotocol/php-sdk/blob/v0.10.0/src/Client/Protocol.php#L225-L261
+[php-sdk-http]: https://github.com/modelcontextprotocol/php-sdk/blob/v0.10.0/src/Server/Transport/StreamableHttpTransport.php#L508-L547
+[php-sdk-session]: https://github.com/modelcontextprotocol/php-sdk/blob/v0.10.0/src/Server/Builder.php#L687-L705
 [inspector-cli]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/clients/cli/README.md
 [inspector-era]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/docs/mcp-server-configuration.md#inspector-specific-per-server-fields
 [inspector-events-fixture]: https://github.com/joshrotenberg/snodo/blob/main/interop/official_client/events_fixture.exs
