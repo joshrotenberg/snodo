@@ -246,6 +246,45 @@ In the reverse direction, `Snodo.Client` negotiated 2026-07-28 with the
 Java modern server and 2025-11-25 with the Java legacy server on both
 transports. The HTTP fixtures used the SDK's servlet transports.
 
+## Official Swift SDK
+
+On 2026-12-30, Swift SDK 1.0.0 and Snodo revision `bad31a0` listed and
+called a tool over stdio and loopback Streamable HTTP in both directions.
+Successful calls preserved the Unicode input. The Snodo fixtures enabled
+initialize-era sessions. [Swift SDK 1.0.0][swift-sdk-release]
+
+The Swift client's default `.automatic` mode attempts `server/discover`
+before falling back to `initialize`. The probe also exercised `.handshake`
+to start with `initialize` and `.stateless(version:)` to require discovery.
+[Swift client negotiation][swift-sdk-client]
+
+| Protocols enabled on Snodo | Automatic over stdio | Automatic over HTTP |
+| --- | --- | --- |
+| All three Snodo dialects | 2026-07-28 | 2026-07-28 |
+| 2026-07-28 only | 2026-07-28 | 2026-07-28 |
+| 2025-11-25 only | 2025-11-25 after discovery was rejected | 2025-11-25 after discovery was rejected |
+| 2025-06-18 only | 2025-06-18 after discovery was rejected | Fallback `initialize` rejected with HTTP 400 and `-32022` |
+
+On a Snodo HTTP server offering only 2025-06-18, the Swift transport's
+default fallback sends a 2025-11-25 `MCP-Protocol-Version` header. Snodo
+rejects that header before dispatch. Set `.handshake` on the client and
+2025-06-18 as the transport's initial version. This sends the June header
+with a November proposal in the `initialize` body. Snodo then negotiates
+2025-06-18. [Swift HTTP version header][swift-sdk-http]
+
+```swift
+let client = Client(
+    name: "snodo-client", version: "1.0.0",
+    configuration: .init(protocolMode: .handshake)
+)
+let transport = HTTPClientTransport(endpoint: endpoint, protocolVersion: "2025-06-18")
+try await client.connect(transport: transport)
+```
+
+In the reverse direction, `Snodo.Client` used 2026-07-28 by default
+against the Swift SDK's conformance fixture on both transports. Pinning
+either initialize-era dialect also succeeded on both transports.
+
 ## Native client evidence
 
 HTTP loopback checks on 2026-09-21 against a real application server:
@@ -421,6 +460,9 @@ the same protocol version that the fixture recorded.
 [java-sdk-release]: https://github.com/modelcontextprotocol/java-sdk/releases/tag/v2.2.1
 [java-sdk-client]: https://github.com/modelcontextprotocol/java-sdk/blob/v2.2.1/docs/client-modern.md#modern-or-legacy
 [java-sdk-http]: https://github.com/modelcontextprotocol/java-sdk/blob/v2.2.1/mcp-core/src/main/java/io/modelcontextprotocol/client/transport/HttpClientStreamableHttpTransport.java#L929-L947
+[swift-sdk-release]: https://github.com/modelcontextprotocol/swift-sdk/releases/tag/1.0.0
+[swift-sdk-client]: https://github.com/modelcontextprotocol/swift-sdk/blob/1.0.0/Sources/MCP/Client/Client.swift#L1396-L1403
+[swift-sdk-http]: https://github.com/modelcontextprotocol/swift-sdk/blob/1.0.0/Sources/MCP/Base/Transports/HTTPClientTransport.swift#L1255-L1273
 [inspector-cli]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/clients/cli/README.md
 [inspector-era]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/docs/mcp-server-configuration.md#inspector-specific-per-server-fields
 [inspector-events-fixture]: https://github.com/joshrotenberg/snodo/blob/main/interop/official_client/events_fixture.exs
