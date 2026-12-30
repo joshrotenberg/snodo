@@ -209,6 +209,43 @@ modern-only `rmcp` servers and initialized on both legacy-only fixtures.
 The HTTP checks ran with the Rust server's legacy session mode enabled
 and disabled.
 
+## Official Java SDK
+
+On 2026-12-30, Java SDK 2.2.1 and Snodo revision `7d6119f` listed and
+called a tool in both directions over stdio and loopback Streamable HTTP.
+Successful calls preserved the Unicode input. The Snodo fixtures enabled
+initialize-era sessions. [Java SDK 2.2.1][java-sdk-release]
+
+Java provides a modern client for 2026-07-28 and a legacy client for the
+initialize-era revisions. In the probe, the modern client sent `tools/list`
+first. The legacy client started with `initialize`.
+[Java client APIs][java-sdk-client]
+
+| Protocols enabled on Snodo | Modern client on both transports | Legacy client over stdio | Legacy client over HTTP with defaults |
+| --- | --- | --- | --- |
+| All three Snodo dialects | 2026-07-28 | 2025-11-25 | 2025-11-25 |
+| 2026-07-28 only | 2026-07-28 | Rejected | Rejected |
+| 2025-11-25 only | Rejected | 2025-11-25 | 2025-11-25 |
+| 2025-06-18 only | Rejected | 2025-06-18 | Rejected with HTTP 400 and `-32022` |
+
+For a Snodo HTTP server offering only 2025-06-18, set the Java legacy
+transport's supported version list to that revision. The default transport
+sends 2025-11-25 in both the `MCP-Protocol-Version` header and the
+`initialize` body. Snodo rejects that header before dispatch. The following
+setting sends 2025-06-18 in both places.
+[Java legacy HTTP transport builder][java-sdk-http]
+
+```java
+var transport = HttpClientStreamableHttpTransport.builder("http://127.0.0.1:8080")
+    .endpoint("/mcp")
+    .supportedProtocolVersions(List.of("2025-06-18"))
+    .build();
+```
+
+In the reverse direction, `Snodo.Client` negotiated 2026-07-28 with the
+Java modern server and 2025-11-25 with the Java legacy server on both
+transports. The HTTP fixtures used the SDK's servlet transports.
+
 ## Native client evidence
 
 HTTP loopback checks on 2026-09-21 against a real application server:
@@ -381,6 +418,9 @@ the same protocol version that the fixture recorded.
 [rust-sdk-release]: https://github.com/modelcontextprotocol/rust-sdk/releases/tag/rmcp-v3.16.0
 [rust-sdk-lifecycle]: https://github.com/modelcontextprotocol/rust-sdk/blob/rmcp-v3.16.0/crates/rmcp/src/service/client.rs#L835-L920
 [rust-sdk-discovery]: https://github.com/modelcontextprotocol/rust-sdk/blob/rmcp-v3.16.0/crates/rmcp/src/service/client.rs#L1255-L1300
+[java-sdk-release]: https://github.com/modelcontextprotocol/java-sdk/releases/tag/v2.2.1
+[java-sdk-client]: https://github.com/modelcontextprotocol/java-sdk/blob/v2.2.1/docs/client-modern.md#modern-or-legacy
+[java-sdk-http]: https://github.com/modelcontextprotocol/java-sdk/blob/v2.2.1/mcp-core/src/main/java/io/modelcontextprotocol/client/transport/HttpClientStreamableHttpTransport.java#L929-L947
 [inspector-cli]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/clients/cli/README.md
 [inspector-era]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/docs/mcp-server-configuration.md#inspector-specific-per-server-fields
 [inspector-events-fixture]: https://github.com/joshrotenberg/snodo/blob/main/interop/official_client/events_fixture.exs
