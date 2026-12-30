@@ -59,18 +59,28 @@ defmodule Snodo.Extensions.Events.Webhook.Delivery do
   Ends one webhook lease for a removed event and attempts its terminal notice.
 
   Close admission for the event name before calling this function on the
-  store's node. Keep admission closed until delivery returns. The store signs
-  a `NotFound` termination for the last committed grant and removes the same
-  lease in one operation. Pass a subscription key to end its current lease,
-  or pass a record to end a specific lease generation. Retirement during
-  a provisional rebuild uses the prior committed grant while it is live.
-  Without a live committed grant, retirement returns `{:ok, :no_notice}`.
+  store's node. Keep admission closed until the initial delivery returns.
+  The store signs a `NotFound` termination for the last committed grant
+  and removes the same lease in one operation. Pass a subscription key to
+  end its current lease or a record to end a specific generation. A provisional
+  rebuild uses the prior committed grant while it is live. Retiring a matching
+  pending lease without a live committed grant returns `{:ok, :no_notice}`.
+  A missing lease or record that no longer matches returns
+  `{:error, :inactive_subscription}`.
 
   After the attached worker stops, `:authorize` checks the principal and
   receiver's eligibility for the notice. Use the bounded `:send` callback
-  from `attempt/4`. The second element of `{:ok, outcome}` reports one
-  delivery attempt. The grant is already ended if the recipient declines
-  the notice or the sender fails.
+  from `attempt/4`. The sender propagates retry-task cancellation to queued
+  HTTP work. A request already sent may still reach the receiver.
+  The second element of `{:ok, outcome}` reports the initial delivery attempt. The grant is already ended if the recipient
+  declines the notice or the sender fails. Retryable failures use the
+  webhook retry schedule within ten minutes of retirement and recheck
+  authorization on each attempt. An interrupted delivery resumes the same
+  retry slot if the replacement fails before the notice attempt settles.
+  Committing a replacement with the same key
+  stops further retries on this store. The store tracks at most `:limit`
+  retired notices separately from live leases. At capacity, delivery makes
+  only the initial attempt.
 
   The worker gets up to five seconds to stop. If its shutdown cannot be
   confirmed, the error includes the worker PID. If the store retires the
@@ -99,11 +109,16 @@ defmodule Snodo.Extensions.Events.Webhook.Delivery do
     send = Keyword.fetch!(opts, :send)
     payload = %{"type" => "terminated", "error" => Error.to_json_rpc(Catalog.not_found_error())}
 
-    with {:ok, notice, worker} <- claim_retirement(store, subscription, key.id, payload) do
-      case SubscriptionStore.await_worker(worker) do
-        :ok -> {:ok, send_notice(notice, authorize, send)}
-        {:error, reason} -> {:error, reason, worker}
-      end
+    with {:ok, notice, worker, message_id} <-
+           claim_retirement(store, subscription, key.id, payload) do
+      result =
+        case SubscriptionStore.await_worker(worker) do
+          :ok -> {:ok, send_notice(notice, authorize, send)}
+          {:error, reason} -> {:error, reason, worker}
+        end
+
+      finish_notice(store, notice, message_id, result, authorize, send)
+      result
     end
   end
 
@@ -126,9 +141,9 @@ defmodule Snodo.Extensions.Events.Webhook.Delivery do
 
   defp claim_retirement(store, subscription, id, payload) do
     with {:ok, message} <- Message.new(id, payload),
-         {:ok, _signed, _worker} = success <-
-           SubscriptionStore.sign_and_retire(store, subscription, message) do
-      success
+         {:ok, notice, worker} <-
+           request_retirement(store, subscription, message) do
+      {:ok, notice, worker, message.id}
     else
       {:error, reason} when reason in [:event_open, :notice_unavailable, :store_unavailable] ->
         {:error, reason}
@@ -145,12 +160,86 @@ defmodule Snodo.Extensions.Events.Webhook.Delivery do
     end
   end
 
+  defp request_retirement(store, subscription, message) do
+    if function_exported?(SubscriptionStore, :sign_and_retire, 4) do
+      SubscriptionStore.sign_and_retire(store, subscription, message, true)
+    else
+      SubscriptionStore.sign_and_retire(store, subscription, message)
+    end
+  end
+
   defp send_notice(:no_notice, _authorize, _send), do: :no_notice
 
   defp send_notice({key, signed}, authorize, send) do
     with :ok <- authorize_notice(authorize, key) do
-      send_attempt(send, key.url, signed, &outcome/1)
+      send_terminal(key, signed, send)
     end
+  end
+
+  defp finish_notice(_store, :no_notice, _message_id, _result, _authorize, _send), do: :ok
+
+  defp finish_notice(store, {key, _signed}, message_id, result, authorize, send) do
+    if function_exported?(SubscriptionStore, :finish_retirement, 4) do
+      retry = notice_retry(result, key, message_id, authorize, send)
+      SubscriptionStore.finish_retirement(store, key, message_id, retry)
+    end
+  end
+
+  defp notice_retry({:ok, {:retry, _reason}}, key, message_id, authorize, send) do
+    fn store, progress, deadline ->
+      retry_notice(store, key, message_id, progress, deadline, authorize, send)
+    end
+  end
+
+  defp notice_retry(_result, _key, _message_id, _authorize, _send), do: nil
+
+  defp retry_notice(
+         store,
+         key,
+         message_id,
+         {:waiting, due_at, [_ | rest]},
+         deadline,
+         authorize,
+         send
+       )
+       when due_at < deadline do
+    remaining = max(0, due_at - System.monotonic_time(:millisecond))
+
+    receive do
+    after
+      remaining ->
+        result =
+          if System.monotonic_time(:millisecond) < deadline,
+            do: retry_attempt(store, key, message_id, authorize, send),
+            else: :expired
+
+        progress = next_retry_progress(result, rest, deadline)
+        SubscriptionStore.track_retirement_retry(store, key, message_id, progress)
+        retry_notice(store, key, message_id, progress, deadline, authorize, send)
+    end
+  end
+
+  defp retry_notice(_store, _key, _message_id, _settled, _deadline, _authorize, _send),
+    do: :ok
+
+  defp next_retry_progress({:retry, _reason}, [delay | _] = delays, deadline) do
+    due_at = System.monotonic_time(:millisecond) + delay
+    if due_at < deadline, do: {:waiting, due_at, delays}, else: :done
+  end
+
+  defp next_retry_progress(_result, _remaining, _deadline), do: :done
+
+  defp retry_attempt(store, key, message_id, authorize, send) do
+    with :ok <- authorize_notice(authorize, key),
+         {:ok, signed, deadline} <-
+           SubscriptionStore.sign_retirement_retry(store, key, message_id),
+         true <- System.monotonic_time(:millisecond) < deadline do
+      send_terminal(key, signed, send)
+    end
+  end
+
+  defp send_terminal(key, signed, send) do
+    send_attempt(send, key.url, signed, &outcome/1)
   catch
     :throw, _reason -> {:error, :invalid_sender_response}
   end

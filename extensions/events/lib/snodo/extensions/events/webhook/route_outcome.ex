@@ -4,7 +4,7 @@ defmodule Snodo.Extensions.Events.Webhook.RouteOutcome do
   alias Snodo.Cancellation
 
   @enforce_keys [:table, :deadline]
-  defstruct [:table, :deadline]
+  defstruct [:table, :deadline, retirement_retry?: false]
 
   def new(timeout_ms) do
     %__MODULE__{
@@ -37,6 +37,10 @@ defmodule Snodo.Extensions.Events.Webhook.RouteOutcome do
     :ets.insert_new(table, {:outcome, {:committed, self(), result}})
   rescue
     ArgumentError -> false
+  end
+
+  def commit_before_deadline(outcome, result) do
+    System.monotonic_time(:millisecond) < outcome.deadline and commit(outcome, result)
   end
 
   def resolve(%__MODULE__{table: table}, fallback) do

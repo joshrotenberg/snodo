@@ -208,6 +208,7 @@ defmodule EventsFixture do
       when receiver_port in 1..65_535 do
     {:ok, _apps} = Application.ensure_all_started(:inets)
     cursorless? = Keyword.get(opts, :cursorless, false)
+    retirement_outcome = Keyword.get(opts, :retirement_outcome, :acknowledged)
     reported_grant = :atomics.new(1, [])
     :ok = :atomics.put(reported_grant, 1, Keyword.get(opts, :grant_ms, @reported_grant_ms))
     revoked = :atomics.new(1, [])
@@ -222,7 +223,11 @@ defmodule EventsFixture do
 
     delivery = [
       authorize: fn _key -> :ok end,
-      send: fn @webhook_url, attempt -> send_to_receiver(receiver_port, attempt) end
+      send: fn @webhook_url, attempt ->
+        if retirement_outcome == {:retry, :http_5xx},
+          do: send_retry_to_receiver(receiver_port, attempt),
+          else: send_to_receiver(receiver_port, attempt)
+      end
     ]
 
     extension =
@@ -301,7 +306,7 @@ defmodule EventsFixture do
           {:ok, worker} = SubscriptionStore.worker(store, record)
           :ok = SubscriptionStore.set_event_admission(store, @webhook_event, :closed)
           :ok = :atomics.put(hidden, 1, 1)
-          {:ok, :acknowledged} = Delivery.retire_event(store, record, delivery)
+          {:ok, ^retirement_outcome} = Delivery.retire_event(store, record, delivery)
           :not_found = SubscriptionStore.get(store, key)
           IO.puts(JSON.encode!(%{webhook_terminated: key.id}))
           IO.read(:stdio, :eof)
@@ -423,6 +428,35 @@ defmodule EventsFixture do
       {:ok, {{_version, status, _reason}, _headers, _body}} -> {:ok, status}
       {:error, :timeout} -> {:error, :timeout}
       {:error, _reason} -> {:error, :connection_refused}
+    end
+  end
+
+  # The retry task owns the loopback socket, so no HTTP manager can dispatch
+  # a queued request after the task exits.
+  defp send_retry_to_receiver(port, %{method: :post, headers: headers, body: body}) do
+    options = [:binary, active: false, packet: :http_bin]
+    request_headers = Enum.map(headers, fn {name, value} -> [name, ": ", value, "\r\n"] end)
+
+    request = [
+      "POST /events HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n",
+      "Content-Length: ",
+      Integer.to_string(byte_size(body)),
+      "\r\n",
+      request_headers,
+      "\r\n",
+      body
+    ]
+
+    with {:ok, socket} <- :gen_tcp.connect({127, 0, 0, 1}, port, options, 1_000) do
+      try do
+        with :ok <- :gen_tcp.send(socket, request),
+             {:ok, {:http_response, _version, status, _reason}} <-
+               :gen_tcp.recv(socket, 0, 7_000) do
+          {:ok, status}
+        end
+      after
+        :gen_tcp.close(socket)
+      end
     end
   end
 
@@ -791,6 +825,13 @@ case System.argv() do
 
   ["--webhook-termination", port] ->
     :ok = EventsFixture.webhook_routes(String.to_integer(port), grant_ms: 8_000)
+
+  ["--webhook-retirement-retry", port] ->
+    :ok =
+      EventsFixture.webhook_routes(String.to_integer(port),
+        grant_ms: 60_000,
+        retirement_outcome: {:retry, :http_5xx}
+      )
 
   ["--webhook-cursorless", port] ->
     :ok = EventsFixture.webhook_routes(String.to_integer(port), cursorless: true, grant_ms: 3_000)
