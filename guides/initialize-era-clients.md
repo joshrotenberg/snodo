@@ -285,6 +285,57 @@ In the reverse direction, `Snodo.Client` used 2026-07-28 by default
 against the Swift SDK's conformance fixture on both transports. Pinning
 either initialize-era dialect also succeeded on both transports.
 
+## Official C# SDK
+
+On 2026-12-30, C# SDK 2.5.0 on .NET 10 listed and called a tool on
+Snodo revision `951ca61` over stdio. Loopback Streamable HTTP passed with
+the request buffering shown below. The fixtures enabled initialize-era
+sessions, and successful calls preserved the Unicode input.
+[C# SDK 2.5.0][csharp-sdk-release]
+
+On .NET 10, the SDK's unbuffered HTTP/1.1 client sent chunked POST bodies.
+The native Snodo listener and `Snodo.Transport.Plug` on Bandit returned
+HTTP 411 before dispatch. Supply an `HttpClient` with a handler that
+buffers each POST body so .NET can send its `Content-Length`. Match the
+buffer limit to the server's `:max_body_bytes` (2,000,000 by default).
+[C# SDK HTTP request body][csharp-sdk-http]
+
+```csharp
+using ModelContextProtocol.Client;
+
+using var http = new HttpClient(new BufferMcpPosts(new SocketsHttpHandler()));
+var transport = new HttpClientTransport(new HttpClientTransportOptions
+{
+    Endpoint = new Uri("http://127.0.0.1:8080/mcp"),
+    TransportMode = HttpTransportMode.StreamableHttp,
+}, http);
+await using var client = await McpClient.CreateAsync(transport);
+
+sealed class BufferMcpPosts(HttpMessageHandler innerHandler) : DelegatingHandler(innerHandler)
+{
+    protected override async Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        if (request.Method == HttpMethod.Post && request.Content is { } content)
+            await content.LoadIntoBufferAsync(2_000_000, cancellationToken);
+
+        return await base.SendAsync(request, cancellationToken);
+    }
+}
+```
+
+With `McpClientOptions.ProtocolVersion` unset, the SDK first sends
+`server/discover`. On both stdio and buffered HTTP it selected 2026-07-28
+against mixed and modern-only fixtures and fell back to `initialize`
+against each legacy-only fixture. The HTTP fallback sent `initialize`
+without the `MCP-Protocol-Version` request header. An explicit legacy
+version starts with `initialize` and requires the server to negotiate
+that version. [C# SDK client options][csharp-sdk-client]
+
+In the reverse direction, `Snodo.Client` connected to C# SDK servers over
+both transports. It selected 2026-07-28 against default and modern-only
+servers and initialized successfully against either legacy-only server.
+
 ## Native client evidence
 
 HTTP loopback checks on 2026-09-21 against a real application server:
@@ -463,6 +514,9 @@ the same protocol version that the fixture recorded.
 [swift-sdk-release]: https://github.com/modelcontextprotocol/swift-sdk/releases/tag/1.0.0
 [swift-sdk-client]: https://github.com/modelcontextprotocol/swift-sdk/blob/1.0.0/Sources/MCP/Client/Client.swift#L1396-L1403
 [swift-sdk-http]: https://github.com/modelcontextprotocol/swift-sdk/blob/1.0.0/Sources/MCP/Base/Transports/HTTPClientTransport.swift#L1255-L1273
+[csharp-sdk-release]: https://github.com/modelcontextprotocol/csharp-sdk/releases/tag/v2.5.0
+[csharp-sdk-http]: https://github.com/modelcontextprotocol/csharp-sdk/blob/v2.5.0/src/ModelContextProtocol.Core/Client/McpHttpClient.cs#L17-L40
+[csharp-sdk-client]: https://github.com/modelcontextprotocol/csharp-sdk/blob/v2.5.0/src/ModelContextProtocol.Core/Client/McpClientOptions.cs#L51-L78
 [inspector-cli]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/clients/cli/README.md
 [inspector-era]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/docs/mcp-server-configuration.md#inspector-specific-per-server-fields
 [inspector-events-fixture]: https://github.com/joshrotenberg/snodo/blob/main/interop/official_client/events_fixture.exs
