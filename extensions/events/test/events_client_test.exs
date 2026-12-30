@@ -31,7 +31,13 @@ defmodule Snodo.Extensions.EventsClientTest do
     @impl true
     def request({test, discovery}, %{"id" => id, "method" => "server/discover"}, opts) do
       send(test, {:discovery, opts})
-      {:ok, %{"jsonrpc" => "2.0", "id" => id, "result" => discovery}}
+      result = if is_function(discovery, 0), do: discovery.(), else: discovery
+      {:ok, %{"jsonrpc" => "2.0", "id" => id, "result" => result}}
+    end
+
+    def request({test, _discovery}, %{"id" => id, "method" => method}, _opts) do
+      send(test, {:request, method})
+      {:ok, %{"jsonrpc" => "2.0", "id" => id, "result" => %{"resultType" => "complete"}}}
     end
 
     @impl true
@@ -104,6 +110,44 @@ defmodule Snodo.Extensions.EventsClientTest do
     end
   end
 
+  test "refuses webhook requests before sending them if the server did not advertise Events" do
+    client = connect(%{@discovery | "capabilities" => %{}})
+
+    assert {:error, %Error{code: -32_601, data: %{"method" => "events/subscribe"}}} =
+             EventsClient.subscribe_webhook(client, %{})
+
+    assert {:error, %Error{code: -32_601, data: %{"method" => "events/unsubscribe"}}} =
+             EventsClient.unsubscribe_webhook(client, %{})
+
+    refute_received {:request, _method}
+  end
+
+  test "webhook requests can bypass a cached discovery result without Events" do
+    without_events =
+      @discovery
+      |> Map.put("capabilities", %{})
+      |> Map.merge(%{"cacheScope" => "public", "ttlMs" => 60_000})
+
+    discovery = start_supervised!({Agent, fn -> without_events end})
+    client = connect(fn -> Agent.get(discovery, & &1) end, cache: true)
+
+    assert {:error, %Error{code: -32_601}} = EventsClient.subscribe_webhook(client, %{})
+    assert_receive {:discovery, _opts}
+    Agent.update(discovery, fn _ -> @discovery end)
+
+    assert {:error, %Error{code: -32_601}} = EventsClient.unsubscribe_webhook(client, %{})
+    refute_received {:discovery, _opts}
+    refute_received {:request, _method}
+
+    assert {:ok, _} = EventsClient.subscribe_webhook(client, %{}, bypass_cache: true)
+    assert_receive {:discovery, _opts}
+    assert_receive {:request, "events/subscribe"}
+
+    assert {:ok, _} = EventsClient.unsubscribe_webhook(client, %{}, bypass_cache: true)
+    assert_receive {:discovery, _opts}
+    assert_receive {:request, "events/unsubscribe"}
+  end
+
   test "rejects a poll-only descriptor and malformed options locally" do
     client = connect()
 
@@ -153,8 +197,10 @@ defmodule Snodo.Extensions.EventsClientTest do
              decode.(:open, id, termination)
   end
 
-  defp connect(discovery \\ @discovery) do
-    {:ok, client} = Client.connect({Probe, {self(), discovery}}, protocol: "2026-07-28")
+  defp connect(discovery \\ @discovery, opts \\ []) do
+    {:ok, client} =
+      Client.connect({Probe, {self(), discovery}}, Keyword.put(opts, :protocol, "2026-07-28"))
+
     client
   end
 

@@ -197,6 +197,43 @@ to 1,000–30,000 ms.
 clients cancel by closing their request stream. Stdio clients send
 `notifications/cancelled` with the stream's request ID.
 
+## Subscribing to webhooks from Snodo.Client
+
+Use `Snodo.Extensions.Events.Client.subscribe_webhook/3` to subscribe or
+refresh a webhook. It checks the server's Events advertisement and
+applies the routing policy for the request. Choose a descriptor with
+`"webhook"` in its delivery modes and pass its input schema for HTTP
+argument mirrors.
+
+```elixir
+alias Snodo.Extensions.Events.Client, as: EventsClient
+
+params = %{
+  "name" => descriptor["name"],
+  "arguments" => arguments,
+  "delivery" => %{"mode" => "webhook", "url" => callback_url, "secret" => signing_secret},
+  "cursor" => cursor
+}
+
+{:ok, grant} =
+  EventsClient.subscribe_webhook(client, params, argument_schema: descriptor["inputSchema"])
+```
+
+The grant and webhook payload cursors track the server's delivery watermark,
+which can advance past permanently abandoned deliveries. To recover
+unprocessed events when recreating a replayable subscription, use a source
+position through which processing is known to be durable. If recovery
+starts from an earlier known-safe position, deduplicate repeated events by
+event ID within that subscription.
+
+Refresh before `grant["refreshBefore"]` when it contains a timestamp.
+Refresh with the same event name, arguments, and callback URL under the
+same principal. To remove the subscription,
+call `EventsClient.unsubscribe_webhook/3` with the same name, arguments,
+and a `"delivery"` object containing the callback URL. Pass the same
+`:argument_schema` on HTTP so the unsubscribe request carries the
+argument mirrors.
+
 ## Signed webhook messages
 
 The TypeScript SDK 2.6.0 server verifies callbacks with a challenge.

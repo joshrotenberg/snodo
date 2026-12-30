@@ -1,8 +1,9 @@
 defmodule Snodo.Extensions.Events.WebhookRoutesTest do
   use ExUnit.Case, async: true
 
-  alias Snodo.{Context, Error, Router, Server}
+  alias Snodo.{Client, Context, Error, Router, Server}
   alias Snodo.Extensions.Events
+  alias Snodo.Extensions.Events.Client, as: EventsClient
 
   alias Snodo.Extensions.Events.Webhook.{
     Admission,
@@ -103,6 +104,36 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
     assert %{"result" => result} = dispatch(runtime, @unsubscribe, unsubscribe())
     assert Map.drop(result, ["_meta"]) == %{}
     refute Process.alive?(worker)
+  end
+
+  test "a client subscribes, refreshes, and unsubscribes with HTTP routing mirrors", fixture do
+    runtime = runtime(fixture, get_principal: fn _context -> "alice" end)
+    listener = start_supervised!({StreamableHTTP.Server, runtime: runtime, port: 0})
+    url = StreamableHTTP.Server.url(listener)
+    assert {:ok, client} = Client.connect({:http, url}, protocol: "2026-07-28")
+
+    try do
+      assert {:ok, %{"events" => [%{"inputSchema" => schema}]}} =
+               Client.request(client, "events/list")
+
+      assert {:error, %Error{code: -32_020}} =
+               EventsClient.subscribe_webhook(client, subscribe())
+
+      opts = [argument_schema: schema]
+
+      assert {:ok, %{"id" => id, "cursor" => "source-start"}} =
+               EventsClient.subscribe_webhook(client, subscribe(), opts)
+
+      assert_receive {:opened, worker, _replay}
+
+      assert {:ok, %{"id" => ^id}} = EventsClient.subscribe_webhook(client, subscribe(), opts)
+      refute_received {:opened, _worker, _replay}
+
+      assert {:ok, _} = EventsClient.unsubscribe_webhook(client, unsubscribe(), opts)
+      refute Process.alive?(worker)
+    after
+      Client.close(client)
+    end
   end
 
   test "refresh reports the current delivery failure streak and clears it after success",
@@ -1280,7 +1311,8 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
     webhooks = [
       store: fixture.store,
       allowlist: [{"alice", @url}],
-      get_principal: fn context -> context.auth && context.auth["sub"] end,
+      get_principal:
+        Keyword.get(opts, :get_principal, fn context -> context.auth && context.auth["sub"] end),
       open: Keyword.get(opts, :open, opener(fixture, self()))
     ]
 
