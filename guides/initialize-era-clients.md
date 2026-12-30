@@ -162,6 +162,53 @@ HTTP server and its default protocol list, Snodo fell back to 2025-11-25 and
 called the echo tool. The Go SDK serves 2026-07-28 over HTTP in stateless mode.
 [Go SDK HTTP transport][go-sdk-http]
 
+## Official Rust SDK
+
+On 2026-12-30, Rust SDK `rmcp` 3.16.0 and Snodo revision `fc4a2b4`
+listed and called a tool in both directions over stdio and loopback
+Streamable HTTP. Successful calls preserved the Unicode input. The Snodo
+fixtures enabled initialize-era sessions on both transports.
+[Rust SDK 3.16.0][rust-sdk-release]
+
+The Rust client's default `ServiceExt::serve` starts with `initialize`.
+This Auto configuration tries `server/discover` first.
+[Rust client lifecycle][rust-sdk-lifecycle]
+
+```rust
+ClientLifecycleMode::Auto {
+    preferred_versions: vec![
+        ProtocolVersion::V_2026_07_28,
+        ProtocolVersion::V_2025_11_25,
+        ProtocolVersion::V_2025_06_18,
+    ],
+    legacy_version: Some(ProtocolVersion::V_2025_11_25),
+}
+```
+
+| Protocols enabled on Snodo | Default on both transports | Auto on both transports |
+| --- | --- | --- |
+| All three Snodo dialects | 2025-11-25 | 2026-07-28 |
+| 2026-07-28 only | `initialize` rejected with `-32600` | 2026-07-28 |
+| 2025-11-25 only | 2025-11-25 | 2025-11-25 |
+| 2025-06-18 only | 2025-06-18 | 2025-06-18 |
+
+For Auto against legacy-only Snodo HTTP servers, include the legacy versions
+in `preferred_versions` after 2026-07-28. When the discovery probe's
+`MCP-Protocol-Version` header names a disabled version, Snodo returns
+HTTP 400 with `-32022` and lists the enabled versions in
+`error.data.supported`. If a listed version is preferred, `rmcp` retries
+discovery with it, receives `-32600`, and falls back to `initialize`.
+With only 2026-07-28 preferred, `rmcp` reports no compatible version on
+this `-32022` response even if `legacy_version` is set. Against the same
+legacy-only fixtures on stdio, the first probe receives `-32600` and
+`rmcp` falls back immediately.
+[Rust discovery retry path][rust-sdk-discovery]
+
+In the reverse direction, `Snodo.Client` selected 2026-07-28 on mixed and
+modern-only `rmcp` servers and initialized on both legacy-only fixtures.
+The HTTP checks ran with the Rust server's legacy session mode enabled
+and disabled.
+
 ## Native client evidence
 
 HTTP loopback checks on 2026-09-21 against a real application server:
@@ -331,6 +378,9 @@ the same protocol version that the fixture recorded.
 [inspector-web-client]: https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/web
 [go-sdk-release]: https://github.com/modelcontextprotocol/go-sdk/releases/tag/v1.9.1
 [go-sdk-http]: https://github.com/modelcontextprotocol/go-sdk/blob/v1.9.1/mcp/streamable.go#L1664-L1687
+[rust-sdk-release]: https://github.com/modelcontextprotocol/rust-sdk/releases/tag/rmcp-v3.16.0
+[rust-sdk-lifecycle]: https://github.com/modelcontextprotocol/rust-sdk/blob/rmcp-v3.16.0/crates/rmcp/src/service/client.rs#L835-L920
+[rust-sdk-discovery]: https://github.com/modelcontextprotocol/rust-sdk/blob/rmcp-v3.16.0/crates/rmcp/src/service/client.rs#L1255-L1300
 [inspector-cli]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/clients/cli/README.md
 [inspector-era]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/docs/mcp-server-configuration.md#inspector-specific-per-server-fields
 [inspector-events-fixture]: https://github.com/joshrotenberg/snodo/blob/main/interop/official_client/events_fixture.exs
