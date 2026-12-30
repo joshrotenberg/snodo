@@ -53,15 +53,14 @@ defmodule Snodo.Extensions.Events.Catalog do
          true <- visible?(event, context) do
       {:ok, event}
     else
-      _missing ->
-        {:error,
-         %Error{
-           code: -32_023,
-           message: "Unknown event",
-           kind: :extension,
-           data: %{"kind" => "event"}
-         }}
+      _missing -> {:error, not_found_error()}
     end
+  end
+
+  @doc false
+  @spec not_found_error() :: Error.t()
+  def not_found_error do
+    %Error{code: -32_023, message: "Unknown event", kind: :extension, data: %{"kind" => "event"}}
   end
 
   defp visible?(%{visible?: nil}, _context), do: true

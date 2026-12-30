@@ -439,6 +439,20 @@ manages its refreshes. Unsubscribe uses the authenticated principal and exact
 subscription key, waits for worker shutdown, and returns an empty result. The owner can remove a lease after losing event
 visibility. The route still checks argument mirrors for a known event.
 
+Applications that remove a webhook event name can call
+`SubscriptionStore.set_event_admission(store, name, :closed)`. After it
+returns `:ok`, update the catalog and arrange shutdown of existing
+subscriptions. The store returns `{:error, :event_closed}` for new grants,
+activation commits, and refreshes while admission is closed. The webhook
+routes report this as `NotFound` with `data.kind: "event"`. Route callers
+still authenticate and authorize through their normal request context.
+Call with `:open` when the event can accept grants again. Names start open
+after a store restart. Call the setter on the store's node. A remote call,
+an unavailable store, or an update timeout returns `{:error, :store_unavailable}`.
+The store bounds closed
+names separately from live leases using its `:limit` option and returns
+`{:error, :event_admission_limit}` when that bound is reached.
+
 Refreshing a live worker includes its `deliveryStatus`. The response reports
 `active: true`, the UTC timestamp of the latest acknowledged delivery
 (`lastDeliveryAt`), and the latest delivery failure category (`lastError`).

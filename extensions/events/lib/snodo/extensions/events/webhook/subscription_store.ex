@@ -19,6 +19,7 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
   @sweep_ms 60_000
   @worker_shutdown_ms 5_000
   @route_commit_ms 5_000
+  @max_event_name_bytes 16 * 1024
 
   defmodule Scope do
     @moduledoc false
@@ -76,9 +77,54 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
   """
   @spec put_verified(GenServer.server(), SubscriptionKey.t(), String.t(), non_neg_integer() | nil) ::
           {:ok, :created | :refreshed, Record.t()}
-          | {:error, :invalid_secret | :invalid_ttl | :subscription_limit | :routed_lease}
+          | {:error,
+             :invalid_secret | :invalid_ttl | :subscription_limit | :routed_lease | :event_closed}
   def put_verified(store, %SubscriptionKey{} = key, secret, ttl_ms \\ nil) do
     put(store, key, secret, ttl_ms, :immediate)
+  end
+
+  @doc """
+  Opens or closes admission for a webhook event name on this store's node.
+
+  A closed name refuses new lease reservations, activations, and refreshes.
+  Applications can close admission before removing a catalog entry and
+  ending its existing subscriptions. Names start open when the store starts.
+
+  A name must be nonempty UTF-8 and fit within 16 KiB. Up to the configured
+  subscription limit of names can be closed at a time. This bound is separate
+  from the live lease count. Repeating a setting is idempotent.
+  An unavailable store, an update timeout, or a caller on a different node
+  returns `{:error, :store_unavailable}`.
+  """
+  @spec set_event_admission(GenServer.server(), String.t(), :open | :closed) ::
+          :ok | {:error, :invalid_event_admission | :event_admission_limit | :store_unavailable}
+  def set_event_admission(store, name, status)
+      when is_binary(name) and byte_size(name) in 1..@max_event_name_bytes and
+             status in [:open, :closed] do
+    if String.valid?(name),
+      do: update_event_admission(store, :binary.copy(name), status),
+      else: {:error, :invalid_event_admission}
+  end
+
+  def set_event_admission(_store, _name, _status), do: {:error, :invalid_event_admission}
+
+  defp update_event_admission(store, name, status) do
+    outcome = RouteOutcome.new(@route_commit_ms)
+
+    try do
+      result =
+        GenServer.call(store, {:set_event_admission, name, status, outcome}, @route_commit_ms)
+
+      RouteOutcome.resolve(outcome, result)
+    rescue
+      ArgumentError ->
+        RouteOutcome.resolve(outcome, {:error, :store_unavailable})
+    catch
+      :exit, {_reason, {GenServer, :call, _args}} ->
+        RouteOutcome.resolve(outcome, {:error, :store_unavailable})
+    after
+      RouteOutcome.close(outcome)
+    end
   end
 
   @doc false
@@ -219,13 +265,33 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
 
     if is_integer(limit) and limit > 0 and is_function(clock, 0) do
       schedule_sweep()
-      {:ok, %{entries: %{}, watchers: %{}, pending: %{}, limit: limit, clock: clock}}
+
+      {:ok,
+       %{
+         entries: %{},
+         watchers: %{},
+         pending: %{},
+         closed_events: MapSet.new(),
+         limit: limit,
+         clock: clock
+       }}
     else
       {:stop, :invalid_options}
     end
   end
 
   @impl true
+  def handle_call({:set_event_admission, name, status, outcome}, {owner, _tag}, state) do
+    with true <- route_current?(outcome.deadline, owner),
+         {:ok, closed_events} <- updated_event_admission(state, name, status),
+         true <- RouteOutcome.commit(outcome, :ok) do
+      {:reply, :ok, Map.put(state, :closed_events, closed_events)}
+    else
+      {:error, _reason} = error -> {:reply, error, state}
+      false -> {:reply, {:error, :store_unavailable}, state}
+    end
+  end
+
   def handle_call({:put, _record, _ttl, {:reserve, _deadline}}, {owner, _tag}, state)
       when node(owner) != node(),
       do: {:reply, {:error, :remote_activation}, state}
@@ -235,23 +301,22 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
     id = scope(key)
     {current, state} = current(state, id, now)
 
-    case check_reservation(state, id, mode, owner, current) do
-      :ok ->
-        routed? = match?({:reserve, _deadline}, mode)
-        worker = if routed?, do: live_worker(state, id)
+    with :ok <- check_event_admission(state, key.name),
+         :ok <- check_reservation(state, id, mode, owner, current) do
+      routed? = match?({:reserve, _deadline}, mode)
+      worker = if routed?, do: live_worker(state, id)
 
-        if is_pid(worker) do
-          {:reply, {:ok, worker, current}, state}
-        else
-          record = grant(%{record | routed?: routed?}, ttl, now, wall_time)
+      if is_pid(worker) do
+        {:reply, {:ok, worker, current}, state}
+      else
+        record = grant(%{record | routed?: routed?}, ttl, now, wall_time)
 
-          state
-          |> prepare_lease(current, record, now, mode)
-          |> reserve_activation(mode, id, owner, current)
-        end
-
-      {:error, _reason} = error ->
-        {:reply, error, state}
+        state
+        |> prepare_lease(current, record, now, mode)
+        |> reserve_activation(mode, id, owner, current)
+      end
+    else
+      {:error, _reason} = error -> {:reply, error, state}
     end
   end
 
@@ -263,7 +328,8 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
     {now, wall_time} = state.clock.()
     {current, state} = current(state, id, now)
 
-    with true <- route_current?(deadline, owner),
+    with :ok <- check_event_admission(state, id.name),
+         true <- route_current?(deadline, owner),
          %Record{lease: ^lease} <- current,
          ^worker <- live_worker(state, id),
          record = grant(%{current | secret: secret}, ttl, now, wall_time),
@@ -272,6 +338,7 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
       {:reply, {:ok, :refreshed, _record}, state} = save_lease(state, current, record, now)
       {:reply, result, state}
     else
+      {:error, :event_closed} = error -> {:reply, error, state}
       _stale -> {:reply, {:error, :activation_expired}, state}
     end
   end
@@ -357,7 +424,8 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
     {now, _wall_time} = state.clock.()
     {record, state} = current(state, id, now)
 
-    with true <- route_current?(deadline, owner),
+    with :ok <- check_event_admission(state, id.name),
+         true <- route_current?(deadline, owner),
          %Record{lease: ^lease} <- record,
          %{owner: ^owner} <- Map.get(state.pending, id),
          worker when is_pid(worker) <- live_worker(state, id),
@@ -366,6 +434,7 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
       send(worker, {:snodo_webhook_lease_active, self(), lease})
       {:reply, result, clear_activation(state, id)}
     else
+      {:error, :event_closed} = error -> {:reply, error, state}
       _missing -> {:reply, :not_found, state}
     end
   end
@@ -471,6 +540,27 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
         routed?: existing.routed?,
         previous_secret: previous_secret(existing, record.secret, now)
     }
+  end
+
+  defp updated_event_admission(state, name, :open),
+    do: {:ok, MapSet.delete(closed_events(state), name)}
+
+  defp updated_event_admission(state, name, :closed) do
+    closed = closed_events(state)
+
+    if MapSet.member?(closed, name) or MapSet.size(closed) < state.limit do
+      {:ok, MapSet.put(closed, name)}
+    else
+      {:error, :event_admission_limit}
+    end
+  end
+
+  # A running store can predate the admission setting after a code upgrade.
+  defp closed_events(%{closed_events: closed}), do: closed
+  defp closed_events(_state), do: MapSet.new()
+
+  defp check_event_admission(state, name) do
+    if MapSet.member?(closed_events(state), name), do: {:error, :event_closed}, else: :ok
   end
 
   defp check_reservation(_state, _id, :immediate, _owner, %Record{routed?: true}),

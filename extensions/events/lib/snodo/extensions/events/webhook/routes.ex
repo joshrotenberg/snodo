@@ -6,7 +6,7 @@ defmodule Snodo.Extensions.Events.Webhook.Routes do
   alias Snodo.{Context, Error, Result}
   alias Snodo.Extension.Method
   alias Snodo.Extensions.Events
-  alias Snodo.Extensions.Events.Request
+  alias Snodo.Extensions.Events.{Catalog, Request}
   alias Snodo.Extensions.Events.Webhook.{Admission, RouteOutcome, SubscriptionStore, Worker}
 
   @version "2026-07-28"
@@ -206,6 +206,7 @@ defmodule Snodo.Extensions.Events.Webhook.Routes do
   end
 
   defp activation_error({:error, %Error{}} = error), do: error
+  defp activation_error({:error, :event_closed}), do: {:error, Catalog.not_found_error()}
 
   defp activation_error(_problem),
     do: {:error, Error.internal("Could not activate Events webhook source")}

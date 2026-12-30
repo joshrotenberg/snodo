@@ -250,6 +250,80 @@ defmodule Snodo.Extensions.Events.WebhookSubscriptionTest do
     assert_receive {:DOWN, ^worker_monitor, :process, ^worker, :normal}
   end
 
+  test "event admission is scoped by name and uses a separate bounded set" do
+    {store, _clock} = store(limit: 1)
+    key = key()
+    assert {:ok, other} = SubscriptionKey.new("alice", @url, "other.changed")
+    assert :ok = SubscriptionStore.set_event_admission(store, @name, :closed)
+    assert :ok = SubscriptionStore.set_event_admission(store, @name, :closed)
+
+    assert {:error, :event_admission_limit} =
+             SubscriptionStore.set_event_admission(store, other.name, :closed)
+
+    assert {:error, :event_closed} = SubscriptionStore.put_verified(store, key, secret(7))
+    assert {:error, :event_closed} = SubscriptionStore.reserve(store, key, secret(7), nil)
+    assert {:ok, :created, _record} = SubscriptionStore.put_verified(store, other, secret(7))
+    assert {:ok, _record} = SubscriptionStore.delete(store, other)
+
+    assert :ok = SubscriptionStore.set_event_admission(store, @name, :open)
+    assert :ok = SubscriptionStore.set_event_admission(store, @name, :open)
+    assert :ok = SubscriptionStore.set_event_admission(store, other.name, :closed)
+    assert {:ok, :created, _record} = SubscriptionStore.put_verified(store, key, secret(7))
+  end
+
+  test "a store started before event admission settings retains its grants" do
+    {store, _clock} = store()
+    key = key()
+    assert {:ok, :created, original} = SubscriptionStore.put_verified(store, key, secret(7))
+    :sys.replace_state(store, &Map.delete(&1, :closed_events))
+
+    assert {:ok, :refreshed, ^original} = SubscriptionStore.put_verified(store, key, secret(7))
+    assert :ok = SubscriptionStore.set_event_admission(store, @name, :closed)
+    assert {:error, :event_closed} = SubscriptionStore.put_verified(store, key, secret(11))
+    assert {:ok, ^original} = SubscriptionStore.get(store, key)
+  end
+
+  test "event admission rejects malformed names and unknown settings" do
+    {store, _clock} = store()
+
+    for {name, status} <- [
+          {"", :closed},
+          {<<255>>, :closed},
+          {String.duplicate("x", 16_385), :open},
+          {@name, :disabled}
+        ] do
+      assert {:error, :invalid_event_admission} =
+               SubscriptionStore.set_event_admission(store, name, status)
+    end
+  end
+
+  test "event admission returns store unavailable when the store registry is down" do
+    registry = __MODULE__.EventAdmissionRegistry
+    start_supervised!({Registry, keys: :unique, name: registry}, id: :event_admission_registry)
+    name = {:via, Registry, {registry, :store}}
+    start_supervised!({SubscriptionStore, name: name}, restart: :temporary)
+
+    assert :ok = SubscriptionStore.set_event_admission(name, @name, :closed)
+    assert :ok = stop_supervised(:event_admission_registry)
+
+    assert {:error, :store_unavailable} =
+             SubscriptionStore.set_event_admission(name, @name, :open)
+  end
+
+  test "an abandoned event admission change cannot commit after the store resumes" do
+    {store, _clock} = store()
+    assert :ok = :sys.suspend(store)
+
+    try do
+      assert {:error, :store_unavailable} =
+               SubscriptionStore.set_event_admission(store, @name, :closed)
+    after
+      assert :ok = :sys.resume(store)
+    end
+
+    assert {:ok, :created, _record} = SubscriptionStore.put_verified(store, key(), secret(7))
+  end
+
   test "rotates signing secrets for five minutes without extending the grace on ordinary refresh" do
     {store, clock} = store()
     key = key()
