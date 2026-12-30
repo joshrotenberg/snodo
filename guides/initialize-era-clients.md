@@ -385,6 +385,52 @@ rejected `tools/list` with the same error. Use the stateless route for
 [Kotlin stateful route][kotlin-sdk-stateful] and
 [stateless request routing][kotlin-sdk-stateless]
 
+## Official Ruby SDK
+
+On 2026-12-30, Ruby SDK 1.15.0 on Ruby 4.1.0 and Snodo revision `74a70ed`
+listed and called a tool over stdio and loopback Streamable HTTP. The
+Snodo fixtures enabled initialize-era sessions. Successful calls
+preserved the Unicode input. [Ruby SDK 1.15.0][ruby-sdk-release]
+
+With either bundled transport, `MCP::Client#connect` defaults to automatic
+negotiation. It tries `server/discover` first and falls back to `initialize`
+on the legacy-only fixtures. `mode: :legacy` starts with `initialize`.
+`mode: :modern` requires the modern lifecycle.
+[Ruby client connection options][ruby-sdk-client]
+
+| Protocols enabled on Snodo | Default on both transports | Legacy mode | Modern mode |
+| --- | --- | --- | --- |
+| All three Snodo dialects | 2026-07-28 | 2025-11-25 | 2026-07-28 |
+| 2026-07-28 only | 2026-07-28 | Rejected | 2026-07-28 |
+| 2025-11-25 only | 2025-11-25 | 2025-11-25 | Rejected |
+| 2025-06-18 only | 2025-06-18 | 2025-06-18 | Rejected |
+
+On legacy-only HTTP fixtures, the discovery probe received HTTP 400 with
+`-32022`. The fallback sent `initialize` without a
+`MCP-Protocol-Version` header and proposed 2025-11-25 in the body. The
+June-only fixture selected 2025-06-18. An explicit 2026-07-28 request
+propagated the discovery rejection on both transports.
+
+With `mode` unset, an explicit legacy version skips discovery and becomes
+the `initialize` proposal. The client can accept another supported legacy
+version in the response. This June proposal negotiated 2025-06-18 on a
+mixed fixture and 2025-11-25 on a November-only fixture. Read
+`client.protocol_version` for the negotiated value.
+[Ruby legacy version selection][ruby-sdk-legacy]
+
+```ruby
+client.connect(protocol_version: "2025-06-18")
+```
+
+In the reverse direction, `Snodo.Client` selected 2026-07-28 over stdio
+and on Puma with both Ruby HTTP transport settings. Modern HTTP requests
+carried no session ID even when the transport could create initialize-era
+sessions. Both legacy pins passed on stdio and both HTTP settings. With
+Ruby's default `stateless: false`, the Snodo client reused the session ID
+from `initialize` on subsequent legacy requests. With `stateless: true`,
+legacy `initialize` succeeded without issuing a session ID.
+[Ruby HTTP routing][ruby-sdk-http] and [legacy session handling][ruby-sdk-session]
+
 ## Native client evidence
 
 HTTP loopback checks on 2026-09-21 against a real application server:
@@ -570,6 +616,11 @@ the same protocol version that the fixture recorded.
 [kotlin-sdk-client]: https://github.com/modelcontextprotocol/kotlin-sdk/blob/0.17.1/kotlin-sdk-client/src/commonMain/kotlin/io/modelcontextprotocol/kotlin/sdk/client/VersionNegotiation.kt#L21-L53
 [kotlin-sdk-stateful]: https://github.com/modelcontextprotocol/kotlin-sdk/blob/0.17.1/kotlin-sdk-server/src/commonMain/kotlin/io/modelcontextprotocol/kotlin/sdk/server/KtorServer.kt#L235-L241
 [kotlin-sdk-stateless]: https://github.com/modelcontextprotocol/kotlin-sdk/blob/0.17.1/kotlin-sdk-server/src/commonMain/kotlin/io/modelcontextprotocol/kotlin/sdk/server/KtorServer.kt#L471-L481
+[ruby-sdk-release]: https://github.com/modelcontextprotocol/ruby-sdk/releases/tag/v1.15.0
+[ruby-sdk-client]: https://github.com/modelcontextprotocol/ruby-sdk/blob/v1.15.0/lib/mcp/client.rb#L263-L271
+[ruby-sdk-legacy]: https://github.com/modelcontextprotocol/ruby-sdk/blob/v1.15.0/lib/mcp/client/http.rb#L686-L747
+[ruby-sdk-http]: https://github.com/modelcontextprotocol/ruby-sdk/blob/v1.15.0/lib/mcp/server/transports/streamable_http_transport.rb#L596-L649
+[ruby-sdk-session]: https://github.com/modelcontextprotocol/ruby-sdk/blob/v1.15.0/lib/mcp/server/transports/streamable_http_transport.rb#L2377-L2387
 [inspector-cli]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/clients/cli/README.md
 [inspector-era]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/docs/mcp-server-configuration.md#inspector-specific-per-server-fields
 [inspector-events-fixture]: https://github.com/joshrotenberg/snodo/blob/main/interop/official_client/events_fixture.exs
