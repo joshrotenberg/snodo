@@ -336,6 +336,55 @@ In the reverse direction, `Snodo.Client` connected to C# SDK servers over
 both transports. It selected 2026-07-28 against default and modern-only
 servers and initialized successfully against either legacy-only server.
 
+## Official Kotlin SDK
+
+On 2026-12-30, Kotlin SDK 0.17.1 on JVM 21 and Snodo revision `9a7a1e9`
+listed and called a tool over stdio and loopback Streamable HTTP with Ktor
+CIO 3.6.1. The Snodo fixtures enabled initialize-era sessions. Successful
+calls preserved the Unicode input. [Kotlin SDK 0.17.1][kotlin-sdk-release]
+
+The default Kotlin client starts with `initialize` and proposes 2025-11-25.
+Set the experimental `VersionNegotiationMode.Auto` to start with
+`server/discover` and allow fallback to `initialize`.
+[Kotlin client negotiation modes][kotlin-sdk-client]
+
+```kotlin
+import io.modelcontextprotocol.kotlin.sdk.ExperimentalMcpApi
+import io.modelcontextprotocol.kotlin.sdk.client.Client
+import io.modelcontextprotocol.kotlin.sdk.client.ClientOptions
+import io.modelcontextprotocol.kotlin.sdk.client.VersionNegotiationMode
+import io.modelcontextprotocol.kotlin.sdk.types.Implementation
+
+@OptIn(ExperimentalMcpApi::class)
+fun snodoClient() = Client(
+    Implementation(name = "snodo-client", version = "1.0.0"),
+    ClientOptions(versionNegotiation = VersionNegotiationMode.Auto),
+)
+```
+
+| Protocols enabled on Snodo | Default client on both transports | Auto on both transports |
+| --- | --- | --- |
+| All three Snodo dialects | 2025-11-25 | 2026-07-28 |
+| 2026-07-28 only | Rejected | 2026-07-28 |
+| 2025-11-25 only | 2025-11-25 | 2025-11-25 |
+| 2025-06-18 only | 2025-06-18 | 2025-06-18 |
+
+On legacy-only HTTP fixtures, the discovery probe received HTTP 400 with
+`-32022`. The fallback sent `initialize` without a
+`MCP-Protocol-Version` header and proposed 2025-11-25 in the body. The
+June-only fixture selected 2025-06-18. `VersionNegotiationMode.Pin("2026-07-28")`
+required the modern dialect on both transports.
+
+In the reverse direction, `Snodo.Client` used 2026-07-28 over stdio and
+against Kotlin's `mcpStatelessStreamableHttp` route. The stateful
+`mcpStreamableHttp` route returned HTTP 400 with `-32000` ("Server not
+initialized") during discovery, so the default Snodo client fell back to
+2025-11-25. Pinning 2026-07-28 skips discovery, and the stateful route then
+rejected `tools/list` with the same error. Use the stateless route for
+2026-07-28 over HTTP. Both legacy pins passed over stdio and on both routes.
+[Kotlin stateful route][kotlin-sdk-stateful] and
+[stateless request routing][kotlin-sdk-stateless]
+
 ## Native client evidence
 
 HTTP loopback checks on 2026-09-21 against a real application server:
@@ -517,6 +566,10 @@ the same protocol version that the fixture recorded.
 [csharp-sdk-release]: https://github.com/modelcontextprotocol/csharp-sdk/releases/tag/v2.5.0
 [csharp-sdk-http]: https://github.com/modelcontextprotocol/csharp-sdk/blob/v2.5.0/src/ModelContextProtocol.Core/Client/McpHttpClient.cs#L17-L40
 [csharp-sdk-client]: https://github.com/modelcontextprotocol/csharp-sdk/blob/v2.5.0/src/ModelContextProtocol.Core/Client/McpClientOptions.cs#L51-L78
+[kotlin-sdk-release]: https://github.com/modelcontextprotocol/kotlin-sdk/releases/tag/0.17.1
+[kotlin-sdk-client]: https://github.com/modelcontextprotocol/kotlin-sdk/blob/0.17.1/kotlin-sdk-client/src/commonMain/kotlin/io/modelcontextprotocol/kotlin/sdk/client/VersionNegotiation.kt#L21-L53
+[kotlin-sdk-stateful]: https://github.com/modelcontextprotocol/kotlin-sdk/blob/0.17.1/kotlin-sdk-server/src/commonMain/kotlin/io/modelcontextprotocol/kotlin/sdk/server/KtorServer.kt#L235-L241
+[kotlin-sdk-stateless]: https://github.com/modelcontextprotocol/kotlin-sdk/blob/0.17.1/kotlin-sdk-server/src/commonMain/kotlin/io/modelcontextprotocol/kotlin/sdk/server/KtorServer.kt#L471-L481
 [inspector-cli]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/clients/cli/README.md
 [inspector-era]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/docs/mcp-server-configuration.md#inspector-specific-per-server-fields
 [inspector-events-fixture]: https://github.com/joshrotenberg/snodo/blob/main/interop/official_client/events_fixture.exs
