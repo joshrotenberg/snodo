@@ -37,6 +37,11 @@ result with the same subscription ID. A fresh catalog read omits the retired
 type, and new poll and push requests report `NotFound` with `kind: "event"`.
 [Python notification bindings][python-notifications]
 
+Cancelling a live push request closes the source with `cancelled` on stdio
+and `disconnected` on Streamable HTTP. The HTTP check also verifies that
+no cancellation notification is posted. A second push request uses the freed
+subscription slot on the same client.
+
 The SDK emits `Mcp-Name` from `name_param` and the test
 adds the fixture's Unicode `Mcp-Param-Region` mirror through the HTTP client's
 request hook. The TypeScript SDK's Events extension derives that mirror from
