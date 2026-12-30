@@ -13,7 +13,11 @@ for ebin <- [core_ebin, events_ebin] do
   Code.prepend_path(ebin)
 end
 
-if System.argv() == ["--plug"] do
+mode = List.first(System.argv())
+concurrent_push? = mode in ["--concurrent-push-http", "--concurrent-push-plug"]
+executor_options = if concurrent_push?, do: [max_concurrency: 1, max_queue: 0], else: []
+
+if mode in ["--plug", "--concurrent-push-plug"] do
   build =
     System.get_env("SNODO_PLUG_BUILD") ||
       Path.join(project, "integrations/plug/_build/dev/lib")
@@ -507,14 +511,14 @@ defmodule EventsFixture do
 
   @impl true
   def open(
-        %{"arguments" => %{"region" => "Silent cursorless region" = region}, "cursor" => nil},
+        %{"arguments" => %{"region" => "Idle cursorless region" = region}, "cursor" => nil},
         context,
         replay: false
       ) do
     handle = %{
       id: context.request_id,
       region: region,
-      silent_cursorless?: true,
+      idle_cursorless?: true,
       pulls: :atomics.new(1, [])
     }
 
@@ -564,7 +568,7 @@ defmodule EventsFixture do
      }}
   end
 
-  def next(%{silent_cursorless?: true} = handle, _opts) do
+  def next(%{idle_cursorless?: true} = handle, _opts) do
     case :atomics.add_get(handle.pulls, 1, 1) do
       1 -> {:event, occurrence("live:#{handle.id}", handle.region)}
       _position -> idle_position(nil)
@@ -700,23 +704,27 @@ case System.argv() do
   ["--stdio"] ->
     :ok = Snodo.Transport.Stdio.serve(EventsFixture.runtime(), max_subscriptions: 1)
 
-  [mode] when mode in ["--http", "--silent-push-http"] ->
-    max_subscriptions = if mode == "--silent-push-http", do: 2, else: 1
+  [mode] when mode in ["--http", "--silent-push-http", "--concurrent-push-http"] ->
+    max_subscriptions =
+      case mode do
+        "--concurrent-push-http" -> 3
+        "--silent-push-http" -> 2
+        "--http" -> 1
+      end
+
+    options = [runtime: EventsFixture.runtime(), port: 0, max_subscriptions: max_subscriptions]
 
     {:ok, listener} =
-      Snodo.Transport.StreamableHTTP.Server.start_link(
-        runtime: EventsFixture.runtime(),
-        port: 0,
-        max_subscriptions: max_subscriptions
-      )
+      Snodo.Transport.StreamableHTTP.Server.start_link(options ++ executor_options)
 
     IO.puts(JSON.encode!(%{url: Snodo.Transport.StreamableHTTP.Server.url(listener)}))
     IO.read(:stdio, :eof)
     :ok = GenServer.stop(listener)
 
-  ["--plug"] ->
-    {:ok, executor} = Snodo.Server.Executor.start_link()
+  [mode] when mode in ["--plug", "--concurrent-push-plug"] ->
+    {:ok, executor} = Snodo.Server.Executor.start_link(executor_options)
     {:ok, hub} = Snodo.Subscription.Hub.start_link()
+    max_subscriptions = if concurrent_push?, do: 3, else: 1
 
     {:ok, listener} =
       Bandit.start_link(
@@ -726,7 +734,7 @@ case System.argv() do
            executor: executor,
            disconnect_probe_ms: 10,
            subscription_keepalive_ms: 50,
-           max_subscriptions: 1},
+           max_subscriptions: max_subscriptions},
         ip: {127, 0, 0, 1},
         port: 0,
         startup_log: false

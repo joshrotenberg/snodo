@@ -100,6 +100,10 @@ their output as `official-client-acceptance`, including on check failures.
   the heartbeat cursor. The same iterator receives the resumed event.
   The cursorless case reconnects with explicit null and reports one
   `onGap(null)` before the resumed event.
+  Native HTTP and Plug each keep three push streams active while answering a
+  catalog request with a one-slot request executor and no queue. Each original
+  stream sends a heartbeat after the catalog response and releases its source
+  on cancellation.
   The HTTP checks verify a Base64 `Mcp-Name` for the Unicode poll event and a
   JSON refusal when the decoded name differs. They also observe Unicode
   `Mcp-Param-Region` headers and verify that delayed header and authorization
@@ -165,6 +169,7 @@ npm run check:oauth -- --embedded
 npm run check:events -- --stdio
 npm run check:events -- --http
 npm run check:events -- --plug
+npm run check:events -- --concurrent-push
 npm run check:events -- --silent-push
 npm run check:events -- --silent-push-cursorless
 npm run check:events -- --webhook
