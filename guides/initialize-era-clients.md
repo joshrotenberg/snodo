@@ -260,6 +260,29 @@ still listed tools on both initialize-era dialects. Grok Build reported a DNS
 error for `api2.cursor.sh` while connecting to the stdio server, and the fixture
 received no requests. Desktop tool calls still need verification.
 
+### Grok Build CLI
+
+On 2026-12-30, Grok Build CLI 2.0.31 ran on macOS arm64 with an isolated
+profile. Both MCP diagnostic commands sent `tools/list` on the successful
+connections below. The Snodo fixture at revision `02fddff`
+enabled sessions for initialize-era requests. [Grok CLI MCP configuration][grok-build-cli-mcp]
+
+```shell
+grok mcp doctor snodo --json
+grok mcp list-tools snodo
+```
+
+A separate headless run used a scripted loopback Chat Completions endpoint
+to request the forecast and check the returned city and protocol. On mixed
+fixtures, the HTTP diagnostics used `server/discover`, while the headless
+run used `initialize` on both transports.
+
+| Snodo fixture configuration | Diagnostic commands over stdio | Diagnostic commands over Streamable HTTP | Headless tool call on either transport |
+| --- | --- | --- | --- |
+| All three dialects | 2025-11-25 | 2026-07-28 | 2025-11-25 |
+| 2025-06-18 only | 2025-06-18 | 2025-06-18 | 2025-06-18 |
+| 2026-07-28 only | `initialize` rejected with JSON-RPC `-32600` | 2026-07-28 | Tool unavailable |
+
 ### Grok Build Agent SDK
 
 On 2026-12-30, Grok Build Agent SDK 0.8.8 (MCP TypeScript SDK 1.32.3) ran
@@ -292,4 +315,5 @@ the same protocol version that the fixture recorded.
 
 [vscode-tool-api]: https://code.visualstudio.com/api/references/vscode-api#lm.invokeTool
 [grok-build-extension-api]: https://docs.grok.com/build/agents-window/extension-api
+[grok-build-cli-mcp]: https://docs.grok.com/build/features/mcp-servers
 [grok-build-agent-sdk-tools]: https://docs.grok.com/build/agents-window/agent-sdk/reference/tools#call-a-tool-without-a-model-turn
