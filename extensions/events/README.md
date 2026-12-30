@@ -1,8 +1,8 @@
 # Snodo Events
 
-This development package serves SEP-3415 event discovery, polling, and push
-on MCP 2026-07-28. Use it as a Mix path dependency. The application supplies
-event data, cursors and access decisions.
+This development package serves SEP-3415 event discovery, polling, push,
+and opt-in webhook delivery on MCP 2026-07-28. Use it as a Mix path
+dependency. The application supplies event data, cursors and access decisions.
 
 ```elixir
 descriptor = %{
@@ -31,7 +31,9 @@ extensions = [
 Pass `extensions` to the server DSL or `Snodo.Server.Runtime.new/1`.
 Descriptors use their name as the description when omitted. Use remote
 function captures for callbacks configured through the server DSL. Each
-descriptor needs a poll callback, a push source, or both.
+descriptor needs at least one delivery mode. Set `:poll` for a poll
+callback, `:push` for a push source, or `webhook: true` with
+[webhook routes configured](#webhook-request-routes).
 
 ## Catalog changes
 
@@ -196,6 +198,11 @@ clients cancel by closing their request stream. Stdio clients send
 `notifications/cancelled` with the stream's request ID.
 
 ## Signed webhook messages
+
+The TypeScript SDK 2.6.0 server verifies callbacks with a challenge.
+Snodo's webhook admission uses an operator-approved HTTPS callback URL
+for each authenticated principal. The application supplies the HTTP sender.
+[TypeScript SDK 2.6.0 webhook setup](https://github.com/modelcontextprotocol/typescript-sdk/blob/v2.6.0/docs/servers/events.md#deliver-events-to-webhooks)
 
 `Snodo.Extensions.Events.Webhook.Message` builds the POST body and headers
 for an Events webhook sender. It accepts an occurrence or one of the
@@ -495,6 +502,19 @@ clears the streak. Each newly started worker starts with empty delivery
 history. Callback redirects follow the retry schedule and leave delivery
 status unchanged. The response reports the categories defined by
 [SEP-3415](https://modelcontextprotocol.io/seps/3415-events-extension#webhook-delivery-status).
+
+## SDK interoperability
+
+The pinned TypeScript SDK 2.6.0 client checks polling and push, plus webhook
+subscribe, signed delivery, refresh, and unsubscribe. The
+[TypeScript acceptance checks](../../interop/official_client/README.md) also
+exercise polling and push from Snodo against the TypeScript SDK server.
+
+The pinned Python SDK 2.4.1 checks Events through its generic method and
+notification APIs. The [Python interoperability checks](../../interop/official_python/README.md)
+cover catalog discovery and polling in both directions. The Python client
+also receives a server-initiated push termination and separately cancels a
+live push request.
 
 ## Limits and errors
 
