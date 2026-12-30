@@ -10,7 +10,7 @@ defmodule Snodo.Extensions.Events.Webhook.Admission do
   """
 
   alias Snodo.{Context, Error}
-  alias Snodo.Extensions.Events.Request
+  alias Snodo.Extensions.Events.{Catalog, Request}
   alias Snodo.Extensions.Events.Webhook.{Message, SubscriptionKey, SubscriptionStore}
   alias Snodo.Extensions.Events.Webhook.SubscriptionStore.Record
 
@@ -235,6 +235,9 @@ defmodule Snodo.Extensions.Events.Webhook.Admission do
 
       {:ok, _action, _record} = success ->
         success
+
+      {:error, :event_closed} ->
+        {:error, Catalog.not_found_error()}
 
       {:error, :subscription_limit} ->
         extension_error(-32_025, "Events webhook subscription limit reached", %{

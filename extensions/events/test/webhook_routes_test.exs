@@ -7,6 +7,7 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
   alias Snodo.Extensions.Events.Webhook.{
     Admission,
     RouteOutcome,
+    Routes,
     SubscriptionKey,
     SubscriptionStore,
     Worker
@@ -474,6 +475,116 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
     assert_receive {:DOWN, ^worker_monitor, :process, ^rebuilding, :normal}
   end
 
+  test "a subscribe waiting for its route lock respects closed event admission", fixture do
+    observer = self()
+    store = fixture.store
+
+    authorize = fn _arguments, _context ->
+      send(observer, :authorized)
+      :ok
+    end
+
+    runtime = runtime(fixture, events: [event(webhook: true, authorize: authorize)])
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    resource = {Routes, store, key.id}
+    lock = {resource, self()}
+    assert :global.set_lock(lock, [node()], 0)
+    trace = :trace.session_create(:events_webhook_route_lock, self(), [])
+
+    request =
+      try do
+        queued =
+          Task.async(fn ->
+            receive do
+              :start_request -> dispatch(runtime, @subscribe, subscribe())
+            end
+          end)
+
+        assert 1 =
+                 :trace.function(
+                   trace,
+                   {:global, :set_lock, 3},
+                   [{[{resource, :_}, :_, 0], [], [{:return_trace}]}],
+                   [:global]
+                 )
+
+        assert 1 = :trace.process(trace, queued.pid, true, [:call, :set_on_spawn])
+        send(queued.pid, :start_request)
+        assert_receive :authorized
+        assert_receive {:trace, _route, :return_from, {:global, :set_lock, 3}, false}
+        assert :ok = SubscriptionStore.set_event_admission(store, @name, :closed)
+        queued
+      after
+        :trace.session_destroy(trace)
+        :global.del_lock(lock, [node()])
+      end
+
+    assert %{"error" => %{"code" => -32_023, "data" => %{"kind" => "event"}}} =
+             Task.await(request)
+
+    assert :not_found = SubscriptionStore.get(store, key)
+    refute_received {:opened, _, _}
+    refute_received :authorized
+  end
+
+  test "closing event admission refuses a grant after its source has started", fixture do
+    observer = self()
+    start_source = opener(fixture, observer)
+
+    open = fn record, replay, context ->
+      result = start_source.(record, replay, context)
+      send(observer, {:source_started, self()})
+
+      receive do
+        :finish_source -> result
+      end
+    end
+
+    runtime = runtime(fixture, open: open)
+    request = Task.async(fn -> dispatch(runtime, @subscribe, subscribe()) end)
+    assert_receive {:opened, worker, _replay}
+    assert_receive {:source_started, source}
+    assert :ok = SubscriptionStore.set_event_admission(fixture.store, @name, :closed)
+    send(source, :finish_source)
+
+    assert %{"error" => %{"code" => -32_023, "data" => %{"kind" => "event"}}} =
+             Task.await(request)
+
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    assert :not_found = SubscriptionStore.get(fixture.store, key)
+    refute Process.alive?(worker)
+  end
+
+  test "closing event admission refuses a refresh after its worker snapshot", fixture do
+    runtime = runtime(fixture)
+    assert %{"result" => %{}} = dispatch(runtime, @subscribe, subscribe())
+    assert_receive {:opened, worker, _replay}
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    assert {:ok, original} = SubscriptionStore.get(fixture.store, key)
+
+    params =
+      subscribe()
+      |> put_in(["delivery", "secret"], "whsec_" <> Base.encode64(:binary.copy(<<5>>, 32)))
+      |> Map.put("ttlMs", 60_000)
+
+    :ok = :sys.install(worker, {:hold_admission_snapshot, &hold_refresh_snapshot/3, self()})
+    request = Task.async(fn -> dispatch(runtime, @subscribe, params) end)
+
+    try do
+      assert_receive {:holding_refresh_snapshot, ^worker}
+      assert :ok = SubscriptionStore.set_event_admission(fixture.store, @name, :closed)
+    after
+      send(worker, :finish_refresh_snapshot)
+    end
+
+    assert %{"error" => %{"code" => -32_023, "data" => %{"kind" => "event"}}} =
+             Task.await(request)
+
+    assert {:ok, ^original} = SubscriptionStore.get(fixture.store, key)
+    assert {:ok, ^worker} = SubscriptionStore.worker(fixture.store, original)
+    assert %{"result" => %{}} = dispatch(runtime, @unsubscribe, unsubscribe())
+  end
+
   test "an expired refresh leaves the live lease and its signing secret unchanged", fixture do
     assert %{"result" => %{}} = dispatch(runtime(fixture), @subscribe, subscribe())
     assert_receive {:opened, worker, _replay}
@@ -797,6 +908,22 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
     assert_receive {:DOWN, ^reservation_monitor, :process, ^reservation_owner, :killed}
     {rebuilding, worker_monitor}
   end
+
+  defp hold_refresh_snapshot(observer, {:in, {:"$gen_call", _from, :refresh_snapshot}}, _name) do
+    monitor = Process.monitor(observer)
+    send(observer, {:holding_refresh_snapshot, self()})
+
+    receive do
+      :finish_refresh_snapshot ->
+        Process.demonitor(monitor, [:flush])
+        :done
+
+      {:DOWN, ^monitor, :process, ^observer, _reason} ->
+        :done
+    end
+  end
+
+  defp hold_refresh_snapshot(observer, _event, _name), do: observer
 
   defp suspend_activation_caller(observer, {:in, {:"$gen_call", {caller, _tag}, request}}, _name)
        when elem(request, 0) == :commit_activation do
