@@ -1037,27 +1037,36 @@ function sseFrames(text) {
   });
 }
 
-function silencePushAfterHeartbeat(response, silence, heartbeatCursor) {
+function silencePushAfterHeartbeat(response, silence, heartbeatCursor, signal) {
   assert.match(response.headers.get("content-type"), /^text\/event-stream\b/);
   const reader = response.body.getReader();
+  const cancelReader = (reason) => {
+    signal.removeEventListener("abort", abortReader);
+    return reader.cancel(reason);
+  };
+  // The wrapper owns the upstream reader, so abort must cancel that read too.
+  const abortReader = () => { void cancelReader(signal.reason).catch(() => {}); };
+  if (signal.aborted) abortReader();
+  else signal.addEventListener("abort", abortReader, { once: true });
+
   const observed = new ReadableStream({
     async pull(controller) {
       try {
         const { done, value } = await reader.read();
         if (done) {
+          signal.removeEventListener("abort", abortReader);
           silence.endedAt = performance.now();
           controller.close();
         } else {
           controller.enqueue(value);
         }
       } catch (error) {
+        signal.removeEventListener("abort", abortReader);
         silence.endedAt = performance.now();
         controller.error(error);
       }
     },
-    cancel(reason) {
-      return reader.cancel(reason);
-    },
+    cancel: cancelReader,
   });
   let pending = "";
   let muted = false;
@@ -1179,7 +1188,7 @@ async function silentPush(scenario) {
         const response = await fetch(new Request(request, {
           headers, body: JSON.stringify({ ...body, params }),
         }));
-        return first ? silencePushAfterHeartbeat(response, silence, scenario.heartbeatCursor) : response;
+        return first ? silencePushAfterHeartbeat(response, silence, scenario.heartbeatCursor, request.signal) : response;
       },
     });
     const events = new EventsClientExtension();
