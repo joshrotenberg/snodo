@@ -142,6 +142,26 @@ Against a snodo server with these dialects, a direct, stdio, or HTTP client
 negotiates without any application code: the runtime's registry (direct) or
 the probe (stdio and HTTP) picks the version.
 
+## Official Go SDK
+
+On 2026-12-30, Go SDK v1.9.1 and Snodo revision `4fa94c8` listed and
+called a tool in both directions over stdio and loopback Streamable HTTP.
+Both clients used their default negotiation settings. The tools returned
+the requested Unicode text. [Go SDK v1.9.1][go-sdk-release]
+
+| Protocols available on the server | Selection in both directions |
+| --- | --- |
+| All three Snodo dialects | `server/discover` selected 2026-07-28 |
+| 2026-07-28 only | `server/discover` selected 2026-07-28 |
+| 2025-11-25 only | After discovery was rejected, `initialize` selected 2025-11-25 |
+| 2025-06-18 only | After discovery was rejected, `initialize` selected 2025-06-18 |
+
+The HTTP fixtures enabled initialize-era sessions on Snodo and used
+`StreamableHTTPOptions.Stateless = true` on the Go server. With a stateful Go
+HTTP server and its default protocol list, Snodo fell back to 2025-11-25 and
+called the echo tool. The Go SDK serves 2026-07-28 over HTTP in stateless mode.
+[Go SDK HTTP transport][go-sdk-http]
+
 ## Native client evidence
 
 HTTP loopback checks on 2026-09-21 against a real application server:
@@ -309,6 +329,8 @@ In each successful call, the forecast preserved the city name and returned
 the same protocol version that the fixture recorded.
 
 [inspector-web-client]: https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector/web
+[go-sdk-release]: https://github.com/modelcontextprotocol/go-sdk/releases/tag/v1.9.1
+[go-sdk-http]: https://github.com/modelcontextprotocol/go-sdk/blob/v1.9.1/mcp/streamable.go#L1664-L1687
 [inspector-cli]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/clients/cli/README.md
 [inspector-era]: https://github.com/modelcontextprotocol/inspector/blob/2.21.0/docs/mcp-server-configuration.md#inspector-specific-per-server-fields
 [inspector-events-fixture]: https://github.com/joshrotenberg/snodo/blob/main/interop/official_client/events_fixture.exs
