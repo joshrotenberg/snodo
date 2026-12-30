@@ -102,6 +102,8 @@ defmodule Snodo.Extensions.Events.Webhook.Admission do
   has been withdrawn. The returned record lets the caller close its source.
   If the worker's shutdown cannot be confirmed, the internal error keeps
   the removed record in its cause as `{reason, record}` for source cleanup.
+  If the worker is an abandoned replacement, the cause also includes that
+  worker's PID as `{reason, record, worker_pid}`.
   """
   @spec unsubscribe(t(), map(), Context.t()) :: {:ok, Record.t()} | {:error, Error.t()}
   def unsubscribe(%__MODULE__{} = admission, params, %Context{} = context) do
@@ -158,6 +160,13 @@ defmodule Snodo.Extensions.Events.Webhook.Admission do
       {:error, reason, %Record{} = record} ->
         {:error,
          Error.internal("Events webhook worker shutdown could not be confirmed", {reason, record})}
+
+      {:error, reason, %Record{} = record, worker} ->
+        {:error,
+         Error.internal(
+           "Events webhook worker shutdown could not be confirmed",
+           {reason, record, worker}
+         )}
 
       {:error, :activation_expired} ->
         {:error, Error.internal("Events webhook subscription unavailable")}

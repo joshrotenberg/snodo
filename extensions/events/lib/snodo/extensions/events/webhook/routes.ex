@@ -173,7 +173,7 @@ defmodule Snodo.Extensions.Events.Webhook.Routes do
       success
     else
       problem ->
-        Admission.store_call(fn -> SubscriptionStore.delete_lease(store, record) end)
+        Admission.store_call(fn -> SubscriptionStore.abort_activation(store, record) end)
         activation_error(problem)
     end
   end

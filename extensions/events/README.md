@@ -260,11 +260,13 @@ with the record held when the delivery was queued and the same message
 on each attempt. It uses the live lease's latest secrets and rejects
 attempts for an expired or replaced lease.
 
-The default capacity is 1,024 live subscriptions. Set `:limit` when
+The store defaults to 1,024 subscription slots. Set `:limit` when
 starting the store to change it. A new subscription at capacity
 returns `{:error, :subscription_limit}`. Expired records are inaccessible
-and swept at one-minute intervals. Clients recreate subscriptions by
-refreshing after a store restart. The sender tracks the cursor separately
+and swept at one-minute intervals. An abandoned replacement worker holds
+its slot until it stops, including after the prior subscription has expired.
+Clients recreate subscriptions by refreshing after a store restart. The
+sender tracks the cursor separately
 with `Watermark`.
 
 `Snodo.Extensions.Events.Webhook.Admission` combines event authorization
@@ -379,9 +381,11 @@ lease, skips the sender, and reports `{:failed, :forbidden}` before stopping.
 A later authorized subscribe starts a fresh lease.
 Refreshing a lease keeps its worker and queue. Deletion, expiry, or loss
 of the store stops the worker and cancels active work. Unsubscribe waits
-up to five seconds for the worker to stop. If shutdown is unconfirmed,
-the admission error keeps the removed record in its local cause for
-source cleanup. The worker accepts occurrences of the subscribed event
+up to five seconds for the worker to stop. A shutdown that cannot be
+confirmed returns an internal error. Direct calls to `Admission.unsubscribe/3`
+include the removed record in the local error cause for source cleanup. If
+an abandoned replacement is still stopping, that cause also carries the
+replacement worker's PID. The worker accepts occurrences of the subscribed event
 and bounds each attempt by its remaining retry window. The application
 feeds the source and owns the HTTP sender.
 The sender propagates attempt-task cancellation to its HTTP operation.
@@ -414,10 +418,12 @@ before returning `{:ok, truncated?}`. The opener runs in a task with a
 five-second timeout. The worker buffers occurrences until activation succeeds.
 A subscribe result with a null cursor carries `"truncated" => false`.
 Return an `Snodo.Error` in an `{:error, error}` tuple if startup fails. The
-route removes the failed lease and closes an already attached worker. The
-store also cleans up unfinished startup if the request process terminates.
-The source owner monitors its worker and releases source resources when the
-worker stops.
+route discards the failed activation and closes an already attached worker. If a
+refresh was rebuilding a stopped worker, a failed startup preserves the prior
+grant until its original expiry, including its signing secrets. The store also
+rolls back unfinished startup if the request process terminates. A retry can
+rebuild the worker once the abandoned replacement has stopped. The source
+owner monitors its worker and releases source resources when the worker stops.
 
 The store rejects route mutations queued for five seconds or longer.
 Same-subscription operations have a ten-second timeout for lease mutation,
