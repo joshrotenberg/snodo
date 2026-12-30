@@ -1,21 +1,30 @@
-"""Acceptance checks using the unmodified official Python MCP client."""
+"""Acceptance checks using the unmodified official Python MCP SDK."""
 
 import asyncio
 import base64
 import json
 import os
+import signal
+import socket
 import sys
-from contextlib import AsyncExitStack, asynccontextmanager
+import time
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TextIO
 
 import httpx2
+import uvicorn
 from mcp import Client, MCPError, Method, StdioServerParameters, types
 from mcp.client import MCPMessage, SendNext
 from mcp.client.extension import ClientExtension, NotificationBinding
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.server import Server
+from mcp.server.stdio import stdio_server
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import ClientDisconnect
+from starlette.responses import JSONResponse, Response
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,6 +39,32 @@ EVENT_POLL_NAME = "santé.changed"
 LIVE_EVENT_NAME = "live.changed"
 RETIRING_EVENT_NAME = "retiring.changed"
 SUBSCRIPTION_ID = "io.modelcontextprotocol/subscriptionId"
+EVENTS_CLIENT_TIMEOUT = 15
+PYTHON_EVENTS_REGION_HEADER = "Event-Region"
+STDIO_BOOTSTRAP = """
+import os, runpy, sys, threading, time
+from pathlib import Path
+
+fixture, deadline, outcome_file = sys.argv[1:]
+outcome = Path(outcome_file)
+
+def expire():
+    try:
+        outcome.write_text("deadline exceeded", encoding="utf-8")
+    finally:
+        os._exit(1)
+
+watchdog = threading.Timer(max(0, float(deadline) - time.monotonic()), expire)
+watchdog.daemon = True
+watchdog.start()
+sys.argv = [fixture, "--serve-events-stdio"]
+try:
+    runpy.run_path(fixture, run_name="__main__")
+finally:
+    watchdog.cancel()
+    watchdog.join()
+outcome.write_text("clean", encoding="utf-8")
+"""
 
 
 class EventCatalog(types.Result):
@@ -550,6 +585,163 @@ async def events(transport: str):
             }
 
 
+def python_events_server():
+    peer = Server("python-events-interop", version="1.0.0")
+    peer.extensions[EVENTS_EXTENSION] = {}
+
+    async def list_events(context, _params):
+        assert context.protocol_version == "2026-07-28"
+        return EventCatalog(
+            events=[
+                {
+                    "name": EVENT_POLL_NAME,
+                    "description": "Replay a recorded health update",
+                    "delivery": ["poll"],
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"region": {"type": "string", "x-mcp-header": PYTHON_EVENTS_REGION_HEADER}},
+                        "required": ["region"],
+                    },
+                    "payloadSchema": {
+                        "type": "object",
+                        "properties": {"region": {"type": "string"}},
+                        "required": ["region"],
+                    },
+                }
+            ]
+        )
+
+    async def poll_event(context, params):
+        assert context.protocol_version == "2026-07-28"
+        assert params.name == EVENT_POLL_NAME
+        assert params.arguments == {"region": EVENT_REGION}
+        if params.cursor is None:
+            return EventBatch(cursor="before", events=[], hasMore=False, nextPollMs=30_000, truncated=False)
+
+        assert params.cursor == "before"
+        return EventBatch(
+            cursor="after",
+            events=[
+                {
+                    "name": EVENT_POLL_NAME,
+                    "eventId": "python-poll-1",
+                    "timestamp": "2026-12-01T00:00:00Z",
+                    "data": params.arguments,
+                }
+            ],
+            hasMore=False,
+            nextPollMs=30_000,
+            truncated=False,
+        )
+
+    peer.add_method(EVENTS_LIST, list_events)
+    peer.add_method(EVENTS_POLL, poll_event)
+    return peer
+
+
+async def serve_python_events_stdio():
+    peer = python_events_server()
+    async with stdio_server() as (read, write):
+        await peer.run(read, write, peer.create_initialization_options(), raise_exceptions=True)
+
+
+async def run_snodo_events_client(*args: str):
+    process = await asyncio.create_subprocess_exec(
+        ELIXIR,
+        str(HERE / "events_client.exs"),
+        *args,
+        cwd=ROOT,
+        env=ENV,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=os.name == "posix",
+    )
+    output = asyncio.create_task(process.communicate())
+    try:
+        stdout, stderr = await asyncio.wait_for(asyncio.shield(output), EVENTS_CLIENT_TIMEOUT)
+    except BaseException:
+        # The stdio peer inherits the pipes and can still hold them after Elixir exits.
+        with suppress(ProcessLookupError):
+            if os.name == "posix":
+                os.killpg(process.pid, signal.SIGKILL)
+            elif process.returncode is None:
+                process.kill()
+        with suppress(TimeoutError):
+            await asyncio.wait_for(output, 5)
+        raise
+    assert process.returncode == 0, stderr.decode(errors="replace")
+    return json.loads(stdout)
+
+
+async def check_events_mirrors(request, call_next):
+    # The SDK compares decoded Mcp-Name values. Check the wire encoding and
+    # the Events argument mirror here.
+    if request.method == "POST" and request.headers.get("Mcp-Method") == EVENTS_POLL.name:
+        try:
+            message = types.JSONRPCRequest.model_validate(await request.json())
+            params = EventSubscriptionParams.model_validate(message.params)
+        except ClientDisconnect:
+            return Response(status_code=400)
+        except ValueError:
+            return await call_next(request)
+        if message.method == EVENTS_POLL.name:
+            mirrors = {
+                "Mcp-Name": params.name,
+                f"Mcp-Param-{PYTHON_EVENTS_REGION_HEADER}": params.arguments.get("region"),
+            }
+            for header, value in mirrors.items():
+                if value is None:
+                    expected = []
+                elif value.isascii():
+                    expected = [value]
+                else:
+                    encoded = base64.b64encode(value.encode()).decode("ascii")
+                    expected = [f"=?base64?{encoded}?="]
+                if request.headers.getlist(header) != expected:
+                    return JSONResponse(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": message.id,
+                            "error": {"code": -32_020, "message": f"{header} must mirror the request body"},
+                        },
+                        status_code=400,
+                    )
+    return await call_next(request)
+
+
+async def events_against_python(transport: str):
+    if transport == "stdio":
+        # OTP can put its stdio port in a separate session from Elixir.
+        # Give that peer the same deadline before it imports the SDK.
+        with TemporaryDirectory() as directory:
+            marker = Path(directory) / "peer-outcome"
+            deadline = str(time.monotonic() + EVENTS_CLIENT_TIMEOUT)
+            report = await run_snodo_events_client(
+                "--stdio", sys.executable, "-c", STDIO_BOOTSTRAP,
+                str(Path(__file__).resolve()), deadline, str(marker),
+            )
+            outcome = marker.read_text(encoding="utf-8") if marker.is_file() else "no exit marker"
+            assert outcome == "clean", f"Python stdio fixture did not exit cleanly: {outcome}"
+            return report
+
+    app = python_events_server().streamable_http_app(json_response=True, stateless_http=True)
+    app.add_middleware(BaseHTTPMiddleware, dispatch=check_events_mirrors)
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}/mcp"
+        web_server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="on"))
+        serving = asyncio.create_task(web_server.serve(sockets=[listener]))
+        try:
+            report = await run_snodo_events_client("--http", url)
+        finally:
+            web_server.should_exit = True
+            await asyncio.wait_for(serving, 5)
+        lifespan = web_server.lifespan
+        assert lifespan.shutdown_event.is_set() and not (lifespan.shutdown_failed or lifespan.error_occurred), (
+            "Python HTTP fixture did not shut down cleanly"
+        )
+        return report
+
+
 async def main():
     baseline_checks = [
         await baseline(transport, version)
@@ -564,6 +756,7 @@ async def main():
         for version in ("2025-11-25", "2025-06-18")
     ]
     event_checks = [await events(transport) for transport in TRANSPORTS]
+    events_server_checks = [await events_against_python(transport) for transport in TRANSPORTS]
     print(
         json.dumps(
             {
@@ -572,10 +765,14 @@ async def main():
                 "progress": progress_checks,
                 "sessions": session_checks,
                 "events": event_checks,
+                "events_server": events_server_checks,
             }
         )
     )
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    if sys.argv[1:] == ["--serve-events-stdio"]:
+        asyncio.run(serve_python_events_stdio())
+    else:
+        asyncio.run(main())

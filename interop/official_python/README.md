@@ -1,7 +1,7 @@
-# Official Python client acceptance
+# Official Python SDK interoperability
 
-These checks use the unmodified official `mcp` Python SDK against Snodo's
-public server APIs. `pyproject.toml` pins the SDK and `uv.lock` pins its
+These checks use the unmodified official `mcp` Python SDK with Snodo's
+public client and server APIs. `pyproject.toml` pins the SDK and `uv.lock` pins its
 dependencies. Python 3.13 and uv 0.12.21 are required.
 
 From the repository root:
@@ -47,15 +47,23 @@ adds the fixture's Unicode `Mcp-Param-Region` mirror through the HTTP client's
 request hook. The TypeScript SDK's Events extension derives that mirror from
 the event descriptor. [Python method API][python-method] · [TypeScript Events API][ts-events]
 
-The HTTP fixtures bind to loopback on an ephemeral port and stop on stdin EOF.
-The checks do not visit elicitation URLs or call public services. A passing
+The Snodo HTTP fixtures bind to loopback on an ephemeral port and stop on
+stdin EOF. The checks do not visit elicitation URLs or call public services. A passing
 result prints a JSON summary. CI runs the same command and uploads its output
-even on failure. The reverse direction, Snodo.Client against official Python
-servers, remains future work as the client gains more feature coverage.
+even on failure.
+
+The `events_server` check uses `Snodo.Client` with a Python SDK server over
+stdio and loopback Streamable HTTP on 2026-07-28. The server advertises Events
+and registers `events/list` and `events/poll` through `Server.add_method()`.
+Snodo discovers the catalog, polls from the current position, and uses the
+returned cursor to replay a Unicode-named event. On HTTP the SDK checks
+`Mcp-Name`, and the fixture checks the catalog's Unicode region argument
+mirror. [Python server method registration][python-server-method]
 
 `SNODO_ELIXIR` selects the Elixir executable. `SNODO_EBIN` overrides the default
 `_build/dev/lib/snodo/ebin` directory.
 
 [python-method]: https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/src/mcp/_method.py
 [python-notifications]: https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/src/mcp/client/extension.py
+[python-server-method]: https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/src/mcp/server/lowlevel/server.py#L586-L605
 [ts-events]: https://github.com/modelcontextprotocol/typescript-sdk/tree/v2.6.0/packages/client/src/ext/events
