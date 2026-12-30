@@ -105,6 +105,10 @@ class EventTerminated(types.NotificationParams):
     error: types.ErrorData
 
 
+class PushCancellation(types.Result):
+    requestId: int | str
+
+
 class PushNotifications(ClientExtension):
     identifier = EVENTS_EXTENSION
 
@@ -132,6 +136,7 @@ EVENTS_POLL = Method("events/poll", EventSubscriptionParams, EventBatch, name_pa
 EVENTS_STREAM = Method("events/stream", EventSubscriptionParams, types.EmptyResult, name_param="name")
 EVENTS_ACTIVE = Method("notifications/events/active", EventActive, None)
 EVENTS_OCCURRENCE = Method("notifications/events/event", EventOccurrence, None)
+PUSH_CANCELLED = Method("fixture/push-cancelled", types.RequestParams, PushCancellation)
 
 
 class ObservePushRequests:
@@ -597,10 +602,12 @@ async def events(transport: str):
             }
 
 
-def python_events_server(*, push: bool):
+def python_events_server(*, push: bool, stdio: bool = False):
     peer = Server("python-events-interop", version="1.0.0")
     peer.extensions[EVENTS_EXTENSION] = {}
     event_consumed = asyncio.Event()
+    cancelled_request = asyncio.get_running_loop().create_future()
+    cancellation_notice = asyncio.get_running_loop().create_future() if stdio else None
 
     async def list_events(context, _params):
         assert context.protocol_version == "2026-07-28"
@@ -655,15 +662,22 @@ def python_events_server(*, push: bool):
         assert context.request_id is not None
         assert params.name == EVENT_POLL_NAME
         assert params.arguments == {"region": EVENT_REGION}
-        assert params.cursor == "before"
+        assert params.cursor in ("before", "after")
         meta = {SUBSCRIPTION_ID: context.request_id}
-
-        await context.session.notify(
-            EVENTS_ACTIVE,
-            EventActive.model_validate(
-                {"cursor": params.cursor, "truncated": False, "heartbeatMs": 30_000, "_meta": meta}
-            ),
+        active = EventActive.model_validate(
+            {"cursor": params.cursor, "truncated": False, "heartbeatMs": 30_000, "_meta": meta}
         )
+
+        if params.cursor == "after":
+            try:
+                await context.session.notify(EVENTS_ACTIVE, active)
+                # Keep the request open until the client cancels it.
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled_request.set_result(context.request_id)
+                raise
+
+        await context.session.notify(EVENTS_ACTIVE, active)
         await context.session.notify(
             EVENTS_OCCURRENCE,
             EventOccurrence.model_validate(
@@ -682,10 +696,25 @@ def python_events_server(*, push: bool):
         await asyncio.wait_for(event_consumed.wait(), 5)
         return types.EmptyResult.model_validate({"resultType": "complete", "_meta": meta})
 
+    async def push_cancelled(_context, _params):
+        request_id = await asyncio.wait_for(asyncio.shield(cancelled_request), 5)
+        if cancellation_notice is not None:
+            notice_id = await asyncio.wait_for(asyncio.shield(cancellation_notice), 5)
+            assert notice_id == request_id
+        return PushCancellation(requestId=request_id)
+
+    async def record_cancellation(_context, params):
+        cancellation_notice.set_result(params.request_id)
+
     peer.add_method(EVENTS_LIST, list_events)
     peer.add_method(EVENTS_POLL, poll_event)
     if push:
         peer.add_method(EVENTS_STREAM, stream_event)
+        peer.add_method(PUSH_CANCELLED, push_cancelled)
+    if stdio:
+        peer.add_notification_handler(
+            "notifications/cancelled", types.CancelledNotificationParams, record_cancellation,
+        )
     return peer
 
 
@@ -711,7 +740,7 @@ class ObserveStdioOutput(anyio.AsyncFile[str]):
 
 
 async def serve_python_events_stdio():
-    peer = python_events_server(push=True)
+    peer = python_events_server(push=True, stdio=True)
     output = ObserveStdioOutput(sys.stdout)
     with redirect_stdout(sys.stderr):
         async with stdio_server(stdout=output) as (read, write):
@@ -766,16 +795,31 @@ async def check_push_sse_completion(body, request_id, push_completed):
         yield chunk
 
 
-async def check_events_http(request, call_next, *, sse, push_completed):
+async def check_events_http(request, call_next, *, sse, push_completed, unexpected_posts):
     # The SDK compares decoded Mcp-Name values. Check the wire encoding and
     # the Events argument mirror here.
     method = request.headers.get("Mcp-Method")
-    if request.method == "POST" and method in (EVENTS_POLL.name, EVENTS_STREAM.name):
+    if request.method == "POST":
+        if method == "notifications/cancelled":
+            unexpected_posts.append(method)
+            return await call_next(request)
         try:
-            message = types.JSONRPCRequest.model_validate(await request.json())
-            params = EventSubscriptionParams.model_validate(message.params)
+            body = await request.json()
         except ClientDisconnect:
+            if sse:
+                unexpected_posts.append("POST disconnected before its method could be checked")
             return Response(status_code=400)
+        except ValueError:
+            if sse:
+                unexpected_posts.append("POST carried invalid JSON")
+            return await call_next(request)
+        if isinstance(body, dict) and body.get("method") == "notifications/cancelled":
+            unexpected_posts.append(body["method"])
+        if method not in (EVENTS_POLL.name, EVENTS_STREAM.name):
+            return await call_next(request)
+        try:
+            message = types.JSONRPCRequest.model_validate(body)
+            params = EventSubscriptionParams.model_validate(message.params)
         except ValueError:
             return await call_next(request)
         if message.method == method:
@@ -830,7 +874,11 @@ async def events_against_python(transport: str, *, sse: bool = False):
     # notifications on the POST response only in SSE mode.
     app = python_events_server(push=sse).streamable_http_app(json_response=not sse, stateless_http=True)
     push_completed = asyncio.Event()
-    app.add_middleware(BaseHTTPMiddleware, dispatch=partial(check_events_http, sse=sse, push_completed=push_completed))
+    unexpected_posts = []
+    app.add_middleware(
+        BaseHTTPMiddleware,
+        dispatch=partial(check_events_http, sse=sse, push_completed=push_completed, unexpected_posts=unexpected_posts),
+    )
     with socket.create_server(("127.0.0.1", 0)) as listener:
         url = f"http://127.0.0.1:{listener.getsockname()[1]}/mcp"
         web_server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="on"))
@@ -846,6 +894,7 @@ async def events_against_python(transport: str, *, sse: bool = False):
         )
         if sse:
             assert push_completed.is_set(), "Python HTTP peer did not send a verified push completion"
+            assert not unexpected_posts, f"unexpected HTTP POSTs: {unexpected_posts}"
         return report
 
 

@@ -105,7 +105,22 @@ try do
         Client.request(client, "events/poll", Map.put(params, "cursor", "after"), opts)
 
       {:closed, :complete} = Subscription.next(subscription, 5_000)
-      Map.put(report, :push, %{event_id: event_id, cursor: "after", complete: true})
+
+      {:ok, live_subscription} =
+        EventsClient.open_push(client, descriptor, %{"region" => region}, cursor: "after")
+
+      live_id = live_subscription.id
+      %{"cursor" => "after", "_meta" => %{^id_key => ^live_id}} = live_subscription.accepted
+
+      :ok = Subscription.close(live_subscription)
+      {:ok, %{"requestId" => ^live_id}} = Client.request(client, "fixture/push-cancelled")
+
+      Map.put(report, :push, %{
+        event_id: event_id,
+        cursor: "after",
+        complete: true,
+        cancelled: true
+      })
     else
       report
     end

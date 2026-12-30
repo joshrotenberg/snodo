@@ -68,6 +68,14 @@ The fixture verifies that final result and checks the reply content types
 for SSE and for the separate HTTP JSON polling lane.
 [Python server method registration][python-server-method] · [Python request-scoped notifications][python-server-notify]
 
+Snodo then opens another push stream at the delivered cursor and closes it
+while the Python handler is waiting. A fixture request on the same client
+confirms that the handler stopped with the matching request ID. On stdio the
+SDK also observes `notifications/cancelled` with that ID. On HTTP the
+response disconnect stops the handler, and the fixture expects zero
+cancellation POSTs.
+[Python HTTP disconnect handling][python-http-disconnect]
+
 `SNODO_ELIXIR` selects the Elixir executable. `SNODO_EBIN` overrides the default
 `_build/dev/lib/snodo/ebin` directory.
 
@@ -75,4 +83,5 @@ for SSE and for the separate HTTP JSON polling lane.
 [python-notifications]: https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/src/mcp/client/extension.py
 [python-server-method]: https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/src/mcp/server/lowlevel/server.py#L586-L605
 [python-server-notify]: https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/src/mcp/server/session.py#L153-L157
+[python-http-disconnect]: https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/src/mcp/server/_streamable_http_modern.py#L502-L525
 [ts-events]: https://github.com/modelcontextprotocol/typescript-sdk/tree/v2.6.0/packages/client/src/ext/events
