@@ -20,6 +20,10 @@ const elixir = process.env.SNODO_ELIXIR ?? "elixir";
 const env = { ...process.env, ERL_FLAGS: process.env.ERL_FLAGS ?? "+S 4:4" };
 const protocol = "2026-07-28";
 const subscriptionKey = "io.modelcontextprotocol/subscriptionId";
+const pushNotificationMethods = new Set([
+  "notifications/events/active", "notifications/events/event", "notifications/events/heartbeat",
+  "notifications/events/error", "notifications/events/terminated",
+]);
 const addedType = "catalog.added";
 const cursorlessType = "cursorless.changed";
 const retiringType = "retiring.changed";
@@ -866,10 +870,11 @@ async function concurrentPush(transportName) {
     const transport = new StreamableHTTPClientTransport(endpoint, {
       fetch: async (input, init) => {
         const request = new Request(input, init);
-        if (request.headers.get("mcp-method") !== "events/stream") return fetch(request);
+        const method = request.headers.get("mcp-method");
+        if (!["events/stream", "subscriptions/listen"].includes(method)) return fetch(request);
 
         const { id } = await request.clone().json();
-        const exchange = { heartbeats: observe(), observer: new AbortController() };
+        const exchange = { frames: observe(), observer: new AbortController() };
         exchanges.set(id, exchange);
         request.signal.addEventListener("abort", () => { exchange.abortedAt = performance.now(); }, { once: true });
         const response = await fetch(request);
@@ -882,17 +887,18 @@ async function concurrentPush(transportName) {
         const [clientBody, observerBody] = response.body.tee();
         // Drain this branch independently so SDK backpressure cannot hide early EOF.
         let pending = "";
+        let skipLf = false;
         const records = new WritableStream({
           write(chunk) {
-            pending += chunk;
+            if (!chunk) return;
+            const input = skipLf && chunk.startsWith("\n") ? chunk.slice(1) : chunk;
+            skipLf = chunk.endsWith("\r");
+            pending += input.replace(/\r\n?/gu, "\n");
             let boundary;
-            while ((boundary = /\r?\n\r?\n/u.exec(pending))) {
-              const end = boundary.index + boundary[0].length;
-              const [message] = sseFrames(pending.slice(0, end));
+            while ((boundary = pending.indexOf("\n\n")) >= 0) {
+              const end = boundary + 2;
+              for (const message of sseFrames(pending.slice(0, end))) exchange.frames.record(message);
               pending = pending.slice(end);
-              if (message?.method === "notifications/events/heartbeat" && message.params._meta[subscriptionKey] === id) {
-                exchange.heartbeats.record(performance.now());
-              }
             }
           },
         });
@@ -908,7 +914,7 @@ async function concurrentPush(transportName) {
     const pushes = [];
     const requestIds = [];
     const streams = (wire) => wire.sent.filter((message) => message.method === "events/stream");
-    const options = { name: cursorlessType, delivery: "push", arguments: { region: idleCursorlessRegion } };
+    const options = { name: cursorlessType, delivery: "push", arguments: { region: "Push routing region" } };
 
     return withCleanup(async () => {
       await client.connect(transport, { signal: AbortSignal.timeout(10_000) });
@@ -935,9 +941,7 @@ async function concurrentPush(transportName) {
         assert.ok(catalog.events.some(({ name }) => name === cursorlessType));
         assert.equal(wire.sent.slice(beforeCatalog).filter(({ method }) => method === "events/list").length, 1);
 
-        const listedAt = performance.now();
-        await Promise.all(requestIds.map((id) =>
-          exchanges.get(id).heartbeats.waitFor((at) => at >= listedAt, 5_000)));
+        await verifyPushResponseRouting(client, wire, exchanges, requestIds);
         assert.ok(!wire.received.values.some(({ id }) => requestIds.includes(id)),
           "expected all three responses to stay open before cancellation");
         assert.ok(!output.closed.values.some(({ id }) => requestIds.includes(id)),
@@ -946,6 +950,12 @@ async function concurrentPush(transportName) {
           const exchange = exchanges.get(id);
           assert.ok(exchange && exchange.abortedAt === undefined && exchange.endedAt === undefined,
             `expected HTTP stream ${id} to stay open before cancellation`);
+          for (const message of exchange.frames.values) {
+            assert.ok(message?.jsonrpc === "2.0" &&
+              !Object.hasOwn(message, "id") && pushNotificationMethods.has(message.method),
+              `unexpected push message ${message?.method ?? "without a method"} on response ${id}`);
+            assert.equal(message.params._meta[subscriptionKey], id, `unexpected subscription ID on response ${id}`);
+          }
         }
       }, async () => {
         const cancellingAt = performance.now();
@@ -962,7 +972,7 @@ async function concurrentPush(transportName) {
 
       assert.equal(new Set(requestIds).size, capacity);
       assert.deepEqual(streams(wire).map(({ id }) => id), requestIds);
-      return { transport: transportName, concurrentStreams: requestIds.length };
+      return { transport: transportName, concurrentStreams: requestIds.length, toolNoticesOnListener: 1 };
     }, async () => {
       try {
         await client.close();
@@ -971,6 +981,35 @@ async function concurrentPush(transportName) {
       }
     });
   });
+}
+
+async function verifyPushResponseRouting(client, wire, exchanges, pushIds) {
+  const listener = await client.listen({ toolsListChanged: true }, { timeout: 5_000 });
+  await withCleanup(async () => {
+    const request = wire.sent.findLast(({ method }) => method === "subscriptions/listen");
+    assert.ok(request);
+    await wire.received.waitFor((message) =>
+      message.method === "notifications/subscriptions/acknowledged" &&
+      message.params._meta[subscriptionKey] === request.id, 5_000);
+    const listenerFrames = exchanges.get(request.id).frames;
+    const method = "notifications/tools/list_changed";
+    const match = (message) => message?.method === method;
+    const result = await within(client.callTool({ name: "publish_tools_list_changed", arguments: {} }), 5_000);
+    assert.deepEqual(result.content, [{ type: "text", text: "published" }]);
+
+    const notice = await listenerFrames.waitFor(match, 5_000);
+    assert.equal(notice.jsonrpc, "2.0");
+    assert.equal(Object.hasOwn(notice, "id"), false);
+    assert.equal(notice.params._meta[subscriptionKey], request.id);
+
+    await Promise.all(pushIds.map((id) =>
+      exchanges.get(id).frames.waitFor((message) =>
+        message?.method === "notifications/events/event" &&
+        message.params.eventId === `after-tools-change:${id}` &&
+        message.params._meta[subscriptionKey] === id, 5_000)));
+
+    assert.equal(listenerFrames.values.filter(match).length, 1);
+  }, () => listener.close());
 }
 
 async function omitPollCursor(response) {
