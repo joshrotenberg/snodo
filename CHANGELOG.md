@@ -1,5 +1,64 @@
 # Changelog
 
+## [0.5.1](https://github.com/joshrotenberg/snodo/compare/v0.5.0...v0.5.1) (2026-12-30)
+
+
+### Features
+
+* **client:** open extension request streams over HTTP ([4cf2d46](https://github.com/joshrotenberg/snodo/commit/4cf2d46d47347e66099695f483590ad58e12cfcc))
+* **client:** open extension request streams over stdio ([773afa5](https://github.com/joshrotenberg/snodo/commit/773afa55e810c615fd61f576af294d9871485fc0))
+* **events:** add discovery and polling ([5d190cb](https://github.com/joshrotenberg/snodo/commit/5d190cb0a25a7d90cb13245ef628de061b6531af))
+* **events:** add push delivery ([fe34e23](https://github.com/joshrotenberg/snodo/commit/fe34e23c0df6d6b4460b5d34a0b19f86f57677bd))
+* **events:** add webhook client helpers ([ef9bc5b](https://github.com/joshrotenberg/snodo/commit/ef9bc5b6e4c77fdd43a052c4a621262b066e6338))
+* **events:** admit allowlisted webhook subscriptions ([095a9f9](https://github.com/joshrotenberg/snodo/commit/095a9f9e0759c2fc8ffa97f9d969e687e151c2e4))
+* **events:** bound webhook delivery retries ([7e12424](https://github.com/joshrotenberg/snodo/commit/7e1242484e2365ad02d8c034ed12ae2f4776c0b7))
+* **events:** build signed webhook messages ([11276f2](https://github.com/joshrotenberg/snodo/commit/11276f2ec1fea27e51f9a333c3789456719ee06d))
+* **events:** control webhook admission during event retirement ([f0ecb0a](https://github.com/joshrotenberg/snodo/commit/f0ecb0a6e13dd27121821f0ffb459423fdf6f62e))
+* **events:** deliver signed webhook attempts ([1d9433c](https://github.com/joshrotenberg/snodo/commit/1d9433cf5458025a90dca8e9755ebd594a8cc6d2))
+* **events:** expose webhook subscription routes ([b156f1c](https://github.com/joshrotenberg/snodo/commit/b156f1c0ca26a00b9a926c9db16f31daafdff9ee))
+* **events:** notify listeners of catalog changes ([8d56673](https://github.com/joshrotenberg/snodo/commit/8d56673f95feb5388f9d8097582eb133981a1329))
+* **events:** notify webhook receivers of event retirement ([4de1f83](https://github.com/joshrotenberg/snodo/commit/4de1f836e39a9c2c91f5ac585206c86da9ad07c0))
+* **events:** open push streams on direct clients ([a2bbc59](https://github.com/joshrotenberg/snodo/commit/a2bbc5987a083e784714ce4fdbbea9acbd524069))
+* **events:** open push subscriptions from the client ([d44ad20](https://github.com/joshrotenberg/snodo/commit/d44ad20ecbf628dee7416874c2ae05383de73433))
+* **events:** report webhook delivery status on refresh ([f37ceee](https://github.com/joshrotenberg/snodo/commit/f37ceee0d7e8ebf5153e6afa6b566533e2636faf))
+* **events:** store verified webhook subscriptions ([c18a8e2](https://github.com/joshrotenberg/snodo/commit/c18a8e223854bf7f6711747b715c3d593057bd8f))
+* **events:** supervise webhook delivery workers ([ebe4a0f](https://github.com/joshrotenberg/snodo/commit/ebe4a0f5731ff6aeda87501664ee91ff1ed37503))
+* **events:** support live polling without replay ([37d2eb6](https://github.com/joshrotenberg/snodo/commit/37d2eb63eb50b25e85edfcdfa521ebbc29d717fb))
+* **events:** track webhook delivery watermarks ([f69e97e](https://github.com/joshrotenberg/snodo/commit/f69e97e81022f8071988cc9e67cee23111228a59))
+* **events:** validate HTTP argument headers ([49c5684](https://github.com/joshrotenberg/snodo/commit/49c5684f6442ed7ba1754db4975b67d7c9312b99))
+* **extensions:** allow routes with an optional client declaration ([4847425](https://github.com/joshrotenberg/snodo/commit/4847425cb316d63c8fba899a35aa9cb8f5419773))
+* **extensions:** support request streams ([bc366df](https://github.com/joshrotenberg/snodo/commit/bc366dffa2a391e497825081eac698593e3e1e2d))
+* **oauth:** an embeddable OAuth 2.1 authorization server ([0e8389b](https://github.com/joshrotenberg/snodo/commit/0e8389b10b5fbe4049652e0e15af86bdb51858e7))
+* **tasks:** cancel tasks on MCP 2025-11-25 ([355e854](https://github.com/joshrotenberg/snodo/commit/355e8546d7762e062b2ed7adbba9c77d4c0ae89c))
+* **tasks:** create tasks on MCP 2025-11-25 ([c86b407](https://github.com/joshrotenberg/snodo/commit/c86b4072811204ecf7c93a19ace994b71b492c98))
+* **tasks:** deliver legacy status notifications to sessions ([4199e53](https://github.com/joshrotenberg/snodo/commit/4199e53cc41518b78437c38d0ec67acef447af65))
+* **tasks:** list legacy tasks from DETS ([ffdf5e4](https://github.com/joshrotenberg/snodo/commit/ffdf5e4b2ef17168a169c14ed9185ee6ca92590d))
+* **tasks:** list legacy tasks from PostgreSQL ([7a30e51](https://github.com/joshrotenberg/snodo/commit/7a30e519ce59bcea5477e0e3aee8f202a553d18a))
+* **tasks:** list legacy tasks from SQLite ([51d6092](https://github.com/joshrotenberg/snodo/commit/51d6092aee22a5d4ee2ec167ec8fef7703b2fb5b))
+* **tasks:** list tasks on MCP 2025-11-25 ([d688ce0](https://github.com/joshrotenberg/snodo/commit/d688ce0269def91803f3a178e6f2b473b55245ec))
+* **tasks:** publish legacy status after runner commits ([9f1ce60](https://github.com/joshrotenberg/snodo/commit/9f1ce60ba9922900e251645944d931440eb9e6ae))
+* **tasks:** read existing tasks on MCP 2025-11-25 ([ac2f6a6](https://github.com/joshrotenberg/snodo/commit/ac2f6a6f97bc4a0b48529d74377393d9f241e944))
+* **transport:** replay standalone HTTP events after reconnect ([daa0075](https://github.com/joshrotenberg/snodo/commit/daa0075e5c784d85aa50c629ab18d7565973ade6))
+
+
+### Bug Fixes
+
+* **client:** mirror annotated arguments on extension requests ([ecfb8f3](https://github.com/joshrotenberg/snodo/commit/ecfb8f355be63eab41294ab4c4e5a7ab21f58050))
+* **client:** preserve the HTTP subscription acknowledgement deadline ([3e66e82](https://github.com/joshrotenberg/snodo/commit/3e66e827d06d0262155354ce5288eedc9c1f3eed))
+* **deps:** update audited Hex dependencies ([110cb32](https://github.com/joshrotenberg/snodo/commit/110cb3244ca5c0689a073e8b3b9c08b3591faeed))
+* **events:** clear truncation for null cursors ([08c77ac](https://github.com/joshrotenberg/snodo/commit/08c77acb046ea0691d2a5e2bdc54bdc3baaea681))
+* **events:** identify unknown event types in admission errors ([5491fd9](https://github.com/joshrotenberg/snodo/commit/5491fd91fe7d90e0b7a6e3c68c8dc6adfe9c3c25))
+* **events:** preserve webhook grants when worker recovery fails ([485500c](https://github.com/joshrotenberg/snodo/commit/485500c844c11e1cf5890c38a43c981713f8f8ec))
+* **events:** retry webhook retirement notices ([90b77c9](https://github.com/joshrotenberg/snodo/commit/90b77c978dfdeaa47ae9b86079a6259ad318c1ad))
+* **events:** revoke webhook leases on authorization denial ([2cfb43a](https://github.com/joshrotenberg/snodo/commit/2cfb43a350822a99673b895feee3d3b552c8885e))
+* **events:** validate poll names before header mirrors ([6d7a72d](https://github.com/joshrotenberg/snodo/commit/6d7a72dd383d73608d4ebfed3333e40f03b89dee))
+* **interop:** cancel the Events watchdog response reader ([7ee492c](https://github.com/joshrotenberg/snodo/commit/7ee492c9a2f6bf8dfae6ee73ab8a8124a7c28ad8))
+* **interop:** observe Events watchdog cancellation directly ([02fd846](https://github.com/joshrotenberg/snodo/commit/02fd846b34e58a3644a4cd839cbf4a931febf8c0))
+* **oauth:** require mint 1.12.2 ([d420ad6](https://github.com/joshrotenberg/snodo/commit/d420ad6102113e87df05b49c52a5d83e51d2776c))
+* **protocol:** accept legacy HTTP requests without a version header ([674fd1a](https://github.com/joshrotenberg/snodo/commit/674fd1aaf9e94eddee532a42e7b47618725ab948))
+* **protocol:** support Unicode literals in resource template paths ([0c98550](https://github.com/joshrotenberg/snodo/commit/0c9855019dcd2e0792d3189929ad2c8141d718f2))
+* **tasks:** reject SQLite listing cursors after rollback ([da2ccde](https://github.com/joshrotenberg/snodo/commit/da2ccde99f297e4b298c2f2d37fc82cceba92df4))
+
 ## [0.5.0](https://github.com/joshrotenberg/snodo/compare/v0.4.4...v0.5.0) (2026-11-21)
 
 
