@@ -506,6 +506,21 @@ defmodule EventsFixture do
   end
 
   @impl true
+  def open(
+        %{"arguments" => %{"region" => "Silent cursorless region" = region}, "cursor" => nil},
+        context,
+        replay: false
+      ) do
+    handle = %{
+      id: context.request_id,
+      region: region,
+      silent_cursorless?: true,
+      pulls: :atomics.new(1, [])
+    }
+
+    {:ok, %{"cursor" => nil, "truncated" => false}, handle}
+  end
+
   def open(%{"arguments" => %{"region" => region}}, context, replay: false) do
     {:ok, %{"cursor" => nil, "truncated" => true},
      %{id: context.request_id, region: region, replay?: false, pulls: :atomics.new(1, [])}}
@@ -547,6 +562,13 @@ defmodule EventsFixture do
        kind: :extension,
        data: %{"kind" => "event"}
      }}
+  end
+
+  def next(%{silent_cursorless?: true} = handle, _opts) do
+    case :atomics.add_get(handle.pulls, 1, 1) do
+      1 -> {:event, occurrence("live:#{handle.id}", handle.region)}
+      _position -> idle_position(nil)
+    end
   end
 
   def next(%{replay?: false} = handle, _opts) do

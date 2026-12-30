@@ -884,7 +884,7 @@ function sseFrames(text) {
   });
 }
 
-function silencePushAfterHeartbeat(response, silence) {
+function silencePushAfterHeartbeat(response, silence, heartbeatCursor) {
   assert.match(response.headers.get("content-type"), /^text\/event-stream\b/);
   const reader = response.body.getReader();
   const observed = new ReadableStream({
@@ -922,7 +922,7 @@ function silencePushAfterHeartbeat(response, silence) {
           if (heartbeat) silence.droppedAt ??= performance.now();
         } else {
           controller.enqueue(frame);
-          muted = heartbeat && message.params.cursor === "after-heartbeat";
+          muted = heartbeat && message.params.cursor === heartbeatCursor;
         }
       }
     },
@@ -932,32 +932,43 @@ function silencePushAfterHeartbeat(response, silence) {
   return new Response(body, response);
 }
 
-async function verifySilentPush(events, wire, fixtureOutput, silence) {
-  const eventName = "counter.changed";
+async function verifySilentPush(events, wire, fixtureOutput, silence, scenario) {
+  const { name, arguments: args, startCursor, heartbeatCursor } = scenario;
+  const cursorless = startCursor === null;
+  const gaps = [];
   const push = await events.subscribe({
-    name: eventName, delivery: "push", arguments: { region: "Silent region" }, cursor: "before",
+    name, delivery: "push", arguments: args, cursor: startCursor,
+    onGap: (cursor) => {
+      const gap = { cursor };
+      gaps.push(gap);
+      wire.timeline.push(gap);
+    },
   });
   let reopenedId;
-  const result = await withCleanup(async () => {
-    const iterator = push[Symbol.asyncIterator]();
-    const { value: initial } = await within(iterator.next(), 4_000);
-    assert.deepEqual([initial.eventId, initial.cursor], ["before-silence", "after-event"]);
-
+  const { reopened, resumedFrame, resumedFrom, silenceMs } = await withCleanup(async () => {
     const first = wire.sent.find((message) => message.method === "events/stream");
     assert.ok(first);
+    const iterator = push[Symbol.asyncIterator]();
+    const { value: initial } = await within(iterator.next(), 4_000);
+    assert.deepEqual([initial.eventId, initial.cursor],
+      cursorless ? [`live:${first.id}`, null] : ["before-silence", "after-event"]);
+
     const active = await wire.received.waitFor((message) =>
       message.method === "notifications/events/active" && message.params._meta[subscriptionKey] === first.id);
     assert.equal(active.params.heartbeatMs, 1_000);
     const checkpoint = await wire.received.waitFor((message) =>
       message.method === "notifications/events/heartbeat" &&
-      message.params._meta[subscriptionKey] === first.id && message.params.cursor === "after-heartbeat");
+      message.params._meta[subscriptionKey] === first.id && message.params.cursor === heartbeatCursor);
     const reopened = await wire.received.waitFor((message) =>
       message.method === "notifications/events/active" && message.params._meta[subscriptionKey] !== first.id, 9_000);
     reopenedId = reopened.params._meta[subscriptionKey];
 
-    const requests = wire.sent.filter((message) => message.method === "events/stream");
-    assert.deepEqual(requests.map((message) => message.params.cursor), ["before", "after-heartbeat"]);
-    assert.equal(requests[1].id, reopenedId);
+    const requests = silence.requests;
+    assert.deepEqual(requests.map(({ id }) => id), [first.id, reopenedId]);
+    assert.ok(requests.every(({ params }) => Object.hasOwn(params, "cursor")),
+      "expected explicit cursors in both HTTP requests");
+    assert.deepEqual(requests.map(({ params }) => params.cursor), [startCursor, heartbeatCursor]);
+    assert.deepEqual(requests.map(({ params }) => [params.name, params.arguments]), [[name, args], [name, args]]);
     assert.ok(silence.droppedAt < silence.abortedAt,
       "expected to suppress a heartbeat before the SDK closed the first stream");
     assert.ok(silence.endedAt === undefined || silence.endedAt >= silence.abortedAt,
@@ -969,25 +980,33 @@ async function verifySilentPush(events, wire, fixtureOutput, silence) {
     await fixtureOutput.closed.waitFor(({ id }) => id === first.id);
 
     const { value: resumed } = await within(iterator.next(), 4_000);
-    assert.deepEqual([resumed.eventId, resumed.cursor], ["after-silence", "after-resume"]);
-    assert.deepEqual(resumed.data, { region: "Silent region" });
+    assert.deepEqual([resumed.eventId, resumed.cursor],
+      cursorless ? [`live:${reopenedId}`, null] : ["after-silence", "after-resume"]);
+    assert.deepEqual(resumed.data, args);
     const resumedFrame = await wire.received.waitFor((message) =>
       message.method === "notifications/events/event" && message.params.eventId === resumed.eventId);
     assert.equal(resumedFrame.params._meta[subscriptionKey], reopenedId);
-    return { resumedFrom: requests[1].params.cursor, silenceMs: Math.round(silentMs) };
+    await wire.received.waitFor((message) =>
+      message.method === "notifications/events/heartbeat" && message.params._meta[subscriptionKey] === reopenedId);
+    return { reopened, resumedFrame, resumedFrom: requests[1].params.cursor, silenceMs: Math.round(silentMs) };
   }, async () => {
     await push.cancel();
     if (reopenedId !== undefined) {
       await fixtureOutput.closed.waitFor(({ id }) => id === reopenedId);
     }
   });
+  assert.equal(silence.requests.length, 2);
   assert.equal(wire.sent.filter((message) => message.method === "events/stream").length, 2);
-  return result;
+  const gapCursors = gaps.map(({ cursor }) => cursor);
+  assert.deepEqual(gapCursors, cursorless ? [null] : []);
+  const recovery = [reopened, ...gaps, resumedFrame];
+  assert.deepEqual(wire.timeline.filter((frame) => recovery.includes(frame)), recovery);
+  return { resumedFrom, silenceMs, gapCursors };
 }
 
-async function silentPush() {
+async function silentPush(scenario) {
   return withHttpFixture(["--silent-push-http"], async (endpoint, output) => {
-    const silence = {};
+    const silence = { requests: [] };
     let streams = 0;
     const transport = new StreamableHTTPClientTransport(endpoint, {
       fetch: async (input, init) => {
@@ -996,15 +1015,18 @@ async function silentPush() {
 
         // The pinned SDK does not expose a heartbeat hint. Ask the real server for a short grant.
         const body = await request.clone().json();
-        body.params.heartbeatMs = 1_000;
+        silence.requests.push(body);
+        const params = { ...body.params, heartbeatMs: 1_000 };
         const headers = new Headers(request.headers);
         headers.delete("content-length");
         const first = ++streams === 1;
         if (first) request.signal.addEventListener("abort", () => {
           silence.abortedAt = performance.now();
         }, { once: true });
-        const response = await fetch(new Request(request, { headers, body: JSON.stringify(body) }));
-        return first ? silencePushAfterHeartbeat(response, silence) : response;
+        const response = await fetch(new Request(request, {
+          headers, body: JSON.stringify({ ...body, params }),
+        }));
+        return first ? silencePushAfterHeartbeat(response, silence, scenario.heartbeatCursor) : response;
       },
     });
     const events = new EventsClientExtension();
@@ -1013,7 +1035,7 @@ async function silentPush() {
     });
     return withCleanup(async () => {
       await client.connect(transport, { signal: AbortSignal.timeout(10_000) });
-      return within(verifySilentPush(events, observeTraffic(transport), output, silence), 20_000);
+      return within(verifySilentPush(events, observeTraffic(transport), output, silence, scenario), 20_000);
     }, () => client.close());
   });
 }
@@ -1413,7 +1435,7 @@ async function webhookTermination() {
 
 const args = process.argv.slice(2);
 const modes = [
-  "stdio", "http", "plug", "silent-push", "webhook",
+  "stdio", "http", "plug", "silent-push", "silent-push-cursorless", "webhook",
   "webhook-routes", "webhook-termination", "webhook-cursorless",
 ];
 assert.ok(args.length === 0 || (args.length === 1 && modes.some((mode) => args[0] === `--${mode}`)),
@@ -1421,7 +1443,14 @@ assert.ok(args.length === 0 || (args.length === 1 && modes.some((mode) => args[0
 const selected = args.length === 0 ? modes : [args[0].slice(2)];
 const results = { events: [] };
 for (const mode of selected) {
-  if (mode === "silent-push") results.silentPush = await silentPush();
+  if (mode === "silent-push") results.silentPush = await silentPush({
+    name: "counter.changed", arguments: { region: "Silent region" },
+    startCursor: "before", heartbeatCursor: "after-heartbeat",
+  });
+  else if (mode === "silent-push-cursorless") results.silentCursorlessPush = await silentPush({
+    name: cursorlessType, arguments: { region: "Silent cursorless region" },
+    startCursor: null, heartbeatCursor: null,
+  });
   else if (mode === "webhook") results.webhookMessages = await webhook();
   else if (mode === "webhook-routes") results.webhookRoutes = await webhookRoutes();
   else if (mode === "webhook-termination") results.webhookTermination = await webhookTermination();
