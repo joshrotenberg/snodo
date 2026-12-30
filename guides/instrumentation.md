@@ -106,7 +106,7 @@ application-written bridge.
 
 <!-- x-release-please-start-version -->
 ```elixir
-{:snodo_telemetry, "~> 0.5.0"}
+{:snodo_telemetry, "~> 0.5.1"}
 ```
 <!-- x-release-please-end -->
 

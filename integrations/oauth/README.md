@@ -29,8 +29,8 @@ Hex dependencies.
 
 <!-- x-release-please-start-version -->
 ```elixir
-{:snodo_plug, "~> 0.5.0"},
-{:snodo_oauth, "~> 0.5.0"},
+{:snodo_plug, "~> 0.5.1"},
+{:snodo_oauth, "~> 0.5.1"},
 {:bandit, "~> 1.13"}
 ```
 <!-- x-release-please-end -->
