@@ -2,7 +2,15 @@ defmodule Snodo.Extensions.Events.WebhookDeliveryTest do
   use ExUnit.Case, async: true
 
   alias Snodo.Context
-  alias Snodo.Extensions.Events.Webhook.{Admission, Delivery, Message, SubscriptionStore}
+
+  alias Snodo.Extensions.Events.Webhook.{
+    Admission,
+    Delivery,
+    Message,
+    SubscriptionKey,
+    SubscriptionStore
+  }
+
   alias Snodo.Protocol.V2026_07_28
   alias Snodo.Transport.Context, as: TransportContext
 
@@ -163,6 +171,157 @@ defmodule Snodo.Extensions.Events.WebhookDeliveryTest do
     assert {:ok, :created, replacement} = subscribe(admission, secret(11))
     assert replacement.key.id == record.key.id
     assert {:error, :inactive_subscription} = Delivery.attempt(store, record, message, opts)
+  end
+
+  test "event retirement claims the exact lease and signs with committed secrets", fixture do
+    %{store: store, record: record, admission: admission} = fixture
+    assert {:ok, :refreshed, _renewal} = subscribe(admission, secret(11))
+    caller = self()
+
+    authorize = fn key ->
+      assert key == record.key
+      assert :not_found = SubscriptionStore.get(store, key)
+      :ok
+    end
+
+    sender = fn @url, attempt ->
+      send(caller, {:notice, attempt})
+      {:ok, 503}
+    end
+
+    assert {:error, :event_open} =
+             Delivery.retire_event(store, record, authorize: authorize, send: sender)
+
+    refute_received {:notice, _attempt}
+    assert :ok = SubscriptionStore.set_event_admission(store, @name, :closed)
+
+    assert {:ok, {:retry, :http_5xx}} =
+             Delivery.retire_event(store, record, authorize: authorize, send: sender)
+
+    assert_receive {:notice, attempt}
+    headers = Map.new(attempt.headers)
+    assert headers["x-mcp-subscription-id"] == record.key.id
+
+    assert %{
+             "type" => "terminated",
+             "error" => %{"code" => -32_023, "data" => %{"kind" => "event"}}
+           } =
+             JSON.decode!(attempt.body)
+
+    message = %Message{
+      id: headers["webhook-id"],
+      subscription_id: record.key.id,
+      body: attempt.body
+    }
+
+    assert {:ok, ^attempt} =
+             Message.sign(message, secret(11),
+               previous_secret: secret(7),
+               timestamp: String.to_integer(headers["webhook-timestamp"])
+             )
+
+    assert :ok = SubscriptionStore.set_event_admission(store, @name, :open)
+    assert {:ok, :created, replacement} = subscribe(admission, secret(15))
+    assert :ok = SubscriptionStore.set_event_admission(store, @name, :closed)
+
+    assert {:error, :inactive_subscription} =
+             Delivery.retire_event(store, record, authorize: authorize, send: sender)
+
+    assert {:ok, ^replacement} = SubscriptionStore.get(store, replacement.key)
+    refute_received {:notice, _attempt}
+
+    assert {:ok, {:retry, :http_5xx}} =
+             Delivery.retire_event(store, replacement.key, authorize: authorize, send: sender)
+
+    assert_receive {:notice, _attempt}
+  end
+
+  test "event retirement preserves receiver consent through authorization errors", fixture do
+    %{store: store, record: original, admission: admission} = fixture
+
+    for {record, authorize, outcome} <- [
+          {original, fn _key -> :forbidden end, :forbidden},
+          {:replacement, fn _key -> raise "receiver consent lookup failed" end,
+           :invalid_authorization}
+        ] do
+      record =
+        case record do
+          :replacement ->
+            assert :ok = SubscriptionStore.set_event_admission(store, @name, :open)
+            assert {:ok, :created, current} = subscribe(admission, secret(15))
+            current
+
+          original ->
+            original
+        end
+
+      assert :ok = SubscriptionStore.set_event_admission(store, @name, :closed)
+
+      assert {:ok, {:error, ^outcome}} =
+               Delivery.retire_event(store, record,
+                 authorize: authorize,
+                 send: fn _, _ -> flunk("notice sent without receiver consent") end
+               )
+
+      assert :not_found = SubscriptionStore.get(store, record.key)
+    end
+  end
+
+  test "retirement authorizes the stored key and contains a sender throw", %{store: store} do
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, %{"value" => 1})
+    assert {:ok, lookup} = SubscriptionKey.new("alice", @url, @name, %{"value" => 1.0})
+    assert lookup.id == key.id
+    assert {:ok, :created, _record} = SubscriptionStore.put_verified(store, key, secret(7), nil)
+    assert :ok = SubscriptionStore.set_event_admission(store, @name, :closed)
+    observer = self()
+
+    assert {:ok, {:error, :invalid_sender_response}} =
+             Delivery.retire_event(store, lookup,
+               authorize: fn ^key -> :ok end,
+               send: fn @url, _attempt ->
+                 send(observer, :notice_attempted)
+                 throw("unexpected response")
+               end
+             )
+
+    assert_received :notice_attempted
+    assert :not_found = SubscriptionStore.get(store, key)
+  end
+
+  test "event retirement cancels a first activation before its grant is committed", %{
+    store: store
+  } do
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, "new.changed")
+    assert {:ok, nil, pending} = SubscriptionStore.reserve(store, key, secret(7), nil)
+    assert :ok = SubscriptionStore.set_event_admission(store, key.name, :closed)
+
+    assert {:ok, :no_notice} =
+             Delivery.retire_event(store, pending,
+               authorize: fn _key -> flunk("uncommitted grant attempted authorization") end,
+               send: fn _, _ -> flunk("uncommitted grant sent a notice") end
+             )
+
+    assert :not_found = SubscriptionStore.get(store, key)
+  end
+
+  test "a timed out retirement queued at the store cannot remove the lease later", %{
+    store: store,
+    record: record
+  } do
+    assert :ok = SubscriptionStore.set_event_admission(store, @name, :closed)
+    :ok = :sys.suspend(store)
+
+    try do
+      assert {:error, :store_unavailable} =
+               Delivery.retire_event(store, record,
+                 authorize: fn _key -> flunk("uncommitted retirement attempted authorization") end,
+                 send: fn _, _ -> flunk("uncommitted retirement sent a notice") end
+               )
+    after
+      :ok = :sys.resume(store)
+    end
+
+    assert {:ok, ^record} = SubscriptionStore.get(store, record.key)
   end
 
   test "reports store unavailability without sending", %{

@@ -139,16 +139,24 @@ defmodule Snodo.Extensions.Events.Webhook.Routes do
   def transport_policy(envelope, policy), do: Events.transport_policy(envelope, policy)
 
   defp subscribe(store, key, secret, ttl, open, params, context, outcome) do
-    case Admission.reserve_lease(store, key, secret, ttl, outcome.deadline) do
-      {:ok, nil, record} -> activate(store, record, open, params, context, outcome)
-      {:ok, worker, record} -> refresh(store, record, worker, secret, ttl, outcome)
-      {:error, %Error{}} = error -> error
+    with {:ok, worker, record} <-
+           Admission.reserve_lease(store, key, secret, ttl, outcome),
+         :ok <- active_generation(record) do
+      if is_nil(worker),
+        do: activate(store, record, open, params, context, outcome),
+        else: refresh(store, record, worker, secret, ttl, outcome)
     end
   end
 
   defp refresh(store, record, worker, secret, ttl, outcome) do
-    with {:ok, snapshot} <- Admission.store_call(fn -> {:ok, Worker.refresh_snapshot(worker)} end) do
-      Admission.refresh_lease(store, record, worker, secret, ttl, outcome, snapshot)
+    with {:ok, snapshot} <-
+           Admission.store_call(fn -> {:ok, Worker.refresh_snapshot(worker)} end),
+         :ok <- active_generation(record),
+         {:ok, _result} = success <-
+           Admission.refresh_lease(store, record, worker, secret, ttl, outcome, snapshot) do
+      success
+    else
+      {:error, %Error{}} = error -> admission_error(store, record, error, outcome)
     end
   end
 
@@ -164,18 +172,30 @@ defmodule Snodo.Extensions.Events.Webhook.Routes do
     replay = %{"cursor" => cursor, "maxAgeMs" => Request.max_age(params, cursor)}
 
     with {:ok, truncated?} <- await_source(open, record, replay, context),
-         {:ok, worker} <- attached_worker(store, record),
-         {:ok, cursor} <- safe_cursor(worker),
+         {:ok, worker} <- Admission.store_call(fn -> SubscriptionStore.worker(store, record) end),
+         {:ok, cursor} <- Admission.store_call(fn -> {:ok, Worker.cursor(worker)} end),
+         :ok <- active_generation(record),
          {:ok, _result} = success <-
            Admission.store_call(fn ->
              SubscriptionStore.commit_activation(store, record, outcome, cursor, truncated?)
            end) do
       success
     else
-      problem ->
-        Admission.store_call(fn -> SubscriptionStore.abort_activation(store, record) end)
-        activation_error(problem)
+      problem -> fail_activation(store, record, problem, outcome)
     end
+  end
+
+  defp fail_activation(store, record, problem, outcome) do
+    unless SubscriptionStore.retired?(record) do
+      timeout = followup_timeout(outcome)
+      Admission.store_call(fn -> SubscriptionStore.abort_activation(store, record, timeout) end)
+    end
+
+    admission_error(store, record, activation_error(problem), outcome)
+  end
+
+  defp active_generation(record) do
+    if SubscriptionStore.retired?(record), do: {:error, Catalog.not_found_error()}, else: :ok
   end
 
   defp await_source(open, record, replay, context) do
@@ -194,10 +214,12 @@ defmodule Snodo.Extensions.Events.Webhook.Routes do
   end
 
   defp open_source(open, record, replay, context) do
-    case open.(record, replay, context) do
-      {:ok, truncated?} = success when is_boolean(truncated?) -> success
-      {:error, %Error{}} = error -> error
-      _invalid -> activation_error(:invalid_source)
+    with :ok <- active_generation(record) do
+      case open.(record, replay, context) do
+        {:ok, truncated?} = success when is_boolean(truncated?) -> success
+        {:error, %Error{}} = error -> error
+        _invalid -> activation_error(:invalid_source)
+      end
     end
   rescue
     _exception -> activation_error(:source_failed)
@@ -211,10 +233,33 @@ defmodule Snodo.Extensions.Events.Webhook.Routes do
   defp activation_error(_problem),
     do: {:error, Error.internal("Could not activate Events webhook source")}
 
-  defp safe_cursor(worker), do: Admission.store_call(fn -> {:ok, Worker.cursor(worker)} end)
+  defp admission_error(
+         _store,
+         _record,
+         {:error, %Error{code: -32_023, data: %{"kind" => "event"}}} = error,
+         _outcome
+       ),
+       do: error
 
-  defp attached_worker(store, record),
-    do: Admission.store_call(fn -> SubscriptionStore.worker(store, record) end)
+  defp admission_error(store, record, error, outcome) do
+    if SubscriptionStore.retired?(record) or event_closed?(store, record.key.name, outcome) or
+         SubscriptionStore.retired?(record),
+       do: {:error, Catalog.not_found_error()},
+       else: error
+  end
+
+  defp event_closed?(store, name, outcome) do
+    timeout = followup_timeout(outcome)
+
+    Admission.store_call(fn -> SubscriptionStore.event_admission(store, name, timeout) end) ==
+      :closed
+  end
+
+  # Leave time for the route task to return the original error when the store
+  # is slow to answer a cleanup request or an admission lookup.
+  defp followup_timeout(outcome) do
+    max(div(outcome.deadline - System.monotonic_time(:millisecond), 2), 0)
+  end
 
   defp validate_cleanup_headers(catalog, key, context) do
     case Map.fetch(catalog, key.name) do
@@ -232,7 +277,7 @@ defmodule Snodo.Extensions.Events.Webhook.Routes do
       result =
         case Task.yield(task, @route_timeout_ms) || Task.shutdown(task, :brutal_kill) do
           {:ok, result} -> result
-          _unavailable -> {:error, Error.internal("Events webhook subscription unavailable")}
+          _unavailable -> route_unavailable(outcome)
         end
 
       case RouteOutcome.resolve(outcome, result) do
@@ -245,6 +290,12 @@ defmodule Snodo.Extensions.Events.Webhook.Routes do
     after
       RouteOutcome.close(outcome)
     end
+  end
+
+  defp route_unavailable(outcome) do
+    if RouteOutcome.retired?(outcome),
+      do: {:error, Catalog.not_found_error()},
+      else: {:error, Error.internal("Events webhook subscription unavailable")}
   end
 
   defp with_lock(lock, outcome, action) do

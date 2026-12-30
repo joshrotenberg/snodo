@@ -6,6 +6,8 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
 
   alias Snodo.Extensions.Events.Webhook.{
     Admission,
+    Delivery,
+    Message,
     RouteOutcome,
     Routes,
     SubscriptionKey,
@@ -571,7 +573,7 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
     request = Task.async(fn -> dispatch(runtime, @subscribe, params) end)
 
     try do
-      assert_receive {:holding_refresh_snapshot, ^worker}
+      assert_receive {:holding_refresh_snapshot, ^worker, _caller}
       assert :ok = SubscriptionStore.set_event_admission(fixture.store, @name, :closed)
     after
       send(worker, :finish_refresh_snapshot)
@@ -583,6 +585,310 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
     assert {:ok, ^original} = SubscriptionStore.get(fixture.store, key)
     assert {:ok, ^worker} = SubscriptionStore.worker(fixture.store, original)
     assert %{"result" => %{}} = dispatch(runtime, @unsubscribe, unsubscribe())
+  end
+
+  test "retiring during a rebuild sends the old committed grant's notice", fixture do
+    runtime = runtime(fixture)
+    assert %{"result" => %{}} = dispatch(runtime, @subscribe, subscribe())
+    assert_receive {:opened, worker, _}
+    assert :ok = GenServer.stop(worker)
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    assert {:ok, original} = SubscriptionStore.get(fixture.store, key)
+    assert {:ok, message} = Message.new(key.id, %{"type" => "gap", "cursor" => "before"})
+
+    observer = self()
+    start_source = opener(fixture, observer)
+
+    open = fn record, replay, context ->
+      result = start_source.(record, replay, context)
+      send(observer, {:source_started, self()})
+
+      receive do
+        :finish_source -> result
+      end
+    end
+
+    params =
+      put_in(
+        subscribe(),
+        ["delivery", "secret"],
+        "whsec_" <> Base.encode64(:binary.copy(<<5>>, 32))
+      )
+
+    request = Task.async(fn -> dispatch(runtime(fixture, open: open), @subscribe, params) end)
+    assert_receive {:opened, rebuilding, _}
+    assert_receive {:source_started, source}
+
+    try do
+      assert :ok = SubscriptionStore.set_event_admission(fixture.store, @name, :closed)
+
+      assert {:ok, :acknowledged} =
+               Delivery.retire_event(fixture.store, original,
+                 authorize: fn _key -> :ok end,
+                 send: fn @url, attempt ->
+                   refute Process.alive?(rebuilding)
+                   assert :not_found = SubscriptionStore.sign(fixture.store, original, message)
+
+                   headers = Map.new(attempt.headers)
+
+                   terminal = %Message{
+                     id: headers["webhook-id"],
+                     subscription_id: key.id,
+                     body: attempt.body
+                   }
+
+                   assert {:ok, ^attempt} =
+                            Message.sign(terminal, original.secret,
+                              timestamp: String.to_integer(headers["webhook-timestamp"])
+                            )
+
+                   {:ok, 204}
+                 end
+               )
+    after
+      send(source, :finish_source)
+    end
+
+    assert %{"error" => %{"code" => -32_023, "data" => %{"kind" => "event"}}} =
+             Task.await(request)
+
+    assert :not_found = SubscriptionStore.get(fixture.store, key)
+  end
+
+  test "retirement before the source attaches its worker returns event NotFound", fixture do
+    observer = self()
+    start_source = opener(fixture, observer)
+
+    open = fn record, replay, context ->
+      send(observer, {:before_attach, self()})
+
+      receive do
+        :attach -> start_source.(record, replay, context)
+      end
+    end
+
+    request =
+      Task.async(fn -> dispatch(runtime(fixture, open: open), @subscribe, subscribe()) end)
+
+    assert_receive {:before_attach, source}
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+
+    try do
+      assert :ok = SubscriptionStore.set_event_admission(fixture.store, @name, :closed)
+
+      assert {:ok, :no_notice} =
+               Delivery.retire_event(fixture.store, key,
+                 authorize: fn _ -> flunk("uncommitted grant authorized a notice") end,
+                 send: fn _, _ -> flunk("uncommitted grant sent a notice") end
+               )
+
+      assert :ok = SubscriptionStore.set_event_admission(fixture.store, @name, :open)
+    after
+      send(source, :attach)
+    end
+
+    assert %{"error" => %{"code" => -32_023, "data" => %{"kind" => "event"}}} =
+             Task.await(request)
+  end
+
+  test "retirement while a rebuild reservation is pending prevents opening its source",
+       fixture do
+    runtime = runtime(fixture)
+    assert %{"result" => %{}} = dispatch(runtime, @subscribe, subscribe())
+    assert_receive {:opened, worker, _replay}
+    assert :ok = GenServer.stop(worker)
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    observer = self()
+
+    open = fn _record, _replay, _context ->
+      send(observer, :opened_retired_source)
+      {:error, Error.internal("Source offline")}
+    end
+
+    :ok =
+      :sys.install(
+        fixture.store,
+        {:hold_rebuild_reservation, &suspend_reservation_caller/3, self()}
+      )
+
+    rebuild =
+      Task.async(fn -> dispatch(runtime(fixture, open: open), @subscribe, subscribe()) end)
+
+    assert_receive {:reservation_caller_suspended, caller}
+
+    try do
+      assert :ok = SubscriptionStore.set_event_admission(fixture.store, @name, :closed)
+
+      assert {:ok, :acknowledged} =
+               Delivery.retire_event(fixture.store, key,
+                 authorize: fn _key -> :ok end,
+                 send: fn @url, _attempt -> {:ok, 204} end
+               )
+
+      assert :ok = SubscriptionStore.set_event_admission(fixture.store, @name, :open)
+    after
+      resume_store_caller(fixture.store, caller)
+    end
+
+    assert %{"error" => %{"code" => -32_023, "data" => %{"kind" => "event"}}} =
+             Task.await(rebuild)
+
+    refute_received :opened_retired_source
+  end
+
+  test "a refresh whose reservation reply is pending preserves event NotFound at its deadline",
+       fixture do
+    runtime = runtime(fixture)
+    assert %{"result" => %{}} = dispatch(runtime, @subscribe, subscribe())
+    assert_receive {:opened, worker, _replay}
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    assert {:ok, record} = SubscriptionStore.get(fixture.store, key)
+
+    :ok =
+      :sys.install(
+        fixture.store,
+        {:retire_before_snapshot, &suspend_reservation_caller/3, self()}
+      )
+
+    refresh = Task.async(fn -> dispatch(runtime, @subscribe, subscribe()) end)
+    assert_receive {:reservation_caller_suspended, caller}
+
+    try do
+      assert :ok = SubscriptionStore.set_event_admission(fixture.store, @name, :closed)
+
+      assert {:ok, :acknowledged} =
+               Delivery.retire_event(fixture.store, record,
+                 authorize: fn _key -> :ok end,
+                 send: fn @url, _attempt -> {:ok, 204} end
+               )
+
+      refute Process.alive?(worker)
+      assert :ok = SubscriptionStore.set_event_admission(fixture.store, @name, :open)
+      assert :ok = :sys.suspend(fixture.store)
+
+      assert %{"error" => %{"code" => -32_023, "data" => %{"kind" => "event"}}} =
+               Task.await(refresh, 12_000)
+    after
+      :ok = :sys.resume(fixture.store)
+      if Process.alive?(caller), do: resume_store_caller(fixture.store, caller)
+    end
+  end
+
+  test "a refresh with a completed snapshot preserves event NotFound at its deadline", fixture do
+    runtime = runtime(fixture)
+    assert %{"result" => %{}} = dispatch(runtime, @subscribe, subscribe())
+    assert_receive {:opened, worker, _replay}
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+
+    :ok = :sys.install(worker, {:hold_retirement_snapshot, &hold_refresh_snapshot/3, self()})
+    refresh = Task.async(fn -> dispatch(runtime, @subscribe, subscribe()) end)
+    assert_receive {:holding_refresh_snapshot, ^worker, caller}
+    :erlang.suspend_process(caller)
+
+    try do
+      send(worker, :finish_refresh_snapshot)
+      assert "source-start" = Worker.cursor(worker)
+      assert :ok = SubscriptionStore.set_event_admission(fixture.store, @name, :closed)
+
+      assert {:ok, :acknowledged} =
+               Delivery.retire_event(fixture.store, key,
+                 authorize: fn _key -> :ok end,
+                 send: fn @url, _attempt -> {:ok, 204} end
+               )
+
+      assert :ok = SubscriptionStore.set_event_admission(fixture.store, @name, :open)
+      assert :ok = :sys.suspend(fixture.store)
+
+      assert %{"error" => %{"code" => -32_023, "data" => %{"kind" => "event"}}} =
+               Task.await(refresh, 12_000)
+    after
+      :ok = :sys.resume(fixture.store)
+      if Process.alive?(caller), do: :erlang.resume_process(caller)
+    end
+  end
+
+  test "a failed rebuild preserves event NotFound when admission reopens after rollback",
+       fixture do
+    runtime = runtime(fixture)
+    assert %{"result" => %{}} = dispatch(runtime, @subscribe, subscribe())
+    assert_receive {:opened, worker, _replay}
+    assert :ok = GenServer.stop(worker)
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    assert {:ok, original} = SubscriptionStore.get(fixture.store, key)
+    observer = self()
+    start_source = opener(fixture, observer)
+
+    open = fn record, replay, context ->
+      start_source.(record, replay, context)
+      send(observer, {:before_source_failure, self()})
+
+      receive do
+        :fail_source -> {:error, Error.internal("Source offline")}
+      end
+    end
+
+    request =
+      Task.async(fn -> dispatch(runtime(fixture, open: open), @subscribe, subscribe()) end)
+
+    assert_receive {:opened, _replacement, _replay}
+    assert_receive {:before_source_failure, source}
+    assert :ok = SubscriptionStore.set_event_admission(fixture.store, @name, :closed)
+
+    :ok = :sys.install(fixture.store, {:hold_abort, &suspend_abort_caller/3, self()})
+    send(source, :fail_source)
+    assert_receive {:abort_caller_suspended, caller}
+
+    try do
+      assert {:ok, ^original} = SubscriptionStore.get(fixture.store, key)
+
+      assert {:ok, :acknowledged} =
+               Delivery.retire_event(fixture.store, original,
+                 authorize: fn _key -> :ok end,
+                 send: fn @url, _attempt -> {:ok, 204} end
+               )
+
+      assert :ok = SubscriptionStore.set_event_admission(fixture.store, @name, :open)
+    after
+      resume_store_caller(fixture.store, caller)
+    end
+
+    assert %{"error" => %{"code" => -32_023, "data" => %{"kind" => "event"}}} =
+             Task.await(request)
+  end
+
+  test "refresh backfills retirement state on an existing lease after a code upgrade", fixture do
+    runtime = runtime(fixture)
+
+    assert %{"result" => %{"id" => id}} = dispatch(runtime, @subscribe, subscribe())
+    assert_receive {:opened, worker, _replay}
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    assert {:ok, original} = SubscriptionStore.get(fixture.store, key)
+
+    :sys.replace_state(fixture.store, fn state ->
+      entries =
+        Map.new(state.entries, fn {scope, record} ->
+          {scope, Map.delete(record, :retirement)}
+        end)
+
+      %{state | entries: entries}
+    end)
+
+    assert %{"result" => %{"id" => ^id}} = dispatch(runtime, @subscribe, subscribe())
+    assert {:ok, refreshed} = SubscriptionStore.get(fixture.store, key)
+    assert refreshed.lease == original.lease
+    assert refreshed.secret == original.secret
+    assert Process.alive?(worker)
+
+    assert :ok = SubscriptionStore.set_event_admission(fixture.store, @name, :closed)
+
+    assert {:ok, :acknowledged} =
+             Delivery.retire_event(fixture.store, original,
+               authorize: fn _key -> :ok end,
+               send: fn @url, _attempt -> {:ok, 204} end
+             )
+
+    assert SubscriptionStore.retired?(refreshed)
+    refute Process.alive?(worker)
   end
 
   test "an expired refresh leaves the live lease and its signing secret unchanged", fixture do
@@ -909,9 +1215,13 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
     {rebuilding, worker_monitor}
   end
 
-  defp hold_refresh_snapshot(observer, {:in, {:"$gen_call", _from, :refresh_snapshot}}, _name) do
+  defp hold_refresh_snapshot(
+         observer,
+         {:in, {:"$gen_call", {caller, _tag}, :refresh_snapshot}},
+         _name
+       ) do
     monitor = Process.monitor(observer)
-    send(observer, {:holding_refresh_snapshot, self()})
+    send(observer, {:holding_refresh_snapshot, self(), caller})
 
     receive do
       :finish_refresh_snapshot ->
@@ -924,6 +1234,38 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
   end
 
   defp hold_refresh_snapshot(observer, _event, _name), do: observer
+
+  defp suspend_reservation_caller(
+         observer,
+         {:in,
+          {:"$gen_call", {caller, _tag}, {:put, _record, _ttl, {:reserve, _deadline, _outcome}}}},
+         _name
+       ) do
+    :erlang.suspend_process(caller)
+    send(observer, {:reservation_caller_suspended, caller})
+    :done
+  end
+
+  defp suspend_reservation_caller(observer, _event, _name), do: observer
+
+  defp suspend_abort_caller(
+         observer,
+         {:in, {:"$gen_call", {caller, _tag}, {:abort_activation, _, _}}},
+         _name
+       ) do
+    :erlang.suspend_process(caller)
+    send(observer, {:abort_caller_suspended, caller})
+    :done
+  end
+
+  defp suspend_abort_caller(observer, _event, _name), do: observer
+
+  defp resume_store_caller(store, caller) do
+    :sys.replace_state(store, fn state ->
+      :erlang.resume_process(caller)
+      state
+    end)
+  end
 
   defp suspend_activation_caller(observer, {:in, {:"$gen_call", {caller, _tag}, request}}, _name)
        when elem(request, 0) == :commit_activation do

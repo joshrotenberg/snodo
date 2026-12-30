@@ -453,6 +453,22 @@ The store bounds closed
 names separately from live leases using its `:limit` option and returns
 `{:error, :event_admission_limit}` when that bound is reached.
 
+To notify a webhook receiver after removing an event type, close its
+admission and remove the catalog entry, then call
+`Delivery.retire_event(store, key, options)` for each affected subscription on
+the store's node. Pass a lease record to target a specific generation. Keep
+admission closed until these calls return. If your application sends deliveries
+directly, pause new attempts and drain or cancel in-flight sends first. A source
+opener that has passed its admission check can overlap retirement. If the lease
+ends before the worker attaches, attachment fails and the opener is responsible
+for cleaning up any resources it allocated.
+Retirement ends the lease before sending a signed `terminated` notice with
+`NotFound` and `data.kind: "event"`. Use an authorizer that checks whether
+the principal and callback may receive the termination notice. The operation
+waits for worker shutdown and reports one notice attempt. A provisional
+rebuild uses the prior committed grant for the notice while it is live.
+Retirement without a live committed grant returns `{:ok, :no_notice}`.
+
 Refreshing a live worker includes its `deliveryStatus`. The response reports
 `active: true`, the UTC timestamp of the latest acknowledged delivery
 (`lastDeliveryAt`), and the latest delivery failure category (`lastError`).

@@ -85,8 +85,8 @@ defmodule Snodo.Extensions.Events.Webhook.Admission do
     do: persist_lease(fn -> SubscriptionStore.put_verified(store, key, secret, ttl_ms) end)
 
   @doc false
-  def reserve_lease(store, key, secret, ttl_ms, deadline),
-    do: persist_lease(fn -> SubscriptionStore.reserve(store, key, secret, ttl_ms, deadline) end)
+  def reserve_lease(store, key, secret, ttl_ms, outcome),
+    do: persist_lease(fn -> SubscriptionStore.reserve(store, key, secret, ttl_ms, outcome) end)
 
   @doc false
   def refresh_lease(store, record, worker, secret, ttl, outcome, snapshot),
