@@ -211,7 +211,12 @@ defmodule EventsFixture do
     reported_grant = :atomics.new(1, [])
     :ok = :atomics.put(reported_grant, 1, Keyword.get(opts, :grant_ms, @reported_grant_ms))
     revoked = :atomics.new(1, [])
-    {:ok, store} = SubscriptionStore.start_link(clock: fn -> webhook_clock(reported_grant) end)
+    hidden = :atomics.new(1, [])
+    clock_shift = :atomics.new(1, [])
+
+    {:ok, store} =
+      SubscriptionStore.start_link(clock: fn -> webhook_clock(reported_grant, clock_shift) end)
+
     {:ok, workers} = DynamicSupervisor.start_link(strategy: :one_for_one)
     starts = :atomics.new(1, [])
 
@@ -228,6 +233,7 @@ defmodule EventsFixture do
              authorize: fn args, context ->
                if :atomics.get(revoked, 1) == 0, do: authorize(args, context), else: :forbidden
              end,
+             visible?: fn _context -> :atomics.get(hidden, 1) == 0 end,
              webhook: true
            ]}
         ],
@@ -287,6 +293,9 @@ defmodule EventsFixture do
 
           worker
 
+        "hide-event\n" ->
+          hide_webhook_event(store, key, hidden, clock_shift)
+
         "terminate\n" ->
           :ok = :atomics.put(revoked, 1, 1)
           worker = terminate_webhook(store, key, delivery)
@@ -306,11 +315,31 @@ defmodule EventsFixture do
 
   # Keep real monotonic lease expiry. Control when the SDK schedules refreshes
   # through the advertised wall-clock grant.
-  defp webhook_clock(reported_grant) do
+  defp webhook_clock(reported_grant, clock_shift) do
+    shift = :atomics.get(clock_shift, 1)
+
     wall_time =
       System.system_time(:millisecond) - @default_webhook_ttl_ms + :atomics.get(reported_grant, 1)
 
-    {System.monotonic_time(:millisecond), wall_time}
+    {System.monotonic_time(:millisecond) + shift, wall_time + shift}
+  end
+
+  defp hide_webhook_event(store, key, hidden, clock_shift) do
+    {:ok, record} = SubscriptionStore.get(store, key)
+    {:ok, worker} = SubscriptionStore.worker(store, record)
+    :ok = :atomics.put(hidden, 1, 1)
+    IO.puts(JSON.encode!(%{webhook_catalog: "hidden"}))
+    IO.read(:stdio, :eof)
+
+    {:ok, ^record} = SubscriptionStore.get(store, key)
+    {:ok, ^worker} = SubscriptionStore.worker(store, record)
+
+    # Advance to the original expiry and run the periodic sweep before looking up the lease.
+    :ok = :atomics.put(clock_shift, 1, record.deadline - System.monotonic_time(:millisecond) + 1)
+    send(store, :sweep)
+    :ok = SubscriptionStore.await_worker(worker)
+    :not_found = SubscriptionStore.get(store, key)
+    worker
   end
 
   defp emit_webhook_event(store, key, checkpoint) do

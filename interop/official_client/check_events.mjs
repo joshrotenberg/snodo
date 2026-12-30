@@ -1540,6 +1540,71 @@ async function webhook() {
   return { event: delivered.kind, retry: true, rotation: true, gap: true, terminated: true, verification: true };
 }
 
+async function webhookRemoval() {
+  return withWebhookReceiver((events, port) =>
+    withHttpFixture(["--webhook-routes", port], async (endpoint, _output, child, lines) => {
+      const exchanges = [];
+      let subscriptions = 0;
+      const transport = new StreamableHTTPClientTransport(endpoint, {
+        fetch: async (input, init) => {
+          const request = new Request(input, init);
+          const method = request.headers.get("mcp-method");
+          if (!["events/list", "events/subscribe", "events/unsubscribe"].includes(method)) {
+            return fetch(input, init);
+          }
+          const exchange = { method };
+          exchanges.push(exchange);
+          if (method === "events/subscribe") {
+            const { name, arguments: args, cursor, delivery: { url } } = (await request.json()).params;
+            exchange.event = { name, arguments: args, cursor, url };
+            if (++subscriptions === 2) {
+              const hidden = once(lines, "line", { signal: AbortSignal.timeout(4_000) });
+              child.stdin.write("hide-event\n");
+              const [line] = await hidden;
+              assert.deepEqual(JSON.parse(line), { webhook_catalog: "hidden" });
+            }
+          }
+          const response = await fetch(input, init);
+          exchange.status = response.status;
+          exchange.body = await response.clone().json();
+          return response;
+        },
+      });
+      const client = new Client({ name: "snodo-webhook-removal-check", version: "1.0.0" }, {
+        extensions: [events], versionNegotiation: { mode: { pin: protocol } },
+      });
+      const options = {
+        name: "counter.changed", delivery: "webhook", arguments: { region }, cursor: "before",
+      };
+
+      return withCleanup(async () => {
+        await client.connect(transport, { signal: AbortSignal.timeout(10_000) });
+        const subscription = await within(events.subscribe(options), 5_000);
+        await withCleanup(async () => {
+          assert.equal(subscription.deliveryMode, "webhook");
+          await assert.rejects(within(subscription[Symbol.asyncIterator]().next(), 8_000),
+            (error) => error.kind === "notFound" && error.data?.kind === "event");
+        }, () => subscription.cancel());
+
+        assert.deepEqual(exchanges.map(({ method }) => method), [
+          "events/list", "events/subscribe", "events/subscribe", "events/list",
+        ]);
+        const [initialCatalog, opened, refused, relisted] = exchanges;
+        assert.ok(initialCatalog.body.result.events.some(({ name }) => name === options.name));
+        assert.equal(opened.status, 200);
+        assert.equal(opened.body.result.cursor, options.cursor);
+        assert.deepEqual(refused.event, {
+          name: options.name, arguments: options.arguments, cursor: options.cursor, url: opened.event.url,
+        });
+        assert.equal(refused.status, 200);
+        assert.equal(refused.body.error.code, -32023);
+        assert.deepEqual(refused.body.error.data, { kind: "event" });
+        assert.deepEqual(relisted.body.result.events, []);
+        return { transport: "http", refresh: "notFound", relisted: true };
+      }, () => client.close());
+    }));
+}
+
 async function webhookTermination() {
   return withWebhookReceiver((events, port) =>
     withHttpFixture(["--webhook-termination", port], async (endpoint, _output, child, lines) => {
@@ -1598,7 +1663,7 @@ async function webhookTermination() {
 const args = process.argv.slice(2);
 const modes = [
   "stdio", "http", "plug", "concurrent-push", "silent-push", "silent-push-cursorless", "webhook",
-  "webhook-routes", "webhook-termination", "webhook-cursorless",
+  "webhook-routes", "webhook-removal", "webhook-termination", "webhook-cursorless",
 ];
 assert.ok(args.length === 0 || (args.length === 1 && modes.some((mode) => args[0] === `--${mode}`)),
   `usage: npm run check:events -- [${modes.map((mode) => `--${mode}`).join("|")}]`);
@@ -1617,6 +1682,7 @@ for (const mode of selected) {
     results.concurrentPush = [await concurrentPush("http"), await concurrentPush("plug")];
   } else if (mode === "webhook") results.webhookMessages = await webhook();
   else if (mode === "webhook-routes") results.webhookRoutes = await webhookRoutes();
+  else if (mode === "webhook-removal") results.webhookRemoval = await webhookRemoval();
   else if (mode === "webhook-termination") results.webhookTermination = await webhookTermination();
   else if (mode === "webhook-cursorless") results.webhookCursorless = await webhookRoutes(true);
   else results.events.push(await (mode === "stdio" ? stdio() : http(mode)));
