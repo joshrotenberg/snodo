@@ -4,8 +4,11 @@ import asyncio
 import base64
 import json
 import os
+import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TextIO
 
 import httpx2
 from mcp import Client, MCPError, Method, StdioServerParameters, types
@@ -159,14 +162,17 @@ async def observe_push(transport, request_ids, timeline):
 
 
 @asynccontextmanager
-async def server(fixture: Path, transport: str, version: str | None = None, *extra: str):
+async def server(
+    fixture: Path, transport: str, version: str | None = None, *extra: str, errlog: TextIO | None = None
+):
     args = [str(fixture), f"--{transport}"]
     if version is not None:
         args.append(version)
     args.extend(extra)
 
     if transport == "stdio":
-        yield stdio_client(StdioServerParameters(command=ELIXIR, args=args, cwd=ROOT, env=ENV))
+        params = StdioServerParameters(command=ELIXIR, args=args, cwd=ROOT, env=ENV)
+        yield stdio_client(params, errlog=errlog if errlog is not None else sys.stderr)
         return
 
     process = await asyncio.create_subprocess_exec(
@@ -176,12 +182,18 @@ async def server(fixture: Path, transport: str, version: str | None = None, *ext
         env=ENV,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        stderr=errlog if errlog is not None else asyncio.subprocess.PIPE,
     )
+
+    async def diagnostics():
+        if errlog is not None:
+            return Path(errlog.name).read_text(encoding="utf-8", errors="replace")
+        return (await process.stderr.read()).decode(errors="replace")
+
     try:
         line = await asyncio.wait_for(process.stdout.readline(), 15)
         if not line:
-            raise AssertionError(f"HTTP fixture exited before readiness: {await process.stderr.read()}")
+            raise AssertionError(f"HTTP fixture exited before readiness: {await diagnostics()}")
         url = json.loads(line)["url"]
         assert url.startswith("http://127.0.0.1:")
         yield url
@@ -193,8 +205,7 @@ async def server(fixture: Path, transport: str, version: str | None = None, *ext
             process.kill()
             await process.wait()
             raise AssertionError("HTTP fixture failed to stop on stdin EOF")
-        diagnostics = (await process.stderr.read()).decode()
-        assert process.returncode == 0, diagnostics
+        assert process.returncode == 0, await diagnostics()
 
 
 def text_result(result):
@@ -318,11 +329,11 @@ async def progress(transport: str):
             return {"transport": transport, "progress_callbacks": len(observations)}
 
 
-async def mirror_event_region(request: httpx2.Request):
+def mirror_event_region(request: httpx2.Request, body: dict):
     # The SDK mirrors the event name. Its custom request API leaves extension
     # argument mirrors to the application.
     if request.headers.get("mcp-method") in (EVENTS_POLL.name, EVENTS_STREAM.name):
-        params = json.loads(request.content)["params"]
+        params = body["params"]
         name = params["name"]
         if name == LIVE_EVENT_NAME:
             assert params.get("cursor") is None
@@ -331,8 +342,11 @@ async def mirror_event_region(request: httpx2.Request):
             encoded_name = base64.b64encode(name.encode()).decode("ascii")
             name_header = f"=?base64?{encoded_name}?="
         assert request.headers["Mcp-Name"] == name_header
-        encoded = base64.b64encode(EVENT_REGION.encode()).decode("ascii")
-        request.headers["Mcp-Param-Region"] = f"=?base64?{encoded}?="
+        region = params["arguments"]["region"]
+        if not region.isascii():
+            encoded = base64.b64encode(region.encode()).decode("ascii")
+            region = f"=?base64?{encoded}?="
+        request.headers["Mcp-Param-Region"] = region
 
 
 async def omit_live_poll_cursor(message: MCPMessage, call_next: SendNext):
@@ -349,8 +363,70 @@ async def omit_live_poll_cursor(message: MCPMessage, call_next: SendNext):
     return result
 
 
+async def wait_for_event_close(log: Path, request_id):
+    prefix = b"events fixture closed "
+    try:
+        async with asyncio.timeout(5):
+            while True:
+                for line in log.read_bytes().splitlines(keepends=True):
+                    if line.startswith(prefix) and line.endswith(b"\n"):
+                        close = json.loads(line.removeprefix(prefix))
+                        if close["id"] == request_id:
+                            return close["reason"]
+                await asyncio.sleep(0.02)
+    except TimeoutError:
+        raise AssertionError(f"fixture did not close Events request {request_id!r}") from None
+
+
+async def cancel_live_events(client: Client, push: PushNotifications, request_ids, log: Path, transport: str):
+    request = EventSubscriptionParams(name="cursorless.changed", arguments={"region": "Idle cursorless region"})
+    expected_reason = "cancelled" if transport == "stdio" else "disconnected"
+    # The fixture admits one subscription. The second active notification
+    # proves the first cancellation freed that slot while the client stayed open.
+    for _ in range(2):
+        task = asyncio.create_task(client.request(EVENTS_STREAM, request))
+        try:
+            active = await asyncio.wait_for(push.active.get(), 5)
+            request_id = request_ids[-1]
+            assert active.meta[SUBSCRIPTION_ID] == request_id
+            assert request_id not in request_ids[:-1]
+            assert not task.done()
+        except TimeoutError:
+            if task.done() and not task.cancelled():
+                task.result()
+            raise
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+        assert await wait_for_event_close(log, request_id) == expected_reason
+    return expected_reason
+
+
+@asynccontextmanager
+async def events_server(transport: str):
+    fixture = HERE.parent / "official_client/events_fixture.exs"
+    with TemporaryDirectory() as directory:
+        log = Path(directory) / "events.stderr"
+        with log.open("w") as errlog:
+            try:
+                async with server(fixture, transport, errlog=errlog) as target:
+                    yield target, log
+            except BaseException:
+                sys.stderr.write(log.read_text(encoding="utf-8", errors="replace"))
+                raise
+
+
 async def events(transport: str):
     push_response_types = {}
+    cancellation_posts = []
+
+    async def prepare_http_request(request: httpx2.Request):
+        if request.method == "POST":
+            body = json.loads(request.content)
+            if body.get("method") == "notifications/cancelled":
+                cancellation_posts.append(body)
+            mirror_event_region(request, body)
 
     async def remember_push_response(response: httpx2.Response):
         request = response.request
@@ -358,12 +434,13 @@ async def events(transport: str):
             request_id = json.loads(request.content)["id"]
             push_response_types[request_id] = response.headers["content-type"].split(";", 1)[0]
 
-    fixture = HERE.parent / "official_client/events_fixture.exs"
-    async with server(fixture, transport) as target, AsyncExitStack() as stack:
+    async with events_server(transport) as (target, log), AsyncExitStack() as stack:
         if transport == "http":
             http = await stack.enter_async_context(
                 httpx2.AsyncClient(
-                    event_hooks={"request": [mirror_event_region], "response": [remember_push_response]},
+                    event_hooks={"request": [prepare_http_request], "response": [remember_push_response]},
+                    # An idle read timeout must not close the stream before the cancellation check fails.
+                    timeout=httpx2.Timeout(5.0, read=30.0),
                     trust_env=False,
                 )
             )
@@ -455,6 +532,12 @@ async def events(transport: str):
                 ("complete", subscription_id),
                 ("error", request_ids[1]),
             ]
+            # The final response can reach the client before the source releases its slot.
+            await wait_for_event_close(log, subscription_id)
+            cancel_reason = await cancel_live_events(client, push, request_ids, log, transport)
+            # The HTTP writer processes cancellation notifications before later requests.
+            await client.request(EVENTS_LIST, types.RequestParams())
+            assert not cancellation_posts, f"unexpected cancellation POSTs: {cancellation_posts!r}"
             return {
                 "transport": transport,
                 "cursor": batch.cursor,
@@ -463,6 +546,7 @@ async def events(transport: str):
                 "omitted_poll_cursor": transport == "http",
                 "push_termination": terminated.error.code,
                 "retired_admission_kind": terminated.error.data["kind"],
+                "push_cancellation": cancel_reason,
             }
 
 
