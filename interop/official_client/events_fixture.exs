@@ -296,6 +296,17 @@ defmodule EventsFixture do
         "hide-event\n" ->
           hide_webhook_event(store, key, hidden, clock_shift)
 
+        "retire-event\n" ->
+          {:ok, record} = SubscriptionStore.get(store, key)
+          {:ok, worker} = SubscriptionStore.worker(store, record)
+          :ok = SubscriptionStore.set_event_admission(store, @webhook_event, :closed)
+          :ok = :atomics.put(hidden, 1, 1)
+          {:ok, :acknowledged} = Delivery.retire_event(store, record, delivery)
+          :not_found = SubscriptionStore.get(store, key)
+          IO.puts(JSON.encode!(%{webhook_terminated: key.id}))
+          IO.read(:stdio, :eof)
+          worker
+
         "terminate\n" ->
           :ok = :atomics.put(revoked, 1, 1)
           worker = terminate_webhook(store, key, delivery)

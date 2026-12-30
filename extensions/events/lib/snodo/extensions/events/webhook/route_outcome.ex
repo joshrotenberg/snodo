@@ -1,6 +1,8 @@
 defmodule Snodo.Extensions.Events.Webhook.RouteOutcome do
   @moduledoc false
 
+  alias Snodo.Cancellation
+
   @enforce_keys [:table, :deadline]
   defstruct [:table, :deadline]
 
@@ -11,9 +13,26 @@ defmodule Snodo.Extensions.Events.Webhook.RouteOutcome do
     }
   end
 
+  # Keep the token available to the caller if the route task has to be
+  # stopped while waiting on a worker or the store.
+  def track_retirement(%__MODULE__{table: table}, marker) do
+    :ets.insert(table, {:retirement, marker})
+  rescue
+    ArgumentError -> false
+  end
+
+  def retired?(%__MODULE__{table: table}) do
+    with [{:retirement, marker}] <- :ets.lookup(table, :retirement),
+         {:ok, token} <- Cancellation.normalize(marker) do
+      Cancellation.cancelled?(token)
+    else
+      _missing -> false
+    end
+  end
+
   # A successful store mutation and a route timeout compete for one entry.
-  # The table belongs to the request and contains only the result needed on
-  # the wire or a worker PID. No lease records or signing secrets go in it.
+  # The receipt contains the wire result or a bounded status from the store.
+  # No lease records or signing secrets go in the request-owned table.
   def commit(%__MODULE__{table: table}, result) do
     :ets.insert_new(table, {:outcome, {:committed, self(), result}})
   rescue

@@ -1,6 +1,6 @@
 defmodule Snodo.Extensions.Events.Webhook.Delivery do
   @moduledoc """
-  Makes one attempt to deliver a signed message for a live webhook subscription.
+  Delivers signed webhook events and event retirement notices.
 
   The application rechecks the subscription's authorization and receiver
   consent and supplies the HTTP sender. Use the same lease record and
@@ -9,6 +9,8 @@ defmodule Snodo.Extensions.Events.Webhook.Delivery do
   cursor advancement.
   """
 
+  alias Snodo.Error
+  alias Snodo.Extensions.Events.Catalog
   alias Snodo.Extensions.Events.Webhook.{Message, SubscriptionKey, SubscriptionStore}
   alias Snodo.Extensions.Events.Webhook.SubscriptionStore.Record
 
@@ -53,6 +55,58 @@ defmodule Snodo.Extensions.Events.Webhook.Delivery do
     deliver(store, record, message, opts, &outcome/1)
   end
 
+  @doc """
+  Ends one webhook lease for a removed event and attempts its terminal notice.
+
+  Close admission for the event name before calling this function on the
+  store's node. Keep admission closed until delivery returns. The store signs
+  a `NotFound` termination for the last committed grant and removes the same
+  lease in one operation. Pass a subscription key to end its current lease,
+  or pass a record to end a specific lease generation. Retirement during
+  a provisional rebuild uses the prior committed grant while it is live.
+  Without a live committed grant, retirement returns `{:ok, :no_notice}`.
+
+  After the attached worker stops, `:authorize` checks the principal and
+  receiver's eligibility for the notice. Use the bounded `:send` callback
+  from `attempt/4`. The second element of `{:ok, outcome}` reports one
+  delivery attempt. The grant is already ended if the recipient declines
+  the notice or the sender fails.
+
+  The worker gets up to five seconds to stop. If its shutdown cannot be
+  confirmed, the error includes the worker PID. If the store retires the
+  lease and remains available after losing its reply, the function returns
+  `{:error, :notice_unavailable}`. If the store exits, the result is
+  `{:error, :store_unavailable}` when the reply is lost.
+  """
+  @spec retire_event(GenServer.server(), SubscriptionKey.t() | Record.t(), [option()]) ::
+          {:ok, outcome() | :no_notice}
+          | {:error,
+             :event_open
+             | :inactive_subscription
+             | :invalid_message
+             | :notice_unavailable
+             | :signing_failed
+             | :store_unavailable}
+          | {:error, :worker_shutdown_timeout | :worker_shutdown_unconfirmed, pid()}
+  def retire_event(store, %Record{key: key} = record, opts),
+    do: retire_event(store, record, key, opts)
+
+  def retire_event(store, %SubscriptionKey{} = key, opts),
+    do: retire_event(store, key, key, opts)
+
+  defp retire_event(store, subscription, key, opts) do
+    authorize = Keyword.fetch!(opts, :authorize)
+    send = Keyword.fetch!(opts, :send)
+    payload = %{"type" => "terminated", "error" => Error.to_json_rpc(Catalog.not_found_error())}
+
+    with {:ok, notice, worker} <- claim_retirement(store, subscription, key.id, payload) do
+      case SubscriptionStore.await_worker(worker) do
+        :ok -> {:ok, send_notice(notice, authorize, send)}
+        {:error, reason} -> {:error, reason, worker}
+      end
+    end
+  end
+
   @doc false
   @spec attempt_for_worker(GenServer.server(), Record.t(), Message.t(), [option()]) ::
           worker_outcome()
@@ -68,6 +122,45 @@ defmodule Snodo.Extensions.Events.Webhook.Delivery do
          {:ok, signed} <- sign(store, record, message) do
       send_attempt(send, record.key.url, signed, classify)
     end
+  end
+
+  defp claim_retirement(store, subscription, id, payload) do
+    with {:ok, message} <- Message.new(id, payload),
+         {:ok, _signed, _worker} = success <-
+           SubscriptionStore.sign_and_retire(store, subscription, message) do
+      success
+    else
+      {:error, reason} when reason in [:event_open, :notice_unavailable, :store_unavailable] ->
+        {:error, reason}
+
+      {:error, reason}
+      when reason in [:invalid_subscription_id, :invalid_payload, :payload_too_large] ->
+        {:error, :invalid_message}
+
+      :not_found ->
+        {:error, :inactive_subscription}
+
+      {:error, _reason} ->
+        {:error, :signing_failed}
+    end
+  end
+
+  defp send_notice(:no_notice, _authorize, _send), do: :no_notice
+
+  defp send_notice({key, signed}, authorize, send) do
+    with :ok <- authorize_notice(authorize, key) do
+      send_attempt(send, key.url, signed, &outcome/1)
+    end
+  catch
+    :throw, _reason -> {:error, :invalid_sender_response}
+  end
+
+  defp authorize_notice(authorize, key) do
+    authorized(authorize.(key))
+  rescue
+    _exception -> {:error, :invalid_authorization}
+  catch
+    _kind, _reason -> {:error, :invalid_authorization}
   end
 
   defp send_attempt(send, url, signed, classify) do

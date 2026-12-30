@@ -1,6 +1,8 @@
 defmodule Snodo.Extensions.Events.WebhookSubscriptionTest do
   use ExUnit.Case, async: true
 
+  alias Snodo.Extensions.Events.Webhook.Delivery
+
   alias Snodo.Extensions.Events.Webhook.{
     Message,
     RouteOutcome,
@@ -8,6 +10,8 @@ defmodule Snodo.Extensions.Events.WebhookSubscriptionTest do
     SubscriptionStore,
     Worker
   }
+
+  alias SubscriptionStore.Record
 
   @url "https://subscriber.example/hooks/mcp"
   @name "counter.changed"
@@ -117,6 +121,19 @@ defmodule Snodo.Extensions.Events.WebhookSubscriptionTest do
     end
   end
 
+  test "a queued reservation with a pre-upgrade record creates a lease" do
+    {store, _clock} = store()
+    key = key()
+    old_record = Map.delete(%Record{key: key, secret: secret(7)}, :retirement)
+    deadline = System.monotonic_time(:millisecond) + 5_000
+
+    assert {:ok, nil, record} =
+             GenServer.call(store, {:put, old_record, 60_000, {:reserve, deadline}})
+
+    assert {:ok, ^record} = SubscriptionStore.get(store, key)
+    refute SubscriptionStore.retired?(record)
+  end
+
   test "refreshes one lease without permitting another principal to read or delete it" do
     {store, clock} = store()
     assert {:ok, alice} = SubscriptionKey.new("alice", @url, @name, %{"priority" => 1})
@@ -165,6 +182,34 @@ defmodule Snodo.Extensions.Events.WebhookSubscriptionTest do
 
     assert {:ok, ^replacement} = SubscriptionStore.abort_activation(store, replacement)
     assert :not_found = SubscriptionStore.get(store, key)
+  end
+
+  test "an expired grant cannot retire its provisional replacement by reference" do
+    {store, clock} = store()
+    key = key()
+    assert {:ok, nil, original} = SubscriptionStore.reserve(store, key, secret(7), 60_000)
+    worker = start_worker(store, original, :original)
+    outcome = RouteOutcome.new(5_000)
+
+    assert {:ok, _reply} =
+             SubscriptionStore.commit_activation(store, original, outcome, nil, false)
+
+    assert :ok = GenServer.stop(worker)
+    advance(clock, 59_999)
+
+    assert {:ok, nil, pending} = SubscriptionStore.reserve(store, key, secret(11), 60_000)
+    refute pending.lease == original.lease
+    advance(clock, 1)
+    assert :ok = SubscriptionStore.set_event_admission(store, key.name, :closed)
+
+    options = [
+      authorize: fn _ -> flunk("expired or uncommitted grant authorized a notice") end,
+      send: fn _, _ -> flunk("expired or uncommitted grant sent a notice") end
+    ]
+
+    assert {:error, :inactive_subscription} = Delivery.retire_event(store, original, options)
+    assert {:ok, ^pending} = SubscriptionStore.get(store, key)
+    assert {:ok, :no_notice} = Delivery.retire_event(store, key, options)
   end
 
   test "grant expiry does not free a slot until its abandoned replacement stops" do
