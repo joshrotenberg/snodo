@@ -366,8 +366,19 @@ Examples 07, 08, 09, 17, and 26 run from `extensions/tasks`; example 10 from
 
 ## Events
 
-The `snodo_events` development package serves Events discovery, polling, and
-push delivery (SEP-3415) for 2026-07-28. Use it as a Mix path dependency and
-configure the application's event source and authorization callbacks.
-The [package README](https://github.com/joshrotenberg/snodo/blob/main/extensions/events/README.md)
-describes the callback contract and limits.
+The `snodo_events` development package implements Events (SEP-3415) for
+2026-07-28. Use it as a Mix path dependency and register event descriptors
+with `Snodo.Extensions.Events.extension/1`. Each event offers polling,
+push streaming, signed webhook delivery, or a combination. The application
+provides the event source, cursor policy, and authorization callbacks.
+
+For webhooks, pass `:webhooks` to the extension and set `webhook: true` on
+each event that offers that delivery mode. Configure the in-memory lease
+store and approved HTTPS callback URLs for each principal. Set
+`:get_principal` to read the authenticated principal from the request
+context. Supply the HTTP sender and a source opener that starts a supervised
+delivery worker.
+[Webhook configuration](https://github.com/joshrotenberg/snodo/blob/main/extensions/events/README.md#webhook-request-routes)
+
+See the [package README](https://github.com/joshrotenberg/snodo/blob/main/extensions/events/README.md)
+for callback contracts, limits, and SDK interoperability coverage.
