@@ -1045,7 +1045,10 @@ function silencePushAfterHeartbeat(response, silence, heartbeatCursor, signal) {
     return reader.cancel(reason);
   };
   // The wrapper owns the upstream reader, so abort must cancel that read too.
-  const abortReader = () => { void cancelReader(signal.reason).catch(() => {}); };
+  const abortReader = () => {
+    silence.cancelledAt ??= performance.now();
+    void cancelReader(signal.reason).catch(() => {});
+  };
   if (signal.aborted) abortReader();
   else signal.addEventListener("abort", abortReader, { once: true });
 
@@ -1069,9 +1072,10 @@ function silencePushAfterHeartbeat(response, silence, heartbeatCursor, signal) {
     cancel: cancelReader,
   });
   let pending = "";
-  let muted = false;
   const frames = new TransformStream({
     transform(chunk, controller) {
+      if (silence.mutedAt !== undefined) return;
+
       pending += chunk;
       let boundary;
       while ((boundary = /\r?\n\r?\n/u.exec(pending))) {
@@ -1080,17 +1084,27 @@ function silencePushAfterHeartbeat(response, silence, heartbeatCursor, signal) {
         pending = pending.slice(end);
         const [message] = sseFrames(frame);
         const heartbeat = message?.method === "notifications/events/heartbeat";
-        if (muted) {
-          if (heartbeat) silence.droppedAt ??= performance.now();
-        } else {
-          controller.enqueue(frame);
-          muted = heartbeat && message.params.cursor === heartbeatCursor;
+        if (heartbeat && message.params.cursor === heartbeatCursor) {
+          silence.mutedAt = performance.now();
+          pending = "";
         }
+        controller.enqueue(frame);
       }
     },
   });
-  const body = observed.pipeThrough(new TextDecoderStream())
-    .pipeThrough(frames).pipeThrough(new TextEncoderStream());
+  const muted = observed.pipeThrough(new TextDecoderStream())
+    .pipeThrough(frames).pipeThrough(new TextEncoderStream()).getReader();
+  const body = new ReadableStream({
+    async pull(controller) {
+      const { done, value } = await muted.read();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    cancel(reason) {
+      silence.cancelledAt ??= performance.now();
+      return muted.cancel(reason);
+    },
+  });
   return new Response(body, response);
 }
 
@@ -1106,9 +1120,9 @@ async function verifySilentPush(events, wire, fixtureOutput, silence, scenario) 
       wire.timeline.push(gap);
     },
   });
+  const first = wire.sent.find((message) => message.method === "events/stream");
   let reopenedId;
-  const { reopened, resumedFrame, resumedFrom, silenceMs } = await withCleanup(async () => {
-    const first = wire.sent.find((message) => message.method === "events/stream");
+  const { checkpoint, reopened, resumedFrame, resumedFrom, silenceMs } = await withCleanup(async () => {
     assert.ok(first);
     const iterator = push[Symbol.asyncIterator]();
     const { value: initial } = await within(iterator.next(), 4_000);
@@ -1131,11 +1145,14 @@ async function verifySilentPush(events, wire, fixtureOutput, silence, scenario) 
       "expected explicit cursors in both HTTP requests");
     assert.deepEqual(requests.map(({ params }) => params.cursor), [startCursor, heartbeatCursor]);
     assert.deepEqual(requests.map(({ params }) => [params.name, params.arguments]), [[name, args], [name, args]]);
-    assert.ok(silence.droppedAt < silence.abortedAt,
-      "expected to suppress a heartbeat before the SDK closed the first stream");
-    assert.ok(silence.endedAt === undefined || silence.endedAt >= silence.abortedAt,
-      "expected the upstream body to stay open until the SDK aborted");
-    const silentMs = silence.abortedAt - wire.times.get(checkpoint);
+    const checkpointAt = wire.times.get(checkpoint);
+    assert.ok(silence.mutedAt <= checkpointAt,
+      "expected to start muting with the last heartbeat delivered to the SDK");
+    assert.ok(silence.cancelledAt >= checkpointAt,
+      "expected the SDK to cancel the first stream after silence started");
+    assert.ok(silence.endedAt === undefined || silence.endedAt >= silence.cancelledAt,
+      "expected the upstream body to stay open until the SDK cancelled it");
+    const silentMs = silence.cancelledAt - checkpointAt;
     const watchdogMs = 3 * active.params.heartbeatMs;
     assert.ok(silentMs >= watchdogMs - 100 && silentMs <= watchdogMs + 800,
       `SDK closed the silent stream after ${Math.round(silentMs)}ms`);
@@ -1150,13 +1167,17 @@ async function verifySilentPush(events, wire, fixtureOutput, silence, scenario) 
     assert.equal(resumedFrame.params._meta[subscriptionKey], reopenedId);
     await wire.received.waitFor((message) =>
       message.method === "notifications/events/heartbeat" && message.params._meta[subscriptionKey] === reopenedId);
-    return { reopened, resumedFrame, resumedFrom: requests[1].params.cursor, silenceMs: Math.round(silentMs) };
+    return { checkpoint, reopened, resumedFrame, resumedFrom: requests[1].params.cursor, silenceMs: Math.round(silentMs) };
   }, async () => {
     await push.cancel();
     if (reopenedId !== undefined) {
       await fixtureOutput.closed.waitFor(({ id }) => id === reopenedId);
     }
   });
+  const firstFrames = wire.received.values.filter((message) =>
+    pushNotificationMethods.has(message.method) && message.params?._meta?.[subscriptionKey] === first.id);
+  assert.equal(firstFrames.at(-1), checkpoint,
+    "expected the checkpoint to be the last notification from the first stream");
   assert.equal(silence.requests.length, 2);
   assert.equal(wire.sent.filter((message) => message.method === "events/stream").length, 2);
   const gapCursors = gaps.map(({ cursor }) => cursor);
@@ -1182,9 +1203,6 @@ async function silentPush(scenario) {
         const headers = new Headers(request.headers);
         headers.delete("content-length");
         const first = ++streams === 1;
-        if (first) request.signal.addEventListener("abort", () => {
-          silence.abortedAt = performance.now();
-        }, { once: true });
         const response = await fetch(new Request(request, {
           headers, body: JSON.stringify({ ...body, params }),
         }));
