@@ -323,7 +323,7 @@ defmodule Snodo.Extensions.EventsAcceptanceTest do
     assert %{"error" => %{"code" => -32_602}} =
              dispatch(runtime, "events/poll", Map.put(params, "maxEvents", 0))
 
-    assert %{"error" => %{"code" => -32_023} = hidden} =
+    assert %{"error" => %{"code" => -32_023, "data" => %{"kind" => "event"}} = hidden} =
              dispatch(runtime, "events/poll", %{params | "name" => "hidden"})
 
     assert %{"error" => ^hidden} =
