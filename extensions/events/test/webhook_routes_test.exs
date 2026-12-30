@@ -1,9 +1,17 @@
 defmodule Snodo.Extensions.Events.WebhookRoutesTest do
   use ExUnit.Case, async: true
 
-  alias Snodo.{Error, Router, Server}
+  alias Snodo.{Context, Error, Router, Server}
   alias Snodo.Extensions.Events
-  alias Snodo.Extensions.Events.Webhook.{RouteOutcome, SubscriptionKey, SubscriptionStore, Worker}
+
+  alias Snodo.Extensions.Events.Webhook.{
+    Admission,
+    RouteOutcome,
+    SubscriptionKey,
+    SubscriptionStore,
+    Worker
+  }
+
   alias Snodo.Protocol.V2026_07_28
   alias Snodo.Transport.Context, as: TransportContext
   alias Snodo.Transport.StreamableHTTP
@@ -312,6 +320,160 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
     assert :not_found = SubscriptionStore.get(fixture.store, key)
   end
 
+  test "a failed worker rebuild preserves the granted deadline and signing secret", fixture do
+    runtime = runtime(fixture)
+    assert %{"result" => %{"id" => id}} = dispatch(runtime, @subscribe, subscribe())
+    assert_receive {:opened, worker, _}
+    assert :ok = GenServer.stop(worker)
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    assert {:ok, original} = SubscriptionStore.get(fixture.store, key)
+
+    owner = self()
+    start_source = opener(fixture, owner)
+
+    broken = fn record, replay, context ->
+      start_source.(record, replay, context)
+      send(owner, {:failed_reservation, record})
+      {:error, Error.internal("Source offline")}
+    end
+
+    params =
+      subscribe()
+      |> put_in(["delivery", "secret"], "whsec_" <> Base.encode64(:binary.copy(<<5>>, 32)))
+      |> Map.put("ttlMs", 60_000)
+
+    assert %{"error" => %{"code" => -32_603, "message" => "Source offline"}} =
+             dispatch(runtime(fixture, open: broken), @subscribe, params)
+
+    assert_receive {:opened, failed_worker, _}
+    assert_receive {:failed_reservation, failed}
+    refute Process.alive?(failed_worker)
+    assert {:ok, ^original} = SubscriptionStore.get(fixture.store, key)
+
+    assert %{"result" => %{"id" => ^id}} = dispatch(runtime, @subscribe, params)
+    assert_receive {:opened, replacement, _}
+    assert {:ok, renewed} = SubscriptionStore.get(fixture.store, key)
+    assert renewed.secret == params["delivery"]["secret"]
+    assert {old_secret, _expires} = renewed.previous_secret
+    assert old_secret == original.secret
+    refute renewed.lease == failed.lease
+    assert :not_found = SubscriptionStore.worker(fixture.store, failed)
+    assert {:ok, ^replacement} = SubscriptionStore.worker(fixture.store, renewed)
+  end
+
+  test "terminating a request during a worker rebuild preserves the prior grant", fixture do
+    runtime = runtime(fixture)
+    assert %{"result" => %{}} = dispatch(runtime, @subscribe, subscribe())
+    assert_receive {:opened, worker, _}
+    assert :ok = GenServer.stop(worker)
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    assert {:ok, original} = SubscriptionStore.get(fixture.store, key)
+
+    start_source = opener(fixture, self())
+
+    pending = fn record, replay, context ->
+      result = start_source.(record, replay, context)
+
+      receive do
+        :finish_open -> result
+      end
+    end
+
+    {request, request_monitor} =
+      spawn_monitor(fn -> dispatch(runtime(fixture, open: pending), @subscribe, subscribe()) end)
+
+    assert_receive {:opened, rebuilding, _}
+    worker_monitor = Process.monitor(rebuilding)
+    Process.exit(request, :kill)
+    assert_receive {:DOWN, ^request_monitor, :process, ^request, :killed}
+    assert_receive {:DOWN, ^worker_monitor, :process, ^rebuilding, :normal}
+    assert {:ok, ^original} = SubscriptionStore.get(fixture.store, key)
+    assert %{"result" => %{}} = dispatch(runtime, @unsubscribe, unsubscribe())
+  end
+
+  test "unsubscribe waits for a replacement worker that is still shutting down", fixture do
+    store = start_supervised!({SubscriptionStore, limit: 1}, id: :limited_store)
+    fixture = %{fixture | store: store}
+    runtime = runtime(fixture)
+    assert %{"result" => %{}} = dispatch(runtime, @subscribe, subscribe())
+    assert_receive {:opened, worker, _}
+    assert :ok = GenServer.stop(worker)
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    assert {:ok, original} = SubscriptionStore.get(fixture.store, key)
+
+    {rebuilding, worker_monitor} = suspend_abandoned_replacement(fixture)
+
+    try do
+      assert {:ok, ^original} = SubscriptionStore.get(fixture.store, key)
+
+      assert %{
+               "error" => %{
+                 "code" => -32_603,
+                 "message" => "Events webhook activation unavailable"
+               }
+             } = dispatch(runtime, @subscribe, subscribe())
+
+      refute_received {:opened, _, _}
+
+      assert %{
+               "error" => %{
+                 "code" => -32_603,
+                 "message" => "Events webhook worker shutdown could not be confirmed"
+               }
+             } = dispatch(runtime, @unsubscribe, unsubscribe())
+
+      assert :not_found = SubscriptionStore.get(store, key)
+      assert Process.alive?(rebuilding)
+
+      assert {:error, :activation_pending} =
+               SubscriptionStore.reserve(store, key, subscribe()["delivery"]["secret"], nil)
+
+      assert {:ok, other} = SubscriptionKey.new("bob", @url, @name, @region)
+
+      assert {:error, :subscription_limit} =
+               SubscriptionStore.reserve(store, other, subscribe()["delivery"]["secret"], nil)
+    after
+      :ok = :sys.resume(rebuilding)
+    end
+
+    assert_receive {:DOWN, ^worker_monitor, :process, ^rebuilding, :normal}
+  end
+
+  test "admission reports the abandoned replacement for local source cleanup", fixture do
+    runtime = runtime(fixture)
+    assert %{"result" => %{}} = dispatch(runtime, @subscribe, subscribe())
+    assert_receive {:opened, worker, _}
+    assert :ok = GenServer.stop(worker)
+    assert {:ok, key} = SubscriptionKey.new("alice", @url, @name, @region)
+    assert {:ok, original} = SubscriptionStore.get(fixture.store, key)
+    {rebuilding, worker_monitor} = suspend_abandoned_replacement(fixture)
+
+    admission =
+      Admission.new!(fixture.store,
+        get_principal: fn context -> context.auth["sub"] end,
+        authorize: fn _name, _arguments, _context -> :ok end
+      )
+
+    context = %Context{
+      protocol: V2026_07_28,
+      protocol_version: "2026-07-28",
+      transport: %TransportContext{},
+      auth: %{"sub" => "alice"}
+    }
+
+    try do
+      assert {:error, %Error{cause: {:worker_shutdown_timeout, ^original, ^rebuilding}}} =
+               Admission.unsubscribe(admission, unsubscribe(), context)
+
+      assert :not_found = SubscriptionStore.get(fixture.store, key)
+      assert Process.alive?(rebuilding)
+    after
+      :ok = :sys.resume(rebuilding)
+    end
+
+    assert_receive {:DOWN, ^worker_monitor, :process, ^rebuilding, :normal}
+  end
+
   test "an expired refresh leaves the live lease and its signing secret unchanged", fixture do
     assert %{"result" => %{}} = dispatch(runtime(fixture), @subscribe, subscribe())
     assert_receive {:opened, worker, _replay}
@@ -608,6 +770,32 @@ defmodule Snodo.Extensions.Events.WebhookRoutesTest do
     assert %{"result" => %{"id" => ^id}} = Task.await(second)
     assert_receive {:opened, _worker, _replay}
     refute_received {:opening, _}
+  end
+
+  defp suspend_abandoned_replacement(fixture) do
+    start_source = opener(fixture, self())
+
+    pending = fn record, replay, context ->
+      result = start_source.(record, replay, context)
+
+      receive do
+        :finish_open -> result
+      end
+    end
+
+    {request, request_monitor} =
+      spawn_monitor(fn -> dispatch(runtime(fixture, open: pending), @subscribe, subscribe()) end)
+
+    assert_receive {:opened, rebuilding, _}
+    worker_monitor = Process.monitor(rebuilding)
+    [%{owner: reservation_owner}] = Map.values(:sys.get_state(fixture.store).pending)
+    reservation_monitor = Process.monitor(reservation_owner)
+    assert :ok = :sys.suspend(rebuilding)
+
+    Process.exit(request, :kill)
+    assert_receive {:DOWN, ^request_monitor, :process, ^request, :killed}
+    assert_receive {:DOWN, ^reservation_monitor, :process, ^reservation_owner, :killed}
+    {rebuilding, worker_monitor}
   end
 
   defp suspend_activation_caller(observer, {:in, {:"$gen_call", {caller, _tag}, request}}, _name)

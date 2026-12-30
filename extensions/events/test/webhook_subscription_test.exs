@@ -1,7 +1,13 @@
 defmodule Snodo.Extensions.Events.WebhookSubscriptionTest do
   use ExUnit.Case, async: true
 
-  alias Snodo.Extensions.Events.Webhook.{Message, SubscriptionKey, SubscriptionStore}
+  alias Snodo.Extensions.Events.Webhook.{
+    Message,
+    RouteOutcome,
+    SubscriptionKey,
+    SubscriptionStore,
+    Worker
+  }
 
   @url "https://subscriber.example/hooks/mcp"
   @name "counter.changed"
@@ -139,6 +145,111 @@ defmodule Snodo.Extensions.Events.WebhookSubscriptionTest do
     assert :not_found = SubscriptionStore.get(store, alice)
   end
 
+  test "aborting a replacement after the previous grant expires leaves no lease" do
+    {store, clock} = store()
+    key = key()
+    assert {:ok, nil, original} = SubscriptionStore.reserve(store, key, secret(7), 60_000)
+
+    worker = start_worker(store, original, :original)
+
+    outcome = RouteOutcome.new(5_000)
+
+    assert {:ok, _reply} =
+             SubscriptionStore.commit_activation(store, original, outcome, nil, false)
+
+    assert :ok = GenServer.stop(worker)
+    advance(clock, 59_999)
+
+    assert {:ok, nil, replacement} = SubscriptionStore.reserve(store, key, secret(11), 60_000)
+    advance(clock, 1)
+
+    assert {:ok, ^replacement} = SubscriptionStore.abort_activation(store, replacement)
+    assert :not_found = SubscriptionStore.get(store, key)
+  end
+
+  test "grant expiry does not free a slot until its abandoned replacement stops" do
+    {store, clock} = store(limit: 1)
+    key = key()
+    assert {:ok, nil, original} = SubscriptionStore.reserve(store, key, secret(7), 60_000)
+    worker = start_worker(store, original, :original)
+    outcome = RouteOutcome.new(5_000)
+
+    assert {:ok, _reply} =
+             SubscriptionStore.commit_activation(store, original, outcome, nil, false)
+
+    assert :ok = GenServer.stop(worker)
+    advance(clock, 59_999)
+
+    observer = self()
+
+    {owner, owner_monitor} =
+      spawn_monitor(fn ->
+        send(observer, {:reserved, SubscriptionStore.reserve(store, key, secret(11), 60_000)})
+
+        receive do
+          :finish -> :ok
+        end
+      end)
+
+    assert_receive {:reserved, {:ok, nil, replacement}}
+    closing = start_worker(store, replacement, :replacement)
+    closing_monitor = Process.monitor(closing)
+    assert :ok = :sys.suspend(closing)
+
+    try do
+      send(owner, :finish)
+      assert_receive {:DOWN, ^owner_monitor, :process, ^owner, :normal}
+      assert {:ok, ^original} = SubscriptionStore.get(store, key)
+      advance(clock, 1)
+
+      assert :not_found = SubscriptionStore.get(store, key)
+
+      assert {:error, :activation_pending} =
+               SubscriptionStore.reserve(store, key, secret(11), nil)
+
+      assert {:error, :routed_lease} = SubscriptionStore.put_verified(store, key, secret(11))
+
+      assert {:error, :subscription_limit} =
+               SubscriptionStore.reserve(store, key("bob"), secret(11), nil)
+    after
+      :ok = :sys.resume(closing)
+    end
+
+    assert_receive {:DOWN, ^closing_monitor, :process, ^closing, :normal}
+    assert {:ok, nil, _new_reservation} = SubscriptionStore.reserve(store, key, secret(11), nil)
+  end
+
+  test "a cancelled first activation frees its slot while the worker shuts down" do
+    {store, _clock} = store(limit: 1)
+    key = key()
+    observer = self()
+
+    {owner, owner_monitor} =
+      spawn_monitor(fn ->
+        send(observer, {:reserved, SubscriptionStore.reserve(store, key, secret(7), nil)})
+
+        receive do
+          :finish -> :ok
+        end
+      end)
+
+    assert_receive {:reserved, {:ok, nil, pending}}
+    worker = start_worker(store, pending, :pending)
+    worker_monitor = Process.monitor(worker)
+    assert :ok = :sys.suspend(worker)
+
+    try do
+      send(owner, :finish)
+      assert_receive {:DOWN, ^owner_monitor, :process, ^owner, :normal}
+      assert :not_found = SubscriptionStore.get(store, key)
+      assert {:ok, nil, _new} = SubscriptionStore.reserve(store, key("bob"), secret(11), nil)
+    after
+      :ok = :sys.resume(worker)
+    end
+
+    assert_receive {:DOWN, ^worker_monitor, :process, ^worker, :normal}
+  end
+
   test "rotates signing secrets for five minutes without extending the grace on ordinary refresh" do
     {store, clock} = store()
     key = key()
@@ -226,6 +337,17 @@ defmodule Snodo.Extensions.Events.WebhookSubscriptionTest do
 
     assert {:error, :subscription_limit} =
              SubscriptionStore.put_verified(store, key("bob"), secret(7))
+  end
+
+  defp start_worker(store, record, id) do
+    start_supervised!(
+      {Worker,
+       store: store,
+       record: record,
+       authorize: fn _key -> :ok end,
+       send: fn _, _ -> flunk("a grant without events sent a delivery") end},
+      id: id
+    )
   end
 
   defp store(opts \\ []) do
