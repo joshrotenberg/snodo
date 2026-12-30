@@ -57,8 +57,16 @@ stdio and loopback Streamable HTTP on 2026-07-28. The server advertises Events
 and registers `events/list` and `events/poll` through `Server.add_method()`.
 Snodo discovers the catalog, polls from the current position, and uses the
 returned cursor to replay a Unicode-named event. On HTTP the SDK checks
-`Mcp-Name`, and the fixture checks the catalog's Unicode region argument
-mirror. [Python server method registration][python-server-method]
+`Mcp-Name` and the fixture checks the catalog's Unicode region argument
+mirror.
+
+The stdio and HTTP SSE lanes also register `events/stream`. The server uses
+`ServerSession.notify()` to send activation and a Unicode event on the
+originating request. Snodo polls at the delivered cursor while the stream
+is open, then the server returns a complete result with the subscription ID.
+The fixture verifies that final result and checks the reply content types
+for SSE and for the separate HTTP JSON polling lane.
+[Python server method registration][python-server-method] · [Python request-scoped notifications][python-server-notify]
 
 `SNODO_ELIXIR` selects the Elixir executable. `SNODO_EBIN` overrides the default
 `_build/dev/lib/snodo/ebin` directory.
@@ -66,4 +74,5 @@ mirror. [Python server method registration][python-server-method]
 [python-method]: https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/src/mcp/_method.py
 [python-notifications]: https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/src/mcp/client/extension.py
 [python-server-method]: https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/src/mcp/server/lowlevel/server.py#L586-L605
+[python-server-notify]: https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/src/mcp/server/session.py#L153-L157
 [ts-events]: https://github.com/modelcontextprotocol/typescript-sdk/tree/v2.6.0/packages/client/src/ext/events

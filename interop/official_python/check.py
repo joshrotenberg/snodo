@@ -8,11 +8,13 @@ import signal
 import socket
 import sys
 import time
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, redirect_stdout, suppress
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TextIO
 
+import anyio
 import httpx2
 import uvicorn
 from mcp import Client, MCPError, Method, StdioServerParameters, types
@@ -91,6 +93,14 @@ class EventActive(types.NotificationParams):
     heartbeatMs: int
 
 
+class EventOccurrence(types.NotificationParams):
+    name: str
+    eventId: str
+    timestamp: str
+    data: dict[str, str]
+    cursor: str
+
+
 class EventTerminated(types.NotificationParams):
     error: types.ErrorData
 
@@ -120,6 +130,8 @@ class PushNotifications(ClientExtension):
 EVENTS_LIST = Method("events/list", types.RequestParams, EventCatalog)
 EVENTS_POLL = Method("events/poll", EventSubscriptionParams, EventBatch, name_param="name")
 EVENTS_STREAM = Method("events/stream", EventSubscriptionParams, types.EmptyResult, name_param="name")
+EVENTS_ACTIVE = Method("notifications/events/active", EventActive, None)
+EVENTS_OCCURRENCE = Method("notifications/events/event", EventOccurrence, None)
 
 
 class ObservePushRequests:
@@ -585,9 +597,10 @@ async def events(transport: str):
             }
 
 
-def python_events_server():
+def python_events_server(*, push: bool):
     peer = Server("python-events-interop", version="1.0.0")
     peer.extensions[EVENTS_EXTENSION] = {}
+    event_consumed = asyncio.Event()
 
     async def list_events(context, _params):
         assert context.protocol_version == "2026-07-28"
@@ -596,7 +609,7 @@ def python_events_server():
                 {
                     "name": EVENT_POLL_NAME,
                     "description": "Replay a recorded health update",
-                    "delivery": ["poll"],
+                    "delivery": ["poll", "push"] if push else ["poll"],
                     "inputSchema": {
                         "type": "object",
                         "properties": {"region": {"type": "string", "x-mcp-header": PYTHON_EVENTS_REGION_HEADER}},
@@ -617,6 +630,9 @@ def python_events_server():
         assert params.arguments == {"region": EVENT_REGION}
         if params.cursor is None:
             return EventBatch(cursor="before", events=[], hasMore=False, nextPollMs=30_000, truncated=False)
+        if push and params.cursor == "after":
+            event_consumed.set()
+            return EventBatch(cursor="after", events=[], hasMore=False, nextPollMs=30_000, truncated=False)
 
         assert params.cursor == "before"
         return EventBatch(
@@ -634,15 +650,73 @@ def python_events_server():
             truncated=False,
         )
 
+    async def stream_event(context, params):
+        assert context.protocol_version == "2026-07-28"
+        assert context.request_id is not None
+        assert params.name == EVENT_POLL_NAME
+        assert params.arguments == {"region": EVENT_REGION}
+        assert params.cursor == "before"
+        meta = {SUBSCRIPTION_ID: context.request_id}
+
+        await context.session.notify(
+            EVENTS_ACTIVE,
+            EventActive.model_validate(
+                {"cursor": params.cursor, "truncated": False, "heartbeatMs": 30_000, "_meta": meta}
+            ),
+        )
+        await context.session.notify(
+            EVENTS_OCCURRENCE,
+            EventOccurrence.model_validate(
+                {
+                    "name": params.name,
+                    "eventId": "python-push-1",
+                    "timestamp": "2026-12-01T00:00:00Z",
+                    "data": params.arguments,
+                    "cursor": "after",
+                    "_meta": meta,
+                }
+            ),
+        )
+        # A poll at the delivered cursor proves the client saw the event
+        # while this request was still open.
+        await asyncio.wait_for(event_consumed.wait(), 5)
+        return types.EmptyResult.model_validate({"resultType": "complete", "_meta": meta})
+
     peer.add_method(EVENTS_LIST, list_events)
     peer.add_method(EVENTS_POLL, poll_event)
+    if push:
+        peer.add_method(EVENTS_STREAM, stream_event)
     return peer
 
 
+def check_push_completion(result, request_id):
+    assert result["resultType"] == "complete", result
+    assert result["_meta"][SUBSCRIPTION_ID] == request_id, result
+
+
+class ObserveStdioOutput(anyio.AsyncFile[str]):
+    def __init__(self, output: TextIO):
+        super().__init__(output)
+        self.push_id = None
+        self.push_completed = False
+
+    async def write(self, line: str) -> int:
+        message = json.loads(line)
+        if message.get("method") == EVENTS_ACTIVE.name:
+            self.push_id = message["params"]["_meta"][SUBSCRIPTION_ID]
+        elif "result" in message and self.push_id is not None and message.get("id") == self.push_id:
+            check_push_completion(message["result"], self.push_id)
+            self.push_completed = True
+        return await super().write(line)
+
+
 async def serve_python_events_stdio():
-    peer = python_events_server()
-    async with stdio_server() as (read, write):
-        await peer.run(read, write, peer.create_initialization_options(), raise_exceptions=True)
+    peer = python_events_server(push=True)
+    output = ObserveStdioOutput(sys.stdout)
+    with redirect_stdout(sys.stderr):
+        async with stdio_server(stdout=output) as (read, write):
+            await peer.run(read, write, peer.create_initialization_options(), raise_exceptions=True)
+    assert output.push_completed, "Python stdio peer did not send a verified push completion"
 
 
 async def run_snodo_events_client(*args: str):
@@ -673,10 +747,30 @@ async def run_snodo_events_client(*args: str):
     return json.loads(stdout)
 
 
-async def check_events_mirrors(request, call_next):
+async def check_push_sse_completion(body, request_id, push_completed):
+    data_lines = []
+    remainder = b""
+    async for chunk in body:
+        *lines, remainder = (remainder + chunk).split(b"\n")
+        for line in lines:
+            line = line.removesuffix(b"\r")
+            if line.startswith(b"data:"):
+                data_lines.append(line[5:].removeprefix(b" "))
+            elif not line and data_lines:
+                message = json.loads(b"\n".join(data_lines))
+                data_lines.clear()
+                if "result" in message:
+                    assert message.get("id") == request_id, message
+                    check_push_completion(message["result"], request_id)
+                    push_completed.set()
+        yield chunk
+
+
+async def check_events_http(request, call_next, *, sse, push_completed):
     # The SDK compares decoded Mcp-Name values. Check the wire encoding and
     # the Events argument mirror here.
-    if request.method == "POST" and request.headers.get("Mcp-Method") == EVENTS_POLL.name:
+    method = request.headers.get("Mcp-Method")
+    if request.method == "POST" and method in (EVENTS_POLL.name, EVENTS_STREAM.name):
         try:
             message = types.JSONRPCRequest.model_validate(await request.json())
             params = EventSubscriptionParams.model_validate(message.params)
@@ -684,7 +778,7 @@ async def check_events_mirrors(request, call_next):
             return Response(status_code=400)
         except ValueError:
             return await call_next(request)
-        if message.method == EVENTS_POLL.name:
+        if message.method == method:
             mirrors = {
                 "Mcp-Name": params.name,
                 f"Mcp-Param-{PYTHON_EVENTS_REGION_HEADER}": params.arguments.get("region"),
@@ -706,10 +800,18 @@ async def check_events_mirrors(request, call_next):
                         },
                         status_code=400,
                     )
+            response = await call_next(request)
+            content_type = response.headers["content-type"].split(";", 1)[0]
+            if method == EVENTS_STREAM.name:
+                assert content_type == "text/event-stream", content_type
+                response.body_iterator = check_push_sse_completion(response.body_iterator, message.id, push_completed)
+            elif not sse:
+                assert content_type == "application/json", content_type
+            return response
     return await call_next(request)
 
 
-async def events_against_python(transport: str):
+async def events_against_python(transport: str, *, sse: bool = False):
     if transport == "stdio":
         # OTP can put its stdio port in a separate session from Elixir.
         # Give that peer the same deadline before it imports the SDK.
@@ -724,14 +826,17 @@ async def events_against_python(transport: str):
             assert outcome == "clean", f"Python stdio fixture did not exit cleanly: {outcome}"
             return report
 
-    app = python_events_server().streamable_http_app(json_response=True, stateless_http=True)
-    app.add_middleware(BaseHTTPMiddleware, dispatch=check_events_mirrors)
+    # Keep the JSON response lane for polling. The SDK puts request-scoped
+    # notifications on the POST response only in SSE mode.
+    app = python_events_server(push=sse).streamable_http_app(json_response=not sse, stateless_http=True)
+    push_completed = asyncio.Event()
+    app.add_middleware(BaseHTTPMiddleware, dispatch=partial(check_events_http, sse=sse, push_completed=push_completed))
     with socket.create_server(("127.0.0.1", 0)) as listener:
         url = f"http://127.0.0.1:{listener.getsockname()[1]}/mcp"
         web_server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="on"))
         serving = asyncio.create_task(web_server.serve(sockets=[listener]))
         try:
-            report = await run_snodo_events_client("--http", url)
+            report = await run_snodo_events_client("--http-sse" if sse else "--http", url)
         finally:
             web_server.should_exit = True
             await asyncio.wait_for(serving, 5)
@@ -739,6 +844,8 @@ async def events_against_python(transport: str):
         assert lifespan.shutdown_event.is_set() and not (lifespan.shutdown_failed or lifespan.error_occurred), (
             "Python HTTP fixture did not shut down cleanly"
         )
+        if sse:
+            assert push_completed.is_set(), "Python HTTP peer did not send a verified push completion"
         return report
 
 
@@ -757,6 +864,7 @@ async def main():
     ]
     event_checks = [await events(transport) for transport in TRANSPORTS]
     events_server_checks = [await events_against_python(transport) for transport in TRANSPORTS]
+    events_server_checks.append(await events_against_python("http", sse=True))
     print(
         json.dumps(
             {
