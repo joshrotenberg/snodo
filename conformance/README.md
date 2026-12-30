@@ -171,6 +171,64 @@ node node_modules/@modelcontextprotocol/conformance/dist/index.js server \
 
 The managed lane runs `--requirements 2026-07-28`, never a moving `--suite all`.
 
+## Draft Events server scenarios
+
+On 2026-12-30, the draft Events server runner from
+[conformance#521 at `916ea9c`](https://github.com/modelcontextprotocol/conformance/tree/916ea9cc89f4bd384b16afae7767ea4ef612bba8)
+ran `events-discovery`, `events-poll`, and `events-push` on Node.js 26.15.1
+against the Events SDK fixture at Snodo revision `728e3cc`. The native and
+Plug listeners produced the same check outcomes on MCP 2026-07-28.
+
+- The runner sent `region` in the opening poll and push bodies without
+  `Mcp-Param-Region`. Both listeners returned HTTP 400 with `-32020` before
+  delivering events. A direct probe added the mirror and got a poll
+  result and a push stream with an active notification on each listener.
+  The mirror is required for this fixture's annotated argument.
+  [Events argument mirrors](https://github.com/modelcontextprotocol/ext-events/blob/537c03d0815f422ce2b347651185164d53abbd32/specification/beta/events/events.mdx#custom-headers-from-subscription-arguments)
+- The discovery scenario requested `eventsListChanged` without declaring
+  the Events client capability. Both listeners returned an empty
+  acknowledged filter. With the capability declared and the same filter,
+  each listener acknowledged the filter and delivered a catalog change
+  notification on that stream.
+
+| Fixture and scenario, per listener | Success | Failure | Warning | Skipped |
+| --- | ---: | ---: | ---: | ---: |
+| Stock discovery | 13 | 1 | 1 | 3 |
+| Stock poll | 1 | 40 | 0 | 0 |
+| Stock push | 6 | 24 | 2 | 0 |
+| Scratch poll with the mirror annotation removed | 28 | 7 | 6 | 0 |
+| Scratch push with the mirror annotation removed | 20 | 5 | 7 | 0 |
+
+The draft runner can mark an untestable check as a failure or warning.
+Removing the annotation in a scratch fixture let the runner reach the
+delivery checks. It also left the two argument-mirror checks untestable,
+which accounts for two warnings per scratch run. The other failures and
+warnings named prerequisites, including the draft runner's catalog and
+quota controls.
+
+Use the [Events SDK fixture setup](../interop/AGENTS.md#official_client) to
+compile the fixture, then start it from the repository root. Use
+`--concurrent-push-plug` for the Plug listener.
+
+```sh
+elixir interop/official_client/events_fixture.exs --concurrent-push-http
+```
+
+From a separate checkout of the draft runner at the commit above, install
+with `npm ci --ignore-scripts` and use the fixture's printed URL. Run each
+of `events-discovery`, `events-poll`, and `events-push` in its own invocation
+on each listener. Start a fresh fixture before every invocation and before
+each direct probe or scratch comparison.
+
+```sh
+npm start -- server --url "$MCP_URL" --scenario events-poll \
+  --spec-version 2026-07-28 --force --timeout 60000
+```
+
+[Snodo #428](https://github.com/joshrotenberg/snodo/issues/428) tracks the
+Events extension, and [conformance#541](https://github.com/modelcontextprotocol/conformance/pull/541)
+tracks the draft client scenarios.
+
 ## Tasks and pending scenarios
 
 Tasks is extension-only: its scenarios do not increase the 37-scenario core score.
