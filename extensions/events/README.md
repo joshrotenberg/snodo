@@ -465,9 +465,26 @@ for cleaning up any resources it allocated.
 Retirement ends the lease before sending a signed `terminated` notice with
 `NotFound` and `data.kind: "event"`. Use an authorizer that checks whether
 the principal and callback may receive the termination notice. The operation
-waits for worker shutdown and reports one notice attempt. A provisional
-rebuild uses the prior committed grant for the notice while it is live.
-Retirement without a live committed grant returns `{:ok, :no_notice}`.
+waits for worker shutdown and reports the initial notice attempt. A provisional
+rebuild uses the prior committed grant while it is live. Retiring a pending
+lease without a live committed grant returns `{:ok, :no_notice}`.
+
+Retryable notice failures use delays of 5, 30, 120, and 300 seconds within
+ten minutes of retirement. Every retry rechecks receiver consent and signs
+the same message with a fresh timestamp. Committing a replacement lease
+with the same key on the store stops the previous notice's retry task before
+activating the replacement. A failed activation leaves the pending notice.
+If cancellation interrupted a send before it returned, the unfinished retry
+can run again with the same message ID and original deadline.
+The store can process other leases while waiting for the retry task to
+stop. A delay that would reach or exceed the original retry deadline
+settles the notice. The sender must cancel queued HTTP work when the
+retry task stops. The store checks the window before calling the sender
+and stops tasks at expiry. The sender controls HTTP dispatch and applies
+its own connection and response timeouts. Requests already sent may
+still reach the receiver. The store tracks up to `:limit` retired notices
+separately from live leases. At that limit, further retirements make only
+the initial attempt.
 
 Refreshing a live worker includes its `deliveryStatus`. The response reports
 `active: true`, the UTC timestamp of the latest acknowledged delivery

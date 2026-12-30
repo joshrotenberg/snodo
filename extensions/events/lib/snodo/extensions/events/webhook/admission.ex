@@ -247,6 +247,9 @@ defmodule Snodo.Extensions.Events.Webhook.Admission do
       {:error, %Error{}} = error ->
         error
 
+      {:error, reason} when reason in [:store_unavailable, :write_outcome_unknown] ->
+        {:error, Error.internal(store_error_message(reason))}
+
       {:error, reason}
       when reason in [
              :activation_expired,
@@ -261,6 +264,12 @@ defmodule Snodo.Extensions.Events.Webhook.Admission do
         invalid_params()
     end
   end
+
+  defp store_error_message(:store_unavailable),
+    do: "Events webhook subscription store is unavailable"
+
+  defp store_error_message(:write_outcome_unknown),
+    do: "Events webhook subscription write could not be confirmed"
 
   @doc false
   def store_call(call) do

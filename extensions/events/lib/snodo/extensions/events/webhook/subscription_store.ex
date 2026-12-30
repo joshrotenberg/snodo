@@ -11,7 +11,7 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
   use GenServer
 
   alias Snodo.Cancellation
-  alias Snodo.Extensions.Events.Webhook.{Message, RouteOutcome, SubscriptionKey}
+  alias Snodo.Extensions.Events.Webhook.{Message, RetryQueue, RouteOutcome, SubscriptionKey}
 
   @default_limit 1024
   @min_ttl_ms 60_000
@@ -77,11 +77,21 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
   Returns `{:error, :subscription_limit}` when admitting a new subscription
   at capacity. Refreshes reuse their existing slot. A lease reserved by the
   Events request routes returns `{:error, :routed_lease}`.
+
+  A call from another node returns `{:error, :write_outcome_unknown}` if
+  its write reply is lost after dispatch. Wait five seconds for the write
+  window to elapse before reading the current lease with `get/2` and retrying.
   """
   @spec put_verified(GenServer.server(), SubscriptionKey.t(), String.t(), non_neg_integer() | nil) ::
           {:ok, :created | :refreshed, Record.t()}
           | {:error,
-             :invalid_secret | :invalid_ttl | :subscription_limit | :routed_lease | :event_closed}
+             :invalid_secret
+             | :invalid_ttl
+             | :subscription_limit
+             | :routed_lease
+             | :store_unavailable
+             | :write_outcome_unknown
+             | :event_closed}
   def put_verified(store, %SubscriptionKey{} = key, secret, ttl_ms \\ nil) do
     put(store, key, secret, ttl_ms, :immediate)
   end
@@ -144,16 +154,126 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
   defp put(store, key, secret, ttl_ms, mode) do
     with {:ok, ttl} <- grant_ttl(ttl_ms),
          true <- Message.valid_secret?(secret) do
-      timeout = if mode == :immediate, do: 5_000, else: :infinity
-
-      GenServer.call(
-        store,
-        {:put, %Record{key: key, secret: :binary.copy(secret)}, ttl, mode},
-        timeout
-      )
+      put_record(store, %Record{key: key, secret: :binary.copy(secret)}, ttl, mode)
     else
       false -> {:error, :invalid_secret}
       {:error, _reason} = error -> error
+    end
+  end
+
+  defp put_record(store, record, ttl, :immediate) do
+    deadline = route_deadline()
+
+    case GenServer.whereis(store) do
+      pid when is_pid(pid) and node(pid) == node() ->
+        put_local_record(pid, record, ttl, deadline)
+
+      pid when is_pid(pid) ->
+        put_remote_record(node(pid), pid, record, ttl, deadline)
+
+      {_name, remote_node} = ref when remote_node != node() ->
+        put_remote_record(remote_node, ref, record, ttl, deadline)
+
+      _unavailable ->
+        {:error, :store_unavailable}
+    end
+  end
+
+  defp put_record(store, record, ttl, mode),
+    do: GenServer.call(store, {:put, record, ttl, mode}, :infinity)
+
+  # Sample the store node's monotonic clock before making the write. Adding
+  # the remaining local budget to that earlier reading gives the remote
+  # receipt a conservative deadline in its own clock domain.
+  defp put_remote_record(remote_node, ref, record, ttl, deadline) do
+    with {pid, remote_now} when is_pid(pid) and node(pid) == remote_node <-
+           :erpc.call(remote_node, __MODULE__, :remote_target, [ref], remaining(deadline)),
+         timeout when timeout > 0 <- remaining(deadline) do
+      put_remote_lease(pid, record, ttl, remote_now + timeout, timeout)
+    else
+      _unavailable -> {:error, :store_unavailable}
+    end
+  catch
+    :error, {:erpc, _reason} ->
+      {:error, :store_unavailable}
+
+    :error, {:exception, :undef, [{__MODULE__, :remote_target, _, _} | _]} ->
+      {:error, :store_unavailable}
+  end
+
+  @doc false
+  def remote_target(ref), do: {GenServer.whereis(ref), System.monotonic_time(:millisecond)}
+
+  defp put_remote_lease(pid, record, ttl, deadline, timeout) do
+    :erpc.call(
+      node(pid),
+      __MODULE__,
+      :put_verified_before,
+      [pid, record.key, record.secret, ttl, deadline],
+      timeout
+    )
+  catch
+    :error, {:erpc, reason} when reason in [:timeout, :noconnection] ->
+      {:error, :write_outcome_unknown}
+
+    :exit, {:signal, _reason} ->
+      {:error, :write_outcome_unknown}
+
+    :error, {:erpc, _reason} ->
+      {:error, :store_unavailable}
+
+    :error, {:exception, :undef, [{__MODULE__, :put_verified_before, _, _} | _]} ->
+      {:error, :store_unavailable}
+  end
+
+  @doc false
+  def put_verified_before(pid, %SubscriptionKey{} = key, secret, ttl, deadline)
+      when is_pid(pid) and node(pid) == node() and is_integer(deadline) do
+    with {:ok, ttl} <- grant_ttl(ttl),
+         true <- Message.valid_secret?(secret),
+         timeout when timeout > 0 <- remaining(deadline) do
+      record = %Record{key: key, secret: :binary.copy(secret)}
+      put_local_record(pid, record, ttl, min(deadline, route_deadline()))
+    else
+      {:error, _reason} = error -> error
+      false -> {:error, :invalid_secret}
+      0 -> {:error, :store_unavailable}
+    end
+  end
+
+  defp remaining(deadline), do: max(0, deadline - System.monotonic_time(:millisecond))
+
+  defp put_local_record(store, record, ttl, deadline) do
+    outcome = %{RouteOutcome.new(0) | deadline: deadline}
+    reply_to = :erlang.alias()
+
+    try do
+      GenServer.call(
+        store,
+        {:put, record, ttl, {:immediate, outcome, reply_to}},
+        remaining(deadline)
+      )
+    catch
+      :exit, {_reason, {GenServer, :call, _args}} -> recover_local_lease(outcome, reply_to)
+    after
+      :erlang.unalias(reply_to)
+      receive_local_lease(reply_to, 0)
+      RouteOutcome.close(outcome)
+    end
+  end
+
+  defp recover_local_lease(outcome, reply_to) do
+    case RouteOutcome.resolve(outcome, {:error, :store_unavailable}) do
+      :stored_lease -> receive_local_lease(reply_to, @route_commit_ms)
+      error -> error
+    end
+  end
+
+  defp receive_local_lease(reply_to, timeout) do
+    receive do
+      {:snodo_stored_lease, ^reply_to, result} -> result
+    after
+      timeout -> {:error, :store_unavailable}
     end
   end
 
@@ -203,19 +323,22 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
   end
 
   @doc false
-  def sign_and_retire(store, %Record{key: key, lease: lease}, %Message{} = message),
-    do: sign_and_retire(store, key, lease, message)
+  def sign_and_retire(store, subscription, message, retry? \\ false)
 
-  def sign_and_retire(store, %SubscriptionKey{} = key, %Message{} = message),
-    do: sign_and_retire(store, key, :current, message)
+  def sign_and_retire(store, %Record{key: key, lease: lease}, %Message{} = message, retry?),
+    do: call_retirement(store, key, lease, message, retry?)
 
-  defp sign_and_retire(
+  def sign_and_retire(store, %SubscriptionKey{} = key, %Message{} = message, retry?),
+    do: call_retirement(store, key, :current, message, retry?)
+
+  defp call_retirement(
          store,
          %SubscriptionKey{id: id} = key,
          lease,
-         %Message{subscription_id: id} = message
+         %Message{subscription_id: id} = message,
+         retry?
        ) do
-    outcome = RouteOutcome.new(@route_commit_ms)
+    outcome = Map.put(RouteOutcome.new(@route_commit_ms), :retirement_retry?, retry?)
 
     try do
       GenServer.call(
@@ -224,22 +347,47 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
         @route_commit_ms
       )
     rescue
-      ArgumentError -> retirement_failure(outcome)
+      ArgumentError -> retirement_failure(outcome, store, key, message.id)
     catch
-      :exit, {_reason, {GenServer, :call, _args}} -> retirement_failure(outcome)
+      :exit, {_reason, {GenServer, :call, _args}} ->
+        retirement_failure(outcome, store, key, message.id)
     after
       RouteOutcome.close(outcome)
     end
   end
 
-  defp sign_and_retire(_store, %SubscriptionKey{}, _lease, %Message{}),
+  defp call_retirement(_store, %SubscriptionKey{}, _lease, %Message{}, _retry?),
     do: {:error, :invalid_subscription_id}
 
-  defp retirement_failure(outcome) do
+  @doc false
+  def finish_retirement(store, %SubscriptionKey{} = key, message_id, retry) do
+    GenServer.cast(store, {:finish_retirement, scope(key), message_id, self(), retry})
+  rescue
+    ArgumentError -> :ok
+  end
+
+  @doc false
+  def sign_retirement_retry(store, %SubscriptionKey{} = key, message_id) do
+    GenServer.call(store, {:sign_retirement_retry, scope(key), message_id})
+  catch
+    :exit, {:timeout, {GenServer, :call, _args}} -> {:retry, :timeout}
+    :exit, {_reason, {GenServer, :call, _args}} -> :not_found
+  end
+
+  defp retirement_failure(outcome, store, key, message_id) do
     case RouteOutcome.resolve(outcome, {:error, :store_unavailable}) do
-      :retired -> {:error, :notice_unavailable}
-      error -> error
+      :retired ->
+        if outcome.retirement_retry?, do: finish_retirement(store, key, message_id, nil)
+        {:error, :notice_unavailable}
+
+      error ->
+        error
     end
+  end
+
+  @doc false
+  def track_retirement_retry(store, %SubscriptionKey{} = key, message_id, progress) do
+    send(store, {:retirement_retry_progress, scope(key), message_id, self(), progress})
   end
 
   @doc false
@@ -351,6 +499,7 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
          entries: %{},
          watchers: %{},
          pending: %{},
+         retirements: %{},
          closed_events: MapSet.new(),
          limit: limit,
          clock: clock
@@ -387,13 +536,14 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
       when node(owner) != node(),
       do: {:reply, {:error, :remote_activation}, state}
 
-  def handle_call({:put, %Record{key: key} = record, ttl, mode}, {owner, _tag}, state) do
+  def handle_call({:put, %Record{key: key} = record, ttl, mode}, {owner, _tag} = from, state) do
     {now, wall_time} = state.clock.()
     id = scope(key)
     {current, state} = current(state, id, now)
 
     with :ok <- check_event_admission(state, key.name),
-         :ok <- check_reservation(state, id, mode, owner, current) do
+         :ok <- check_reservation(state, id, mode, owner, current),
+         :ok <- check_retirement_replacement(state, id) do
       routed? = match?({:reserve, _deadline}, mode)
       worker = if routed?, do: live_worker(state, id)
 
@@ -404,7 +554,7 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
         record = grant(%{record | routed?: routed?}, ttl, now, wall_time)
 
         state
-        |> prepare_lease(current, record, now, mode)
+        |> prepare_lease(current, record, now, mode, from)
         |> reserve_activation(mode, id, owner, current)
       end
     else
@@ -472,10 +622,30 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
       mark_retired(record)
       mark_retired(previous)
       {nil, state} = state |> clear_activation(id) |> close_worker(id) |> drop_grant(id)
+
+      state =
+        if Map.get(outcome, :retirement_retry?, false),
+          do: remember_retirement(state, previous, message, caller),
+          else: state
+
       {:reply, {:ok, notice, worker}, state}
     else
       false -> {:reply, {:error, :store_unavailable}, state}
       failure -> {:reply, failure, state}
+    end
+  end
+
+  def handle_call({:sign_retirement_retry, id, message_id}, {caller, _tag}, state) do
+    case Map.get(retirements(state), id) do
+      %{
+        message: %Message{id: ^message_id},
+        retry_pid: ^caller,
+        progress: {:waiting, _due_at, [_ | _]}
+      } = notice ->
+        {:reply, sign_retry(state.clock, notice.record, notice.message, notice.deadline), state}
+
+      _missing_or_replaced ->
+        {:reply, :not_found, state}
     end
   end
 
@@ -532,26 +702,10 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
     end
   end
 
-  def handle_call(
-        {:commit_activation, id, lease, deadline, outcome, cursor, truncated?},
-        {owner, _tag},
-        state
-      ) do
-    {now, _wall_time} = state.clock.()
-    {record, state} = current(state, id, now)
-
-    with :ok <- check_event_admission(state, id.name),
-         true <- route_current?(deadline, owner),
-         %Record{lease: ^lease} <- record,
-         %{owner: ^owner} <- Map.get(state.pending, id),
-         worker when is_pid(worker) <- live_worker(state, id),
-         result = subscription_reply(record, cursor, truncated?),
-         true <- RouteOutcome.commit(outcome, result) do
-      send(worker, {:snodo_webhook_lease_active, self(), lease})
-      {:reply, result, clear_activation(state, id)}
-    else
-      {:error, :event_closed} = error -> {:reply, error, state}
-      _missing -> {:reply, :not_found, state}
+  def handle_call({:commit_activation, id, _, _, _, _, _} = request, from, state) do
+    case check_retirement_replacement(state, id) do
+      :ok -> prepare_activation(state, id, request, from)
+      error -> {:reply, error, state}
     end
   end
 
@@ -584,10 +738,49 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
   end
 
   @impl true
+  def handle_cast({:finish_retirement, id, message_id, caller, retry}, state) do
+    case Map.get(retirements(state), id) do
+      %{message: %Message{id: ^message_id}, owner: ^caller, retry: nil} = retirement ->
+        {:noreply, finish_notice(state, id, retirement, retry)}
+
+      _missing_or_replaced ->
+        {:noreply, state}
+    end
+  end
+
+  @impl true
   def handle_info(:sweep, state) do
     {now, _wall_time} = state.clock.()
     schedule_sweep()
     {:noreply, sweep(state, now)}
+  end
+
+  def handle_info({:retirement_retry_progress, id, message_id, pid, progress}, state) do
+    case Map.get(retirements(state), id) do
+      %{message: %Message{id: ^message_id}, retry_pid: ^pid} = notice ->
+        if notice.progress == :done do
+          {:noreply, state}
+        else
+          {:noreply, put_retirement(state, id, %{notice | progress: progress})}
+        end
+
+      _stale ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:timeout, timer, {:retirement_window, id}}, state) do
+    case Map.get(retirements(state), id) do
+      %{timer: ^timer, retry_pid: pid} = notice when is_pid(pid) ->
+        Process.exit(pid, :kill)
+        {:noreply, put_retirement(state, id, %{notice | progress: :done})}
+
+      %{timer: ^timer} ->
+        {:noreply, cancel_retirement(state, id)}
+
+      _stale ->
+        {:noreply, state}
+    end
   end
 
   def handle_info({:timeout, timer, {:lease, scope}}, state) do
@@ -617,7 +810,7 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
         end
 
       nil ->
-        {:noreply, cancel_activation(state, monitor)}
+        {:noreply, state |> cancel_activation(monitor) |> retirement_down(monitor)}
     end
   end
 
@@ -632,7 +825,7 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
     }
   end
 
-  defp prepare_lease(state, %Record{} = existing, record, now, {:reserve, _deadline}) do
+  defp prepare_lease(state, %Record{} = existing, record, now, {:reserve, _deadline}, _from) do
     # A replacement worker needs its own reference so an abandoned opener
     # cannot attach to the restored grant or a later activation.
     record = refreshed_record(existing, record, now)
@@ -640,7 +833,25 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
     save(state, :refreshed, new_generation(record), now)
   end
 
-  defp prepare_lease(state, current, record, now, _mode),
+  defp prepare_lease(state, nil, record, now, {:immediate, outcome, reply_to}, from),
+    do: admit(state, record, now, {outcome, reply_to, from})
+
+  defp prepare_lease(
+         state,
+         %Record{} = existing,
+         record,
+         now,
+         {:immediate, outcome, reply_to},
+         _from
+       ) do
+    record = refreshed_record(existing, record, now)
+
+    if commit_manual_receipt(outcome, reply_to, {:ok, :refreshed, record}),
+      do: save(state, :refreshed, record, now),
+      else: {:reply, {:error, :store_unavailable}, state}
+  end
+
+  defp prepare_lease(state, current, record, now, _mode, _from),
     do: save_lease(state, current, record, now)
 
   defp save_lease(state, %Record{} = existing, record, now),
@@ -684,11 +895,24 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
     if MapSet.member?(closed_events(state), name), do: {:error, :event_closed}, else: :ok
   end
 
+  defp check_retirement_replacement(state, id) do
+    case Map.get(retirements(state), id) do
+      %{replacement: {_request, _from}} -> {:error, :store_unavailable}
+      _available -> :ok
+    end
+  end
+
   defp check_reservation(_state, _id, :immediate, _owner, %Record{routed?: true}),
     do: {:error, :routed_lease}
 
   defp check_reservation(state, id, :immediate, _owner, _current) do
     if closing_worker?(state, id), do: {:error, :routed_lease}, else: :ok
+  end
+
+  defp check_reservation(state, id, {:immediate, outcome, _reply_to}, owner, current) do
+    if route_current?(outcome.deadline, owner),
+      do: check_reservation(state, id, :immediate, owner, current),
+      else: {:error, :store_unavailable}
   end
 
   defp check_reservation(state, id, {:reserve, deadline}, owner, current) do
@@ -812,15 +1036,108 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
     end
   end
 
-  defp admit(state, record, now) do
+  defp prepare_activation(
+         state,
+         id,
+         {:commit_activation, _, lease, deadline, _, _, _} = request,
+         {owner, _} = from
+       ) do
+    {now, _wall_time} = state.clock.()
+    {record, state} = current(state, id, now)
+
+    with :ok <- check_event_admission(state, id.name),
+         true <- route_current?(deadline, owner),
+         %Record{lease: ^lease} <- record,
+         %{owner: ^owner} <- Map.get(state.pending, id),
+         worker when is_pid(worker) <- live_worker(state, id) do
+      case Map.get(retirements(state), id) do
+        %{retry_pid: pid} = notice when is_pid(pid) ->
+          wait_for_retry_exit(state, id, notice, {request, from})
+
+        _idle_or_missing ->
+          finish_activation(state, id, request, record, worker)
+      end
+    else
+      {:error, :event_closed} = error -> {:reply, error, state}
+      _missing -> {:reply, :not_found, state}
+    end
+  end
+
+  defp finish_activation(state, id, request, record, worker) do
+    {:commit_activation, _, lease, _, outcome, cursor, truncated?} = request
+    result = subscription_reply(record, cursor, truncated?)
+
+    if RouteOutcome.commit(outcome, result) do
+      send(worker, {:snodo_webhook_lease_active, self(), lease})
+      {:reply, result, state |> cancel_retirement(id) |> clear_activation(id)}
+    else
+      {:reply, :not_found, state}
+    end
+  end
+
+  # Process the sender's earlier progress messages before handling its DOWN.
+  # Other leases and expiry timers stay independent of the replacement.
+  defp wait_for_retry_exit(state, id, notice, replacement) do
+    Process.exit(notice.retry_pid, :kill)
+    {:noreply, put_retirement(state, id, %{notice | replacement: replacement})}
+  end
+
+  defp admit(state, record, now, outcome \\ nil) do
     state =
       if map_size(state.entries) >= state.limit,
         do: sweep(state, now),
         else: state
 
-    if map_size(state.entries) >= state.limit,
-      do: {:reply, {:error, :subscription_limit}, state},
-      else: save(state, :created, new_generation(record), now)
+    if map_size(state.entries) < state.limit,
+      do: create_lease(state, new_generation(record), now, outcome),
+      else: {:reply, {:error, :subscription_limit}, state}
+  end
+
+  defp create_lease(state, %Record{routed?: true} = record, now, _outcome),
+    do: save(state, :created, record, now)
+
+  defp create_lease(state, record, now, {outcome, reply_to, from}) do
+    id = scope(record.key)
+
+    case Map.get(retirements(state), id) do
+      %{retry_pid: pid} = notice when is_pid(pid) ->
+        if remaining(outcome.deadline) > 0 do
+          wait_for_retry_exit(
+            state,
+            id,
+            notice,
+            {{:create_lease, record, outcome, reply_to}, from}
+          )
+        else
+          {:reply, {:error, :store_unavailable}, state}
+        end
+
+      _idle_or_missing ->
+        commit_manual_lease(state, id, record, now, outcome, reply_to)
+    end
+  end
+
+  defp create_lease(state, record, now, nil) do
+    id = scope(record.key)
+
+    case Map.get(retirements(state), id) do
+      %{retry_pid: pid} when is_pid(pid) ->
+        {:reply, {:error, :store_unavailable}, state}
+
+      _idle_or_missing ->
+        save(cancel_retirement(state, id), :created, record, now)
+    end
+  end
+
+  defp commit_manual_lease(state, id, record, now, outcome, reply_to) do
+    if commit_manual_receipt(outcome, reply_to, {:ok, :created, record}),
+      do: save(cancel_retirement(state, id), :created, record, now),
+      else: {:reply, {:error, :store_unavailable}, state}
+  end
+
+  defp commit_manual_receipt(outcome, reply_to, result) do
+    send(reply_to, {:snodo_stored_lease, reply_to, result})
+    RouteOutcome.commit_before_deadline(outcome, :stored_lease)
   end
 
   defp save(state, action, %Record{key: key} = record, now) do
@@ -897,6 +1214,174 @@ defmodule Snodo.Extensions.Events.Webhook.SubscriptionStore do
   defp retirement_notice(record, message) do
     with {:ok, signed} <- sign_attempt(record, record.lease, message) do
       {:ok, {record.key, signed}}
+    end
+  end
+
+  defp sign_retry(clock, record, message, deadline) do
+    if System.monotonic_time(:millisecond) < deadline do
+      {now, _wall_time} = clock.()
+
+      record = retry_signing_record(record, now)
+
+      with {:ok, signed} <- sign_attempt(record, record.lease, message) do
+        {:ok, signed, deadline}
+      end
+    else
+      :not_found
+    end
+  end
+
+  defp retry_signing_record(%Record{deadline: deadline} = record, now) when now >= deadline,
+    do: %{record | previous_secret: nil}
+
+  defp retry_signing_record(record, now), do: drop_previous_secret(record, now)
+
+  defp retirements(state), do: Map.get(state, :retirements, %{})
+
+  defp remember_retirement(state, nil, _message, _caller), do: state
+
+  defp remember_retirement(state, record, message, caller) do
+    notices = retirements(state)
+
+    # The initial delivery still runs when the separate retry budget is full
+    # or the retry helpers are still on their previous version.
+    with true <- map_size(notices) < state.limit,
+         {delays, window} <- retirement_retry_policy() do
+      id = scope(record.key)
+      deadline = System.monotonic_time(:millisecond) + window
+      timer = :erlang.start_timer(window, self(), {:retirement_window, id})
+
+      retirement = %{
+        record: record,
+        message: message,
+        owner: caller,
+        monitor: Process.monitor(caller),
+        deadline: deadline,
+        progress: {:waiting, nil, delays},
+        timer: timer,
+        retry: nil,
+        retry_pid: nil,
+        replacement: nil
+      }
+
+      Map.put(state, :retirements, Map.put(notices, id, retirement))
+    else
+      _unavailable -> state
+    end
+  end
+
+  defp retirement_retry_policy do
+    if Code.ensure_loaded?(RetryQueue) and function_exported?(RetryQueue, :retry_policy, 0) do
+      RetryQueue.retry_policy()
+    end
+  rescue
+    UndefinedFunctionError -> nil
+  end
+
+  defp finish_notice(state, id, _retirement, nil), do: cancel_retirement(state, id)
+
+  defp finish_notice(state, id, retirement, retry) do
+    Process.demonitor(retirement.monitor, [:flush])
+    {:waiting, nil, [delay | _] = delays} = retirement.progress
+    due_at = System.monotonic_time(:millisecond) + delay
+    progress = {:waiting, due_at, delays}
+    notice = %{retirement | retry: retry, progress: progress, monitor: nil}
+    start_retirement_retry(state, id, notice)
+  end
+
+  defp start_retirement_retry(
+         state,
+         id,
+         %{progress: {:waiting, due_at, [_ | _]}, deadline: deadline} = notice
+       )
+       when due_at < deadline do
+    if remaining(deadline) > 0 do
+      store = self()
+
+      {pid, monitor} = spawn_monitor(fn -> run_retirement_retry(store, notice) end)
+
+      put_retirement(state, id, %{notice | monitor: monitor, retry_pid: pid})
+    else
+      cancel_retirement(state, id)
+    end
+  end
+
+  defp start_retirement_retry(state, id, _settled), do: cancel_retirement(state, id)
+
+  defp run_retirement_retry(store, notice) do
+    sender = self()
+    spawn(fn -> guard_retirement_retry(store, sender, notice.deadline) end)
+    notice.retry.(store, notice.progress, notice.deadline)
+  end
+
+  # Enforce the retry window and store lifetime even when an application
+  # callback is blocked and the store is busy processing another message.
+  defp guard_retirement_retry(store, sender, deadline) do
+    store_ref = Process.monitor(store)
+    sender_ref = Process.monitor(sender)
+
+    receive do
+      {:DOWN, ^store_ref, :process, ^store, _reason} -> Process.exit(sender, :kill)
+      {:DOWN, ^sender_ref, :process, ^sender, _reason} -> :ok
+    after
+      remaining(deadline) -> Process.exit(sender, :kill)
+    end
+  end
+
+  defp put_retirement(state, id, retirement) do
+    Map.put(state, :retirements, Map.put(retirements(state), id, retirement))
+  end
+
+  defp retirement_down(state, monitor) do
+    case Enum.find(retirements(state), fn {_id, notice} -> notice.monitor == monitor end) do
+      {id, %{replacement: {request, from}} = notice} ->
+        stopped = %{notice | replacement: nil, retry_pid: nil, monitor: nil}
+        state = put_retirement(state, id, stopped)
+        {:reply, result, state} = complete_replacement(state, id, request, from)
+        GenServer.reply(from, result)
+
+        case Map.get(retirements(state), id) do
+          nil -> state
+          resume -> start_retirement_retry(state, id, resume)
+        end
+
+      {id, _notice} ->
+        cancel_retirement(state, id)
+
+      nil ->
+        state
+    end
+  end
+
+  defp complete_replacement(state, id, {:create_lease, record, outcome, reply_to}, {owner, _}) do
+    {now, _wall_time} = state.clock.()
+
+    with :ok <- check_event_admission(state, id.name),
+         true <- route_current?(outcome.deadline, owner) and record.deadline > now do
+      state = if map_size(state.entries) >= state.limit, do: sweep(state, now), else: state
+
+      if map_size(state.entries) < state.limit,
+        do: commit_manual_lease(state, id, record, now, outcome, reply_to),
+        else: {:reply, {:error, :subscription_limit}, state}
+    else
+      {:error, _reason} = error -> {:reply, error, state}
+      false -> {:reply, {:error, :store_unavailable}, state}
+    end
+  end
+
+  defp complete_replacement(state, id, request, from),
+    do: prepare_activation(state, id, request, from)
+
+  defp cancel_retirement(state, id) do
+    case Map.pop(retirements(state), id) do
+      {nil, _notices} ->
+        state
+
+      {%{monitor: monitor, retry_pid: pid, timer: timer}, notices} ->
+        Process.cancel_timer(timer)
+        if is_reference(monitor), do: Process.demonitor(monitor, [:flush])
+        if is_pid(pid), do: Process.exit(pid, :kill)
+        Map.put(state, :retirements, notices)
     end
   end
 

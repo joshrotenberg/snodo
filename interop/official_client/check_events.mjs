@@ -1202,7 +1202,7 @@ async function silentPush(scenario) {
   });
 }
 
-async function withWebhookReceiver(check, acknowledgement) {
+async function withWebhookReceiver(check, acknowledgement, reject = () => false) {
   const callback = "https://receiver.example.invalid/events";
   const events = new EventsClientExtension({ webhook: { url: callback } });
   const receive = events.createWebhookHandler();
@@ -1210,6 +1210,12 @@ async function withWebhookReceiver(check, acknowledgement) {
   const receiver = createServer(async (incoming, outgoing) => {
     if (incoming.method !== "POST" || incoming.url !== "/events") {
       outgoing.writeHead(404).end();
+      return;
+    }
+
+    if (reject(incoming.headers)) {
+      incoming.resume();
+      outgoing.writeHead(503).end();
       return;
     }
 
@@ -1540,8 +1546,22 @@ async function webhook() {
   return { event: delivered.kind, retry: true, rotation: true, gap: true, terminated: true, verification: true };
 }
 
-async function webhookRemoval(proactive = false) {
-  const mode = proactive ? "--webhook-termination" : "--webhook-routes";
+async function webhookRemoval(kind = "refresh") {
+  const fixtures = {
+    refresh: "--webhook-routes",
+    retirement: "--webhook-termination",
+    retry: "--webhook-retirement-retry",
+  };
+  const mode = fixtures[kind];
+  const proactive = kind !== "refresh";
+  const retry = kind === "retry";
+  const attempts = [];
+  const rejectInitialTermination = (headers) => {
+    const id = headers["webhook-id"];
+    if (!retry || !id?.startsWith("msg_terminated_")) return false;
+    attempts.push({ id, timestamp: Number(headers["webhook-timestamp"]) });
+    return attempts.length === 1;
+  };
   return withWebhookReceiver((events, port) =>
     withHttpFixture([mode, port], async (endpoint, _output, child, lines) => {
       const exchanges = [];
@@ -1583,7 +1603,7 @@ async function webhookRemoval(proactive = false) {
         const subscription = await within(events.subscribe(options), 5_000);
         await withCleanup(async () => {
           assert.equal(subscription.deliveryMode, "webhook");
-          const ended = assert.rejects(within(subscription[Symbol.asyncIterator]().next(), 8_000),
+          const ended = assert.rejects(within(subscription[Symbol.asyncIterator]().next(), retry ? 12_000 : 8_000),
             (error) => error.kind === "notFound" && error.data?.kind === "event");
           if (proactive) {
             const retired = once(lines, "line", { signal: AbortSignal.timeout(4_000) })
@@ -1592,9 +1612,15 @@ async function webhookRemoval(proactive = false) {
             const [notice] = await Promise.all([retired, ended]);
             const grant = exchanges[1].body.result;
             assert.deepEqual(notice, { webhook_terminated: grant.id });
-            const deadline = Date.parse(grant.refreshBefore);
-            assert.ok(Number.isFinite(deadline));
-            await delay(Math.max(0, deadline - Date.now()));
+            if (retry) {
+              assert.equal(attempts.length, 2);
+              assert.equal(attempts[0].id, attempts[1].id);
+              assert.ok(attempts[1].timestamp > attempts[0].timestamp);
+            } else {
+              const deadline = Date.parse(grant.refreshBefore);
+              assert.ok(Number.isFinite(deadline));
+              await delay(Math.max(0, deadline - Date.now()));
+            }
             assert.equal(exchanges.filter(({ method }) => method === "events/subscribe").length, 1);
           } else {
             await ended;
@@ -1609,7 +1635,10 @@ async function webhookRemoval(proactive = false) {
         assert.equal(opened.status, 200);
         assert.equal(opened.body.result.cursor, options.cursor);
         assert.deepEqual(exchanges.at(-1).body.result.events, []);
-        if (proactive) return { transport: "http", terminated: "notFound", relisted: true };
+        if (proactive) return {
+          transport: "http", terminated: "notFound", relisted: true,
+          ...(retry ? { attempts: attempts.length } : {}),
+        };
 
         assert.deepEqual(refused.event, {
           name: options.name, arguments: options.arguments, cursor: options.cursor, url: opened.event.url,
@@ -1619,7 +1648,7 @@ async function webhookRemoval(proactive = false) {
         assert.deepEqual(refused.body.error.data, { kind: "event" });
         return { transport: "http", refresh: "notFound", relisted: true };
       }, () => client.close());
-    }));
+    }), undefined, rejectInitialTermination);
 }
 
 async function webhookTermination() {
@@ -1680,7 +1709,8 @@ async function webhookTermination() {
 const args = process.argv.slice(2);
 const modes = [
   "stdio", "http", "plug", "concurrent-push", "silent-push", "silent-push-cursorless", "webhook",
-  "webhook-routes", "webhook-removal", "webhook-retirement", "webhook-termination", "webhook-cursorless",
+  "webhook-routes", "webhook-removal", "webhook-retirement", "webhook-retirement-retry",
+  "webhook-termination", "webhook-cursorless",
 ];
 assert.ok(args.length === 0 || (args.length === 1 && modes.some((mode) => args[0] === `--${mode}`)),
   `usage: npm run check:events -- [${modes.map((mode) => `--${mode}`).join("|")}]`);
@@ -1700,7 +1730,8 @@ for (const mode of selected) {
   } else if (mode === "webhook") results.webhookMessages = await webhook();
   else if (mode === "webhook-routes") results.webhookRoutes = await webhookRoutes();
   else if (mode === "webhook-removal") results.webhookRemoval = await webhookRemoval();
-  else if (mode === "webhook-retirement") results.webhookRetirement = await webhookRemoval(true);
+  else if (mode === "webhook-retirement") results.webhookRetirement = await webhookRemoval("retirement");
+  else if (mode === "webhook-retirement-retry") results.webhookRetirementRetry = await webhookRemoval("retry");
   else if (mode === "webhook-termination") results.webhookTermination = await webhookTermination();
   else if (mode === "webhook-cursorless") results.webhookCursorless = await webhookRoutes(true);
   else results.events.push(await (mode === "stdio" ? stdio() : http(mode)));

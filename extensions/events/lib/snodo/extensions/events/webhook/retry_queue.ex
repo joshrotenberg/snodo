@@ -21,6 +21,9 @@ defmodule Snodo.Extensions.Events.Webhook.RetryQueue do
   @retry_delays_ms [5_000, 30_000, 120_000, 300_000]
   @retry_window_ms 600_000
 
+  @doc false
+  def retry_policy, do: {@retry_delays_ms, @retry_window_ms}
+
   defmodule Entry do
     @moduledoc false
     @enforce_keys [:order, :delivery, :message, :due_at]
