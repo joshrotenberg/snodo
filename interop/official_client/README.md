@@ -122,6 +122,10 @@ their output as `official-client-acceptance`, including on check failures.
   A cursorless webhook grants a null cursor and delivers a signed occurrence
   with a null cursor. The SDK refreshes the same lease before expiry and sends
   an explicit null cursor after delivery.
+  When the catalog hides an event before a scheduled webhook refresh, the
+  refresh returns `NotFound` with `kind: "event"`. The SDK relists the catalog
+  and ends the iterator. The fixture verifies that the original lease expires
+  on schedule and releases its worker.
   A separate run delivers a signed termination to the approved callback.
   The SDK ends the iterator with `forbidden` without refreshing the old
   lease. A fresh subscribe is also denied while access is revoked.
@@ -175,6 +179,7 @@ npm run check:events -- --silent-push
 npm run check:events -- --silent-push-cursorless
 npm run check:events -- --webhook
 npm run check:events -- --webhook-routes
+npm run check:events -- --webhook-removal
 npm run check:events -- --webhook-cursorless
 npm run check:events-server
 ```
