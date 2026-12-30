@@ -16,12 +16,15 @@ end
 {:ok, _apps} = Application.ensure_all_started(:snodo)
 
 alias Snodo.Client
+alias Snodo.Client.Subscription
 alias Snodo.Extensions.Events
+alias Snodo.Extensions.Events.Client, as: EventsClient
 
-{transport, target} =
+{transport, target, delivery} =
   case System.argv() do
-    ["--stdio", python | args] -> {:stdio, {:stdio, python, args}}
-    ["--http", endpoint] -> {:http, {:http, endpoint}}
+    ["--stdio", python | args] -> {:stdio, {:stdio, python, args}, ["poll", "push"]}
+    ["--http", endpoint] -> {:http, {:http, endpoint}, ["poll"]}
+    ["--http-sse", endpoint] -> {:http, {:http, endpoint}, ["poll", "push"]}
   end
 
 {:ok, client} = Client.connect(target, timeout: 5_000, probe_timeout: 5_000)
@@ -40,14 +43,14 @@ try do
      "events" => [
        %{
          "name" => name,
-         "delivery" => ["poll"],
+         "delivery" => ^delivery,
          "inputSchema" => schema,
          "payloadSchema" => %{
            "type" => "object",
            "properties" => %{"region" => %{"type" => "string"}},
            "required" => ["region"]
          }
-       }
+       } = descriptor
      ]
    }} = Client.request(client, "events/list")
 
@@ -70,7 +73,44 @@ try do
      ]
    }} = Client.request(client, "events/poll", Map.put(params, "cursor", cursor), opts)
 
-  IO.puts(JSON.encode!(%{transport: transport, event: name, region: region, cursor: "after"}))
+  report = %{transport: transport, event: name, region: region, cursor: "after"}
+
+  report =
+    if "push" in delivery do
+      {:ok, subscription} =
+        EventsClient.open_push(client, descriptor, %{"region" => region}, cursor: cursor)
+
+      id = subscription.id
+      id_key = "io.modelcontextprotocol/subscriptionId"
+
+      %{
+        "cursor" => ^cursor,
+        "truncated" => false,
+        "heartbeatMs" => 30_000,
+        "_meta" => %{^id_key => ^id}
+      } = subscription.accepted
+
+      {:notification, "notifications/events/event",
+       %{
+         "name" => ^name,
+         "eventId" => event_id,
+         "cursor" => "after",
+         "data" => %{"region" => ^region},
+         "_meta" => %{^id_key => ^id}
+       }} = Subscription.next(subscription, 5_000)
+
+      "python-push-1" = event_id
+
+      {:ok, %{"cursor" => "after", "events" => []}} =
+        Client.request(client, "events/poll", Map.put(params, "cursor", "after"), opts)
+
+      {:closed, :complete} = Subscription.next(subscription, 5_000)
+      Map.put(report, :push, %{event_id: event_id, cursor: "after", complete: true})
+    else
+      report
+    end
+
+  IO.puts(JSON.encode!(report))
 after
   Client.close(client)
 end
