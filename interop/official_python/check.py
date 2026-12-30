@@ -8,8 +8,9 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 import httpx2
-from mcp import Client, Method, StdioServerParameters, types
+from mcp import Client, MCPError, Method, StdioServerParameters, types
 from mcp.client import MCPMessage, SendNext
+from mcp.client.extension import ClientExtension, NotificationBinding
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
@@ -24,13 +25,15 @@ EVENTS_EXTENSION = "io.modelcontextprotocol/events"
 EVENT_REGION = "Région 1"
 EVENT_POLL_NAME = "santé.changed"
 LIVE_EVENT_NAME = "live.changed"
+RETIRING_EVENT_NAME = "retiring.changed"
+SUBSCRIPTION_ID = "io.modelcontextprotocol/subscriptionId"
 
 
 class EventCatalog(types.Result):
     events: list[dict]
 
 
-class EventPollParams(types.RequestParams):
+class EventSubscriptionParams(types.RequestParams):
     name: str
     arguments: dict[str, str]
     cursor: str | None = None
@@ -44,8 +47,115 @@ class EventBatch(types.Result):
     truncated: bool
 
 
+class EventActive(types.NotificationParams):
+    cursor: str | None
+    truncated: bool
+    heartbeatMs: int
+
+
+class EventTerminated(types.NotificationParams):
+    error: types.ErrorData
+
+
+class PushNotifications(ClientExtension):
+    identifier = EVENTS_EXTENSION
+
+    def __init__(self):
+        self.active: asyncio.Queue[EventActive] = asyncio.Queue()
+        self.terminated: asyncio.Queue[EventTerminated] = asyncio.Queue()
+
+    def notifications(self):
+        return (
+            NotificationBinding(
+                method="notifications/events/active",
+                params_type=EventActive,
+                handler=self.active.put,
+            ),
+            NotificationBinding(
+                method="notifications/events/terminated",
+                params_type=EventTerminated,
+                handler=self.terminated.put,
+            ),
+        )
+
+
 EVENTS_LIST = Method("events/list", types.RequestParams, EventCatalog)
-EVENTS_POLL = Method("events/poll", EventPollParams, EventBatch, name_param="name")
+EVENTS_POLL = Method("events/poll", EventSubscriptionParams, EventBatch, name_param="name")
+EVENTS_STREAM = Method("events/stream", EventSubscriptionParams, types.EmptyResult, name_param="name")
+
+
+class ObservePushRequests:
+    """Pass SDK messages through an ordinary transport write stream."""
+
+    def __init__(self, stream, request_ids):
+        self.stream = stream
+        self.request_ids = request_ids
+
+    async def __aenter__(self):
+        await self.stream.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc):
+        return await self.stream.__aexit__(*exc)
+
+    async def aclose(self):
+        await self.stream.aclose()
+
+    async def send(self, item):
+        if isinstance(item.message, types.JSONRPCRequest) and item.message.method == EVENTS_STREAM.name:
+            self.request_ids.append(item.message.id)
+        await self.stream.send(item)
+
+
+class ObservePushReplies:
+    """Record lifecycle and response order without changing SDK read context."""
+
+    def __init__(self, stream, request_ids, timeline):
+        self.stream = stream
+        self.request_ids = request_ids
+        self.timeline = timeline
+
+    @property
+    def last_context(self):
+        return getattr(self.stream, "last_context", None)
+
+    async def __aenter__(self):
+        await self.stream.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc):
+        return await self.stream.__aexit__(*exc)
+
+    async def aclose(self):
+        await self.stream.aclose()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return self.record(await self.stream.__anext__())
+
+    async def receive(self):
+        return self.record(await self.stream.receive())
+
+    def record(self, item):
+        if isinstance(item, Exception):
+            return item
+        message = item.message
+        if isinstance(message, types.JSONRPCNotification) and message.method.startswith("notifications/events/"):
+            meta = (message.params or {}).get("_meta", {})
+            self.timeline.append((message.method, meta.get(SUBSCRIPTION_ID)))
+        elif isinstance(message, types.JSONRPCResponse) and message.id in self.request_ids:
+            self.timeline.append(("complete", message.id))
+        elif isinstance(message, types.JSONRPCError) and message.id in self.request_ids:
+            self.timeline.append(("error", message.id))
+        return item
+
+
+@asynccontextmanager
+async def observe_push(transport, request_ids, timeline):
+    async with transport as (read, write):
+        yield ObservePushReplies(read, request_ids, timeline), ObservePushRequests(write, request_ids)
 
 
 @asynccontextmanager
@@ -211,7 +321,7 @@ async def progress(transport: str):
 async def mirror_event_region(request: httpx2.Request):
     # The SDK mirrors the event name. Its custom request API leaves extension
     # argument mirrors to the application.
-    if request.headers.get("mcp-method") == EVENTS_POLL.name:
+    if request.headers.get("mcp-method") in (EVENTS_POLL.name, EVENTS_STREAM.name):
         params = json.loads(request.content)["params"]
         name = params["name"]
         if name == LIVE_EVENT_NAME:
@@ -240,16 +350,36 @@ async def omit_live_poll_cursor(message: MCPMessage, call_next: SendNext):
 
 
 async def events(transport: str):
+    push_response_types = {}
+
+    async def remember_push_response(response: httpx2.Response):
+        request = response.request
+        if request.headers.get("mcp-method") == EVENTS_STREAM.name:
+            request_id = json.loads(request.content)["id"]
+            push_response_types[request_id] = response.headers["content-type"].split(";", 1)[0]
+
     fixture = HERE.parent / "official_client/events_fixture.exs"
     async with server(fixture, transport) as target, AsyncExitStack() as stack:
         if transport == "http":
             http = await stack.enter_async_context(
-                httpx2.AsyncClient(event_hooks={"request": [mirror_event_region]}, trust_env=False)
+                httpx2.AsyncClient(
+                    event_hooks={"request": [mirror_event_region], "response": [remember_push_response]},
+                    trust_env=False,
+                )
             )
             target = streamable_http_client(target, http_client=http)
 
+        push = PushNotifications()
+        request_ids = []
+        timeline = []
         middleware = [omit_live_poll_cursor] if transport == "http" else None
-        async with Client(target, mode="auto", read_timeout_seconds=10, middleware=middleware) as client:
+        async with Client(
+            observe_push(target, request_ids, timeline),
+            mode="auto",
+            read_timeout_seconds=10,
+            middleware=middleware,
+            extensions=[push],
+        ) as client:
             assert client.protocol_version == "2026-07-28"
             assert EVENTS_EXTENSION in client.server_capabilities.extensions
             catalog = await client.request(EVENTS_LIST, types.RequestParams())
@@ -257,11 +387,11 @@ async def events(transport: str):
                 ("counter.changed", ["push"]),
                 ("cursorless.changed", ["push"]),
                 (LIVE_EVENT_NAME, ["poll"]),
-                ("retiring.changed", ["push"]),
+                (RETIRING_EVENT_NAME, ["push"]),
                 (EVENT_POLL_NAME, ["poll"]),
             ]
 
-            request = EventPollParams(name=EVENT_POLL_NAME, arguments={"region": EVENT_REGION})
+            request = EventSubscriptionParams(name=EVENT_POLL_NAME, arguments={"region": EVENT_REGION})
             checkpoint = await client.request(EVENTS_POLL, request)
             assert checkpoint.cursor == "before" and checkpoint.events == []
             request.cursor = checkpoint.cursor
@@ -271,7 +401,7 @@ async def events(transport: str):
             assert event["eventId"] == "polled"
             assert event["name"] == request.name
             assert event["data"] == {"region": EVENT_REGION}
-            request = EventPollParams(name=LIVE_EVENT_NAME, arguments={"region": EVENT_REGION})
+            request = EventSubscriptionParams(name=LIVE_EVENT_NAME, arguments={"region": EVENT_REGION})
             pages = [([], False, 3_500), (["live-1"], True, 60_000), (["live-2"], False, 60_000)]
             for ids, more, interval in pages:
                 live = await client.request(EVENTS_POLL, request)
@@ -284,12 +414,55 @@ async def events(transport: str):
                 for item in live.events:
                     assert item["name"] == request.name and item["data"] == {"region": EVENT_REGION}
 
+            retiring_request = EventSubscriptionParams(
+                name=RETIRING_EVENT_NAME, arguments={"region": EVENT_REGION}
+            )
+            completed = await client.request(EVENTS_STREAM, retiring_request)
+            active, terminated = await asyncio.gather(
+                asyncio.wait_for(push.active.get(), 5),
+                asyncio.wait_for(push.terminated.get(), 5),
+            )
+            assert (active.cursor, active.truncated, active.heartbeatMs) == ("caught-up", False, 30_000)
+            assert terminated.error.code == -32023
+            assert terminated.error.data == {"kind": "event"}
+            assert completed.result_type == "complete"
+            (subscription_id,) = request_ids
+            assert active.meta[SUBSCRIPTION_ID] == terminated.meta[SUBSCRIPTION_ID] == subscription_id
+            assert completed.meta[SUBSCRIPTION_ID] == subscription_id
+            refreshed = await client.request(EVENTS_LIST, types.RequestParams())
+            assert refreshed.events == [
+                entry for entry in catalog.events if entry["name"] != RETIRING_EVENT_NAME
+            ]
+            for method in (EVENTS_POLL, EVENTS_STREAM):
+                try:
+                    await client.request(method, retiring_request)
+                except MCPError as error:
+                    assert (error.code, error.data) == (-32023, {"kind": "event"}), (
+                        method.name, error.error
+                    )
+                else:
+                    raise AssertionError(f"{method.name} accepted a retired event name")
+
+            assert len(request_ids) == 2
+            if transport == "stdio":
+                # Drain any lifecycle frame already written after the retry response.
+                await client.request(EVENTS_LIST, types.RequestParams())
+            else:
+                assert push_response_types[request_ids[1]] == "application/json"
+            assert timeline == [
+                ("notifications/events/active", subscription_id),
+                ("notifications/events/terminated", subscription_id),
+                ("complete", subscription_id),
+                ("error", request_ids[1]),
+            ]
             return {
                 "transport": transport,
                 "cursor": batch.cursor,
                 "events": len(batch.events),
                 "live_poll": ["live-1", "live-2"],
                 "omitted_poll_cursor": transport == "http",
+                "push_termination": terminated.error.code,
+                "retired_admission_kind": terminated.error.data["kind"],
             }
 
 

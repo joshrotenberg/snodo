@@ -30,7 +30,13 @@ from a saved cursor, and drain two live event pages with a null cursor on
 both transports. It shares the server fixture with the TypeScript checks.
 The HTTP lane uses SDK middleware to remove the cursor from the first live event page
 before the caller's result model validates it. The client reads both events
-and polls again without a replay cursor.
+and polls again without a replay cursor. The same fixture retires a live
+push type. Python extension notification bindings receive the activation
+and termination, and the generic request returns the final `complete`
+result with the same subscription ID. A fresh catalog read omits the retired
+type, and new poll and push requests report `NotFound` with `kind: "event"`.
+[Python notification bindings][python-notifications]
+
 The SDK emits `Mcp-Name` from `name_param` and the test
 adds the fixture's Unicode `Mcp-Param-Region` mirror through the HTTP client's
 request hook. The TypeScript SDK's Events extension derives that mirror from
@@ -46,4 +52,5 @@ servers, remains future work as the client gains more feature coverage.
 `_build/dev/lib/snodo/ebin` directory.
 
 [python-method]: https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/src/mcp/_method.py
+[python-notifications]: https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/src/mcp/client/extension.py
 [ts-events]: https://github.com/modelcontextprotocol/typescript-sdk/tree/v2.6.0/packages/client/src/ext/events
