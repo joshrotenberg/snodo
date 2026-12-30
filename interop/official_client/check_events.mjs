@@ -1135,6 +1135,8 @@ async function verifySilentPush(events, wire, fixtureOutput, silence, scenario) 
     const checkpoint = await wire.received.waitFor((message) =>
       message.method === "notifications/events/heartbeat" &&
       message.params._meta[subscriptionKey] === first.id && message.params.cursor === heartbeatCursor);
+    // A reconstructed Request can lose its abort signal after collection.
+    globalThis.gc?.();
     const reopened = await wire.received.waitFor((message) =>
       message.method === "notifications/events/active" && message.params._meta[subscriptionKey] !== first.id, 9_000);
     reopenedId = reopened.params._meta[subscriptionKey];
@@ -1193,20 +1195,20 @@ async function silentPush(scenario) {
     let streams = 0;
     const transport = new StreamableHTTPClientTransport(endpoint, {
       fetch: async (input, init) => {
-        const request = new Request(input, init);
-        if (request.headers.get("mcp-method") !== "events/stream") return fetch(input, init);
+        const headers = new Headers(init.headers);
+        if (headers.get("mcp-method") !== "events/stream") return fetch(input, init);
 
         // The pinned SDK does not expose a heartbeat hint. Ask the real server for a short grant.
-        const body = await request.clone().json();
+        const body = JSON.parse(init.body);
         silence.requests.push(body);
         const params = { ...body.params, heartbeatMs: 1_000 };
-        const headers = new Headers(request.headers);
         headers.delete("content-length");
         const first = ++streams === 1;
-        const response = await fetch(new Request(request, {
-          headers, body: JSON.stringify({ ...body, params }),
-        }));
-        return first ? silencePushAfterHeartbeat(response, silence, scenario.heartbeatCursor, request.signal) : response;
+        // Keep the SDK's Fetch signal attached to the request and the wrapped response.
+        const response = await fetch(input, {
+          ...init, headers, body: JSON.stringify({ ...body, params }),
+        });
+        return first ? silencePushAfterHeartbeat(response, silence, scenario.heartbeatCursor, init.signal) : response;
       },
     });
     const events = new EventsClientExtension();
